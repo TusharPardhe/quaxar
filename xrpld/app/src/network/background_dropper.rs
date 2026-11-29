@@ -78,12 +78,7 @@ impl BackgroundDropper {
 }
 
 fn lower_priority() {
-    #[cfg(target_os = "linux")]
-    unsafe {
-        // PRIO_PROCESS with the thread id sets this thread's nice value only.
-        let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
-        let _ = libc::setpriority(libc::PRIO_PROCESS, tid, DROPPER_NICE);
-    }
+    crate::runtime::thread_priority::apply_current_thread_nice("graph-dropper", DROPPER_NICE);
 }
 
 fn run(receiver: Receiver<DropJob>) {

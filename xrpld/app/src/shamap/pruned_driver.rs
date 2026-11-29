@@ -253,12 +253,10 @@ impl PrunedDriver {
 
     fn run_worker(&self) {
         // Pruning is background maintenance: never compete with consensus.
-        #[cfg(target_os = "linux")]
-        // SAFETY: setpriority on the calling thread (who = 0) only changes this
-        // thread's nice value.
-        unsafe {
-            libc::setpriority(libc::PRIO_PROCESS, 0, 10);
-        }
+        crate::runtime::thread_priority::apply_current_thread_nice(
+            "pruned-store",
+            crate::runtime::thread_priority::BACKGROUND_NICE,
+        );
         loop {
             let ledger = {
                 let mut pending = self.pending.lock().expect("pruned driver pending mutex");

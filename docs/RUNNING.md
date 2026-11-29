@@ -306,6 +306,7 @@ ExecStart=/usr/local/bin/quaxar --conf /etc/quaxar/quaxar.cfg
 Restart=on-failure
 RestartSec=10
 LimitNOFILE=65536
+LimitNICE=-15
 Environment=RUST_LOG=info
 
 [Install]
@@ -316,6 +317,14 @@ WantedBy=multi-user.target
 sudo systemctl daemon-reload
 sudo systemctl enable --now quaxar
 ```
+
+`LimitNICE=-15` lets the consensus thread raise its own priority to nice −15
+without root, so heavy RPC load cannot starve it. Without it the node still
+runs, but logs `thread priority not raised` at startup. For an existing unit,
+add the line with `sudo systemctl edit quaxar` and restart. Docker needs
+`--ulimit nice=35` (already set in the bundled compose files). Check the result
+with `ps -L -o ni,comm -p "$(pgrep -x quaxar)"`: `networkops-stra` should show
+`-15`.
 
 For an older or custom-layout host, first record the unit's `User`, `Group`,
 `ExecStart`, config path, database paths, and a tested rollback point. Build and

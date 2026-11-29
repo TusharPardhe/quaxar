@@ -629,10 +629,10 @@ fn strand_loop(
     ingress: ConsensusIngress,
 ) {
     // Elevate thread priority — consensus must never be starved by RPC load.
-    #[cfg(unix)]
-    unsafe {
-        libc::setpriority(0, 0, -15);
-    }
+    crate::runtime::thread_priority::apply_current_thread_nice(
+        "networkops-strand",
+        crate::runtime::thread_priority::CONSENSUS_STRAND_NICE,
+    );
 
     tracing::info!(target: "consensus", "NetworkOPs strand running");
 

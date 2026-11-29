@@ -10,6 +10,9 @@ services:
     volumes:
       - quaxar-data:/var/lib/quaxar
       - ${QUAXAR_CONFIG_FILE:-./infra/docker/quaxar.cfg}:/etc/quaxar/quaxar.cfg:ro
+    ulimits:
+      # 35 = 20 - (-15): lets the consensus thread run at nice -15.
+      nice: 35
     deploy:
       resources:
         limits:
