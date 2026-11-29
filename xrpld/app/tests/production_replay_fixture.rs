@@ -153,6 +153,20 @@ fn sparse_production_close_matches_every_canonical_metadata_blob() {
     ));
 }
 
+/// Mainnet fork at 108635597 (2026-11-28) and six earlier ledgers: inner
+/// Batch NFTokenMint transactions signed through a Delegate. The delegate
+/// pays the fee, which is zero for an inner transaction, so rippled's
+/// `Transactor::payFee` returns before writing it. quaxar wrote the delegate
+/// AccountRoot back unchanged; owner threading for the minted offer's
+/// Destination (the same account) then emitted a ModifiedNode with
+/// FinalFields where rippled has a thread-only node.
+#[test]
+fn mainnet_108635597_batch_delegate_zero_fee_payer_is_not_modified() {
+    run_sparse_replay(Path::new(env!("CARGO_MANIFEST_DIR")).join(
+        "tests/fixtures/sparse_replay/mainnet_108635597_batch_delegate_zero_fee_payer.jsonl",
+    ));
+}
+
 /// Testnet fork at 21427256 (2026-10-10): an ALL_OR_NOTHING Batch whose last
 /// inner AccountDelete removes 8 Tickets. Quaxar's ticket deleter left
 /// `sfTicketCount` on the account and dropped empty owner-directory roots,
