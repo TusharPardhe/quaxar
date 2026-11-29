@@ -3842,6 +3842,24 @@ fn apply_submit_transactor_shell_impl<V: ledger::ApplyView + ?Sized>(
                 );
             }
         }
+    } else if !tx.is_field_present(fee_field) || tx.get_field_amount(fee_field).xrp().drops() == 0 {
+        // Transactor::payFee peeks the fee payer (tefINTERNAL if absent) and
+        // returns before updating it when sfFee is zero, as for inner Batch
+        // transactions. Writing the delegate or sponsor back unchanged would
+        // stage a no-op Modify that owner threading later expands into a
+        // ModifiedNode with FinalFields rippled never emits (mainnet
+        // 108635597).
+        let payer_keylet = prefunded_sponsorship.unwrap_or_else(|| {
+            account_keylet(
+                Uint160::from_slice(fee_payer.data())
+                    .expect("fee payer width should match Uint160"),
+            )
+        });
+        match view.read(payer_keylet) {
+            Ok(Some(_)) => {}
+            Ok(None) => return Ter::TEF_INTERNAL,
+            Err(_) => return Ter::TEF_BAD_LEDGER,
+        }
     } else if let Some(sponsorship_keylet) = prefunded_sponsorship {
         let sponsorship_sle = match view.peek(sponsorship_keylet) {
             Ok(Some(sle)) => sle,
