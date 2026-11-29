@@ -868,6 +868,8 @@ ExecStart=$QUAXAR_BIN --conf $CONF_FILE
 Restart=on-failure
 RestartSec=10
 LimitNOFILE=65536
+# Lets the consensus thread raise itself to nice -15 without root.
+LimitNICE=-15
 Environment=RUST_LOG=${LOG_LEVEL:-info}
 
 [Install]
