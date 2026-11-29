@@ -123,3 +123,94 @@ fn book_offers_empty_book_returns_empty_array() {
         "should have ledger metadata"
     );
 }
+
+/// rippled getBookPage walks every page of a quality directory (cdirNext
+/// follows sfIndexNext). A directory page holds at most 32 entries, so 40
+/// offers at one price span two pages and all 40 must be returned.
+#[test]
+fn book_offers_returns_offers_from_every_page_of_a_price_level() {
+    let mut alice = TestAccount::new("alice");
+    let gw = TestAccount::new("gateway");
+    let env = RpcTestEnv::new(&[(&alice, 100_000_000_000), (&gw, 10_000_000_000)]);
+    let usd = currency_from_string("USD");
+
+    // 40 identical offers (same quality): alice sells 1 XRP for 2 USD.
+    let txs: Vec<STTx> = (0..40)
+        .map(|_| {
+            let mut tx = STTx::new(TxType::OFFER_CREATE, |tx| {
+                tx.set_account_id(get_field_by_symbol("sfAccount"), alice.id);
+                tx.set_field_amount(
+                    get_field_by_symbol("sfTakerPays"),
+                    STAmount::new_with_asset(
+                        get_field_by_symbol("sfTakerPays"),
+                        Issue::new(usd, gw.id),
+                        2,
+                        0,
+                        false,
+                    ),
+                );
+                tx.set_field_amount(
+                    get_field_by_symbol("sfTakerGets"),
+                    STAmount::new_native(1_000_000, false),
+                );
+                tx.set_field_amount(
+                    get_field_by_symbol("sfFee"),
+                    STAmount::new_native(10, false),
+                );
+                tx.set_field_u32(get_field_by_symbol("sfSequence"), alice.next_seq());
+            });
+            sign_tx(&mut tx, &alice);
+            tx
+        })
+        .collect();
+    // Two closes of 20: one standalone close applies only as many as the
+    // open-ledger fee escalation admits.
+    for batch in txs.chunks(20) {
+        env.submit_all_and_close(&batch.iter().collect::<Vec<_>>());
+    }
+
+    let source = env.rpc_source();
+    let response = rpc::do_book_offers(
+        &rpc::BookOffersRequest {
+            params: &json([
+                (
+                    "taker_gets",
+                    json([("currency", JsonValue::String("XRP".to_owned()))]),
+                ),
+                (
+                    "taker_pays",
+                    json([
+                        ("currency", JsonValue::String("USD".to_owned())),
+                        ("issuer", JsonValue::String(to_base58(gw.id))),
+                    ]),
+                ),
+                ("limit", JsonValue::Unsigned(100)),
+                ("ledger_index", JsonValue::String("validated".to_owned())),
+            ]),
+            api_version: 2,
+            role: rpc::Role::Admin,
+        },
+        &source,
+        &source,
+    );
+    let JsonValue::Object(response) = response else {
+        panic!("response must be an object");
+    };
+    let Some(JsonValue::Array(offers)) = response.get("offers") else {
+        panic!("book_offers must return an offers array: {response:?}");
+    };
+    let directories: std::collections::BTreeSet<_> = offers
+        .iter()
+        .filter_map(|offer| match offer {
+            JsonValue::Object(offer) => offer.get("BookDirectory").cloned(),
+            _ => None,
+        })
+        .map(|directory| format!("{directory:?}"))
+        .collect();
+    assert_eq!(directories.len(), 1, "all offers share one price level");
+    assert_eq!(
+        offers.len(),
+        40,
+        "offers on the second directory page are returned too"
+    );
+}

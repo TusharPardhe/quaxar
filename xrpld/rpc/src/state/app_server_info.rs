@@ -2757,8 +2757,33 @@ impl<V: AppServerInfoView> crate::handlers::book_offers::BookOffersRuntime
                 break;
             }
 
-            let indexes = dir_sle.get_field_v256(get_field_by_symbol("sfIndexes"));
-            for &offer_index in indexes.value() {
+            // rippled getBookPage walks every page of the quality directory
+            // (cdirFirst/cdirNext follow sfIndexNext): a page holds at most
+            // 32 entries, so a crowded price level spans several pages.
+            let root_keylet = Keylet::new(LedgerEntryType::DirectoryNode, next);
+            let mut offer_indexes: Vec<Uint256> = Vec::new();
+            let mut page = dir_sle;
+            loop {
+                offer_indexes.extend(
+                    page.get_field_v256(get_field_by_symbol("sfIndexes"))
+                        .value()
+                        .iter()
+                        .copied(),
+                );
+                let next_page = page.get_field_u64(get_field_by_symbol("sfIndexNext"));
+                if next_page == 0
+                    || u64::try_from(offer_indexes.len()).unwrap_or(u64::MAX)
+                        >= u64::from(remaining)
+                {
+                    break;
+                }
+                let Ok(Some(next_sle)) = ledger.read(protocol::page_keylet(root_keylet, next_page))
+                else {
+                    break;
+                };
+                page = next_sle;
+            }
+            for &offer_index in &offer_indexes {
                 if remaining == 0 {
                     break;
                 }
