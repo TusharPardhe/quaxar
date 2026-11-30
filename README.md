@@ -46,8 +46,11 @@ quaxar is beta software, version 0.10.0.
 
 - 250 payments per second sustained on RippleX's own benchmark layout, against
   rippled's published 161.22 ([report](docs/perf/2026-11-28-throughput-vs-rippled.md)).
-- On mainnet, 1.77x lower median RPC latency over 113 request types and 3.2x less
-  memory than rippled 3.4.1 ([report](docs/perf/2026-11-quaxar-vs-rippled.md)).
+- On mainnet, 1.77x lower median RPC latency than rippled 3.4.1 over 113 request
+  types ([report](docs/perf/2026-11-quaxar-vs-rippled.md)).
+- The mainnet validator uses 5.6 GiB of memory after 38.5 hours of uptime
+  (30 November 2026), against 15.3 GiB for rippled 3.4.1 in the same report:
+  2.7x less.
 
 For how quaxar gets there, see [quaxar.xyz/improvements](https://quaxar.xyz/improvements).
 
