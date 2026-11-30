@@ -1,19 +1,22 @@
-# RPC and WebSocket improvements, compared with xrpld
+# RPC and WebSocket changes: line-by-line reference against xrpld 3.4.0
 
-This document explains each change behind the numbers in
-[BENCHMARKS.md](BENCHMARKS.md). For each one it shows:
+This is the technical reference for the RPC and WebSocket changes behind
+[BENCHMARKS.md](BENCHMARKS.md). It compares each change with rippled's code.
+The story of each change, for a general reader, is at
+[quaxar.xyz/improvements](https://quaxar.xyz/improvements).
 
-1. **xrpld:** what xrpld does, linked to its source at tag `3.4.0`
-   ([`4a4fded2`](https://github.com/XRPLF/rippled/tree/4a4fded2eba11427c48ce3f24d9c1aea5e7a9d17)),
-   the exact commit of the benchmarked binary. Every xrpld statement below
-   was read from that source.
-2. **quaxar before / after:** what quaxar did before the change and what it
-   does now, with the quaxar commit and files.
-3. **Example and diagram:** a small example of the effect.
+xrpld is rippled's binary name from 3.x. Every xrpld statement below links to
+its source at tag `3.4.0`
+([`4a4fded2`](https://github.com/XRPLF/rippled/tree/4a4fded2eba11427c48ce3f24d9c1aea5e7a9d17)),
+the commit of the benchmarked binary.
+
+Each section covers:
+
+1. **xrpld:** what xrpld does.
+2. **quaxar before / after:** what quaxar did before the change and does now,
+   with the commit and files.
+3. **Example:** a small case, usually with a diagram.
 4. **Measured:** the effect, and how correctness was checked.
-
-`X` below abbreviates
-`https://github.com/XRPLF/rippled/blob/4a4fded2eba11427c48ce3f24d9c1aea5e7a9d17`.
 
 ## Summary
 
@@ -70,7 +73,7 @@ quaxar after:   frame ─parse─► tree ─(pool, or inline for ping)─► ha
 ```
 
 **Example.** For `{"command":"ping"}`, xrpld schedules a job and wakes a
-worker thread to produce `{"result":{"status":"success"}}`. Quaxar writes
+worker thread to produce `{"result":{"status":"success"}}`. quaxar writes
 the reply on the thread that read the request.
 
 **Measured.**
@@ -79,8 +82,9 @@ the reply on the thread that read the request.
 - In the benchmark, WS `ping` is 3x-5x xrpld.
 - Correctness: tests assert the new response bytes equal the old path's for
   HTTP and WS envelopes, and that parsing matches serde_json on a corpus of
-  valid and invalid documents. One known difference: `-0` loses its sign,
-  and it still arrives as a non-integer string.
+  valid and invalid documents. One known difference: `-0` now parses as
+  `0.0` instead of `-0.0`. Both are non-integer values, which every
+  integer-typed RPC field rejects.
 
 ## 2. TCP_NODELAY
 
@@ -111,7 +115,7 @@ host is a non-loopback peer.
 
 **Measured.**
 - xrpld's HTTP rows for the cheap methods (`ping`, `fee`, `account_info`)
-  have p99 of 42-52 ms with medians under 1.3 ms. Quaxar's p99 for the same
+  have p99 of 42-52 ms with medians under 1.3 ms. quaxar's p99 for the same
   rows is 0.1-0.9 ms.
 - The cause is inferred from the code above and the latency pattern; it was
   not traced at packet level.
@@ -160,9 +164,9 @@ quaxar after:
         ─► {"Account":"r…","BookDirectory":"…","BookNode":"0","Flags":0,…}   written once
 ```
 
-**Example.** A `book_offers` reply with 200 offers renders 200 objects. Xrpld
-builds and frees 200 map trees with about 13 nodes each; quaxar appends 200
-pieces of text to one buffer.
+**Example.** A `book_offers` reply with 200 offers renders 200 objects.
+xrpld builds and frees 200 map trees of about 13 nodes each. quaxar appends
+200 pieces of text to one buffer.
 
 **Measured.**
 - On 8,592 real ledger entries: 2.7 µs → 1.2 µs per entry (2.2x).
@@ -214,9 +218,9 @@ the search approach (13 + 12 + … + 1). Direct placement needs 13 slot lookups.
 
 **Measured.**
 - `book_offers` with 200 offers: 4.5 ms → 2.3 ms in the endpoint harness
-  (`examples/endpoint_render.rs`). That commit also replaced per-step SHAMap
-  depth-mask computation with a table, and the two changes were measured
-  together.
+  ([`endpoint_render.rs`](../../xrpld/rpc-integration-tests/examples/endpoint_render.rs)).
+  The same commit replaced the per-step SHAMap depth-mask computation with a
+  table, so the figure covers both changes.
 - Correctness: the O(n) placement is checked against the previous algorithm
   on 5,000 shuffled, partial, duplicated and foreign field sets
   (`apply_template_equivalence_tests` in `st_object.rs`).
@@ -260,7 +264,6 @@ quaxar:           b58_fast, each ÷ 58^10 as multiply + shift
 **Measured.**
 - Encoding a 25-byte address payload: 1,058 ns → 157 ns.
 - One hash to hex: 1,625 ns → 51 ns.
-- This is parity with xrpld's algorithms, plus the division change.
 - Correctness: identical to `bs58` on 78,000 random inputs of every length up
   to 38 bytes and on the genesis, `ACCOUNT_ZERO` and `ACCOUNT_ONE` addresses.
   The reciprocal division was checked against hardware division a million
@@ -275,8 +278,8 @@ in `getChild`
 and `canonicalizeChild`
 ([L365-L381](https://github.com/XRPLF/rippled/blob/4a4fded2eba11427c48ce3f24d9c1aea5e7a9d17/src/libxrpl/shamap/SHAMapInnerNode.cpp#L365-L381)).
 
-**quaxar before.** Every child read took the whole 16-bit lock of the node.
-Concurrent ledger reads therefore queued on the root.
+**quaxar before.** Every child read took the node's whole 16-bit lock, so
+concurrent ledger reads queued on the root.
 
 **quaxar after**
 ([`cd4e981f`](https://github.com/TusharPardhe/quaxar/commit/cd4e981f),
@@ -316,9 +319,10 @@ handlers to run at once on the blocking pool, regardless of CPU count.
 - Methods that walk many entries (`ledger_data`, `book_offers`,
   `account_objects`, `account_tx`, `account_lines`, `ledger`, …) share a lane
   of one handler per CPU.
-- Point lookups get a lane of two per CPU, so they are not queued behind
-  heavy pages.
-- `QUAXAR_RPC_HANDLER_THREADS` overrides the size.
+- Point lookups get a lane of two handlers per CPU, so they do not queue
+  behind heavy pages.
+- The environment variable `QUAXAR_RPC_HANDLER_THREADS` replaces the CPU
+  count in both sizes.
 
 ```
 before:  64 heavy handlers on 4 CPUs  →  threads fight for the same tree nodes
@@ -337,14 +341,14 @@ its p99 from 118 ms to 30 ms. `account_info` stayed at about 43k-61k rps.
 That iterator is the SHAMap's own iterator
 ([`Ledger.cpp` L438-L441](https://github.com/XRPLF/rippled/blob/4a4fded2eba11427c48ce3f24d9c1aea5e7a9d17/src/libxrpl/ledger/Ledger.cpp#L438-L441)).
 
-**quaxar before.** For every entry, it called `succ` (a search from the
+**quaxar before.** For every entry, quaxar called `succ` (a search from the
 root) and then `read` (a second search from the root).
 
 **quaxar after**
 ([`b9c7c66b`](https://github.com/TusharPardhe/quaxar/commit/b9c7c66b),
 `Ledger::state_entries_after` in [`ledger/src/lib.rs`](../../xrpld/ledger/src/lib.rs)).
-- The page is collected in one forward walk of the state map, which is the
-  same idea as xrpld's iterator.
+- The page is collected in one forward walk of the state map, like xrpld's
+  iterator.
 - The old per-entry loop remains the fallback for the open ledger or a
   missing node.
 
@@ -353,8 +357,8 @@ before (quaxar), per entry ×256:   root→…→leaf (find next key)  +  root�
 after  (quaxar, like xrpld):       root→…→first leaf → next leaf → next leaf …
 ```
 
-**Example.** A 256-entry page used to be 512 descents from the root; it is
-now one descent and 255 steps along the leaves.
+**Example.** A 256-entry page used to take 512 descents from the root. It
+now takes one descent and 255 steps along the leaves.
 
 **Measured.** 16-connection `ledger_data` went from 706 to 2,306 rps, and
 1-connection from 560 to 736 (native).
@@ -376,10 +380,9 @@ sleOfferDir = view.read(keylet::page(*ledgerIndex));
 **quaxar after**
 ([`b9c7c66b`](https://github.com/TusharPardhe/quaxar/commit/b9c7c66b),
 [`app_server_info.rs`](../../xrpld/rpc/src/state/app_server_info.rs)).
-A book's quality directories are consecutive keys, so they are read in
-forward walks of up to 64 directories each. The walk stops at the book's end
-key or at any non-directory entry, which are the same stop rules as
-`succ(tip, book_end)`.
+A book's quality directories have consecutive keys, so quaxar reads them in
+forward walks of up to 64 directories. A walk stops at the book's end key or
+at any non-directory entry, the same stop rules as `succ(tip, book_end)`.
 
 ```
 xrpld / quaxar before, per price level:   succ(tip) → read(directory) → read offers
@@ -387,7 +390,7 @@ quaxar after:                             walk(tip, 64 directories) → read off
 ```
 
 **Example.** The benchmark book has 200 prices, so 200 directories. That was
-200 successor searches plus 200 directory reads; it is now about 4 walks.
+200 successor searches plus 200 directory reads. It is now about 4 walks.
 
 **Measured.** 16-connection `book_offers` went from 664 to 2,171 rps, and
 1-connection from 455 to 697 (native). Against xrpld: 7.8x-16.2x.
@@ -413,7 +416,7 @@ was locked.
 **quaxar after**
 ([`b9c7c66b`](https://github.com/TusharPardhe/quaxar/commit/b9c7c66b),
 [`app_server_info.rs`](../../xrpld/rpc/src/state/app_server_info.rs)).
-Raw rows are collected under the lock; the lock is released before any
+Raw rows are collected under the lock, and the lock is released before any
 decoding.
 
 ```
@@ -444,8 +447,8 @@ behind the broadcast ring silently skipped events.
   events at ledger close.
 
 **Measured.** In a fan-out test (200 subscribers × 500 events), delivery went
-from 11.8% to 100%. This is parity with xrpld's behaviour, and correctness
-rather than speed.
+from 11.8% to 100%. This is a correctness fix that matches xrpld, not a speed
+change.
 
 ## 12. Standalone ledger close
 
@@ -467,16 +470,15 @@ empty close crashed the node.
 The skip list is updated on every standalone close, as in xrpld. The check
 is a debug assertion plus a warning.
 
-A regression test,
-[`standalone_close.rs`](../../xrpld/rpc-integration-tests/tests/transactions/standalone_close.rs),
-covers this case. Without the fix, neither standalone server could have been
-benchmarked.
+The regression test is
+[`standalone_close.rs`](../../xrpld/rpc-integration-tests/tests/transactions/standalone_close.rs).
+Without the fix, quaxar could not have been benchmarked in standalone mode.
 
 ---
 
-## How the improvements combine
+## How the changes combine
 
-`book_offers` touches nearly every item above:
+A `book_offers` request passes through most of the sections above:
 
 ```
 request ─► [1] parse once ─► [7] heavy lane ─► [9] walk directories ─► [6] per-child locks
@@ -484,13 +486,14 @@ request ─► [1] parse once ─► [7] heavy lane ─► [9] walk directories 
         ─► [1] serialize once ─► [2] no Nagle delay ─► client
 ```
 
-WebSocket at 16 connections: xrpld (best configuration) 95 rps, quaxar
-1,539 rps.
+Over WebSocket at 16 connections, xrpld's best configuration serves 95 rps
+and quaxar 1,539 rps.
 
 ## Test status
 
-- All tests ran in Docker (`infra/bench/Dockerfile.dev`): 16,665 workspace
-  tests pass.
-- Every remaining failure either already fails on `origin/main` or is a
-  timing-sensitive test that passes when run on its own.
+At `b9c7c66b`, in Docker (`infra/bench/Dockerfile.dev`):
+
+- 16,665 workspace tests pass.
+- Each remaining failure either also fails on `origin/main` or is a
+  timing-sensitive test that passes when run alone.
 - The CI clippy correctness gate is clean.

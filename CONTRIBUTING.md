@@ -1,130 +1,100 @@
-# Contributing to Quaxar
-
-Thank you for your interest in contributing to the Rust XRPL node implementation! This guide will help you get started.
+# Contributing to quaxar
 
 ## Prerequisites
 
-- **Rust 1.90+** — Install via [rustup](https://rustup.rs/)
-- **just** — Command runner: `cargo install just`
-- **git** — With conventional commit awareness
+- Rust 1.90.0, installed with [rustup](https://rustup.rs/). `rust-toolchain.toml`
+  pins the version and adds `rustfmt` and `clippy`.
+- [`just`](https://github.com/casey/just): `cargo install just`
+- git
 
-## Building
-
-```bash
-# Release node build
-just build
-
-# Full workspace check
-cargo check --workspace
-
-# Release build
-cargo build --release
-
-# Single crate
-cargo build -p app
-```
-
-## Testing
+## Build and test
 
 ```bash
-# Run all tests
-just test
-
-# Run tests for a specific crate
-cargo test -p rpc
-
-# Run with nextest (faster, parallel)
-cargo nextest run --workspace
+just build                 # cargo build --release -p quaxar-main
+just check                 # cargo check --workspace
+just test                  # cargo test --workspace
+just ci                    # fmt, clippy, test and doc
+cargo build -p app         # one crate
+cargo test -p rpc          # one crate's tests
 ```
 
-Preferred-LCL and acquisition changes also require focused regressions for a
-stable recovery anchor under a moving tip, same-hash sequence refinement,
-reuse of behind-tip completions, in-place LCL/publication advancement,
-actionable Full demotion, and sustained recovery without mode flapping.
-Test publication forwarding separately from freshness/promotion: Tracking
-records the identity when a fresh observation promotes it to Full, while an
-already-Full phase must accept newer contiguous identities on non-promoting
-passes.
+Changes to preferred-LCL or acquisition behaviour need focused regression
+tests for:
 
-Consensus-critical payment and offer changes require reference-oriented tests,
-including both canonical trust-line account orderings, typed missing-line zero,
-fully and partially funded offers, worse-than-limit self offers, equal-quality
-self cancellation, and the boundary between first and second book qualities.
+- a stable recovery anchor under a moving tip;
+- refining a sequence for the same hash;
+- reusing completions behind the tip;
+- advancing the LCL and publication in place;
+- actionable demotion from Full;
+- sustained recovery without mode flapping.
 
-## Code Style
+Test publication forwarding separately from promotion: Tracking records the
+identity when a fresh observation promotes it to Full, and a node already in
+Full must accept newer contiguous identities on passes that do not promote.
 
-### Formatting
+Consensus-critical payment and offer changes need tests against rippled's
+behaviour, covering both trust-line account orderings, the typed zero for a
+missing line, fully and partly funded offers, self offers worse than the
+limit, self cancellation at equal quality, and the boundary between the first
+and second book qualities. Keep the per-flow AMM context shared across the
+reverse and forward passes; a candidate strand must not commit AMM iteration
+state unless it is selected.
 
-We use `rustfmt` with the project's `rustfmt.toml`:
+## Code style
+
+Format with the repository's `rustfmt.toml`:
 
 ```bash
 cargo fmt --all
 ```
 
-### Linting
-
-The local command below is stricter than the current CI correctness-lint gate:
+Lint locally with:
 
 ```bash
-cargo clippy --workspace --all-features -- -D warnings
+just clippy                # cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-### Conventional Commits
+CI is less strict: it runs `cargo check --workspace`, `cargo fmt --all -- --check`,
+`cargo clippy --workspace --lib --bins -- -D clippy::correctness`, and tests for
+`protocol`, `consensus`, `quaxar-main`, `nodestore`, `shamap`, `ledger` and
+`overlay` (`.github/workflows/ci.yml`).
 
-All commits must follow the [Conventional Commits](https://www.conventionalcommits.org/) format:
+## Commit messages
+
+Commits follow [Conventional Commits](https://www.conventionalcommits.org/):
 
 ```
-<type>: <description>
+<type>(optional-scope): <description>
 
 [optional body]
 ```
 
-#### Commit Types
-
-| Type | Description |
-|------|-------------|
-| `feat` | New feature |
-| `fix` | Bug fix |
-| `docs` | Documentation only |
-| `refactor` | Code refactoring (no behavior change) |
-| `test` | Adding or updating tests |
-| `perf` | Performance improvement |
-| `chore` | Maintenance, dependencies, CI |
-
-#### Examples
+Allowed types: `build`, `chore`, `ci`, `docs`, `feat`, `fix`, `perf`,
+`refactor`, `revert`, `style`, `test`. A `!` before the colon marks a breaking
+change. Examples:
 
 ```
-feat: add account_tx RPC handler
-fix: bound pruned-store prune batches on large databases
-perf: parallelize state map acquisition across 4 threads
-docs: add architecture diagram to ARCHITECTURE.md
+feat(rpc): add account_tx handler
+fix(nodestore): bound prune batches on large databases
+docs: add a thread table to ARCHITECTURE.md
 ```
 
-Commit message validation is enforced in CI for pull requests and pushes to `main`.
-To install the same blocking check locally, run:
+CI checks commit messages on pull requests and pushes to `main`. To run the
+same check locally:
 
 ```bash
 git config core.hooksPath .githooks
 ```
 
-## PR Process
+## Pull requests
 
-1. **Fork** the repository
-2. **Branch** from `main` with a descriptive name: `feat/account-tx-rpc`, `fix/prune-batch-bound`
-3. **Implement** your changes with tests
-4. **Run checks** locally:
-   ```bash
-   cargo fmt --all
-   cargo clippy --workspace --all-features -- -D warnings
-   cargo test --workspace
-   ```
-5. **Push** and open a Pull Request
-6. **CI must pass** — all lint, test, and build jobs
-7. **Review** — at least one approving review required
+1. Fork the repository and branch from `main` with a descriptive name, such as
+   `feat/account-tx-rpc` or `fix/prune-batch-bound`.
+2. Make the change with tests.
+3. Run `cargo fmt --all`, `just clippy` and `cargo test --workspace`.
+4. Open a pull request. CI must pass, and a code owner reviews it.
 
-## Architecture Overview
-
-Understanding which crate owns what helps you find the right place for changes:
+## Where code lives
 
 | Crate | Responsibility |
 |-------|---------------|
@@ -133,54 +103,47 @@ Understanding which crate owns what helps you find the right place for changes:
 | `xrpl/shamap` | SHAMap trie (state and transaction trees) |
 | `xrpl/core` | Cryptography, key derivation, signing |
 | `xrpl/resource` | Load management and resource tracking |
-| `xrpld/acquisition` | Stable recovery anchor, typed phase machine, per-hash sessions, retries and durable handoff |
-| `xrpld/app` | Application owner, moving preferred-LCL policy, authoritative LCL switch, NetworkOps, jobs and validator services |
+| `xrpld/acquisition` | Acquisition coordinator: recovery anchor, phase machine, per-hash sessions, retries, durable handoff |
+| `xrpld/app` | Application owner, preferred-LCL policy, LCL switch, NetworkOps, jobs, validator services |
 | `xrpld/core` | Port configuration, RPC status and SQLite state utilities (`quaxar-core`) |
-| `xrpld/consensus` | XRPL consensus protocol implementation |
-| `xrpld/ledger` | Ledger state, open/closed/validated lifecycle |
-| `xrpld/overlay` | P2P networking, peer message handling |
+| `xrpld/consensus` | XRPL consensus protocol |
+| `xrpld/ledger` | Ledger state and the open/closed/validated lifecycle |
+| `xrpld/overlay` | P2P networking and peer messages |
 | `xrpld/nodestore` | fjall node store, pruned index, node object persistence |
 | `xrpld/rdb` | Relational ledger and transaction metadata |
 | `xrpld/rpc` | JSON-RPC method handlers |
-| `xrpld/server` | HTTP/WebSocket server, request routing |
+| `xrpld/server` | HTTP/WebSocket server and request routing |
 | `xrpld/perflog` | Runtime activity and performance counters |
 | `xrpld/tx` | Transaction processing and application |
-| `xrpld/metrics` | Metrics recording and optional Prometheus exporter integration (`quaxar-metrics` package) |
-| `xrpld/cli` | Operator commands (`quaxar-cli` package) |
-| `xrpld/main` | Bootstrap and `quaxar` binary (`quaxar-main` package) |
+| `xrpld/metrics` | Metrics recording (`quaxar-metrics`) |
+| `xrpld/cli` | Operator commands (`quaxar-cli`) |
+| `xrpld/main` | Bootstrap and the `quaxar` binary (`quaxar-main`) |
 
-`xrpld/rpc-integration-tests` is a test-only workspace member, not a runtime
-package.
+`xrpld/rpc-integration-tests` is a test-only workspace member.
 
-The `xrpld/` directory is intentionally retained for source comparison with
-upstream. Do not extend that historical name into new package names, binaries,
-services, configuration paths, environment variables, logs, or metrics; use
-the `quaxar` prefix at operator-facing boundaries. Keep `rippled` names in
-parity comments and compatible on-disk/wire contracts explicit.
+Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) before changing runtime
+ownership or ledger flow.
 
-Documentation follows the same boundary: command examples must use the
-installed `quaxar` executable and Quaxar service/config/data paths, while crate
-maps may show the real retained `xrpld/` source paths and parity notes should
-name the upstream `rippled` implementation. When changing CLI or config
-surfaces, compare the rendered `quaxar --help`, packaged config files, and all
-operator guides in the same pull request.
+## Naming
 
-## Where to Start
+The `xrpld/` directory stays for comparison with upstream. Do not carry that
+name into new packages, binaries, services, config paths, environment
+variables, logs or metrics; use `quaxar` at every operator-facing boundary.
+Use `rippled` names in parity comments and keep compatible on-disk and wire
+formats explicit.
 
-Good first contributions:
+In documentation, command examples use the installed `quaxar` binary and
+quaxar service, config and data paths. Crate maps may show the real `xrpld/`
+source paths. When you change the CLI or config, check `quaxar --help`, the
+packaged config files and the operator guides in the same pull request.
 
-- **Add missing RPC handlers** — Look at `xrpld/rpc/src/` for the pattern, then implement a missing method
-- **Improve test coverage** — Run `cargo llvm-cov` and find uncovered paths
-- **Documentation** — Keep operator and architecture references aligned with
-  the implemented ownership and lifecycle boundaries
-- **CLI commands** — Add new diagnostic commands to the interactive CLI
-- **Error messages** — Improve error context with `thiserror` or better `tracing` spans
+## Good first contributions
 
-Look for issues labeled `good first issue` in the issue tracker.
+- Missing RPC handlers: follow the pattern in `xrpld/rpc/src/`.
+- Test coverage: find untested paths, for example with `cargo llvm-cov`.
+- Documentation that matches the code.
+- New diagnostic commands for the CLI.
+- Clearer error messages with `thiserror` context or `tracing` spans.
 
-## Getting Help
-
-- Open a GitHub Discussion for questions
-- Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) before changing runtime ownership or ledger flow
-- Preserve the shared per-flow AMM context across reverse and forward book
-  passes; candidate strands must not commit AMM iteration state unless selected
+Issues labelled `good first issue` are a good place to start. Ask questions in
+GitHub Discussions.

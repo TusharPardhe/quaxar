@@ -1,50 +1,46 @@
 # Acquisition architecture
 
-This document describes how Quaxar acquires a complete XRP Ledger from peers,
-how its hash-keyed sessions are scheduled, and how the pure
-`xrpld/acquisition` coordinator owns their lifecycle. Production execution
-lives in `xrpld/app/src/ledger/inbound_ledgers/` and follows rippled's
-`InboundLedger`/`JtLedgerData` isolation boundary.
+This document describes how quaxar fetches a complete XRP Ledger from peers,
+how per-hash sessions are scheduled, and how the `xrpld/acquisition`
+coordinator owns their lifecycle. The production runtime is in
+`xrpld/app/src/ledger/inbound_ledgers/` and keeps rippled's
+`InboundLedger`/`JtLedgerData` boundary.
 
-For operator-visible states and diagnostics, see [SYNCING.md](SYNCING.md). For
-the wider process, consensus, transaction, and storage architecture, see
-[ARCHITECTURE.md](ARCHITECTURE.md).
+For operator-visible states, see [SYNCING.md](SYNCING.md). For the wider
+process, see [ARCHITECTURE.md](ARCHITECTURE.md).
 
-## Production ownership and the coordinator model
+## Ownership and the coordinator
 
-Acquiring a ledger is not one network request. It is a distributed workflow
-that must coordinate:
+Fetching a ledger involves many moving parts:
 
-- a moving preferred-ledger policy;
-- one coalesced session per ledger hash;
+- a preferred-ledger policy that can change;
+- one session per ledger hash, shared by every caller;
 - state-map and transaction-map traversal;
-- cache, fetch-pack, and NodeStore reads;
-- validated peer replies and retry timers;
+- cache, fetch-pack and NodeStore reads;
+- verified peer replies and retry timers;
 - bounded writes and a final durability fence;
 - exact completion delivery to LedgerMaster and NetworkOps;
-- cancellation, database rotation, shutdown, and late completions;
-- the public `disconnected`, `connected`, `syncing`, `tracking`, and `full`
-  lifecycle.
+- cancellation, shutdown and late completions;
+- the public `disconnected`, `connected`, `syncing`, `tracking` and `full`
+  modes.
 
-If each callback owned part of that lifecycle, a late read, timer, peer packet,
-or write could revive a cancelled session or install a ledger selected by stale
-policy. Production therefore installs one `CoordinatorRunner`; it owns every
-per-hash `SessionPlan`, retry, storage generation and terminal transition.
-Overlay and NodeStore callbacks publish typed events through bounded lanes.
+If callbacks each owned part of this, a late read, timer, packet or write could
+revive a cancelled session or install a ledger chosen by stale policy. So one
+`CoordinatorRunner` owns every per-hash `SessionPlan`, retry, storage
+generation and terminal transition. Overlay and NodeStore callbacks send it
+typed events through bounded lanes.
 
-The coordinator is not drained by NetworkOps. A wake-driven `acquisition-owner`
-thread advances bounded five-millisecond resident-tree slices and retains the
-exact continuation between slices. This is Quaxar's Rust-native equivalent of
-rippled's `gotLedgerData -> jtLEDGER_DATA` boundary: consensus remains
-responsive, while useful background recovery work can survive a moving
-preferred hash. That retained session is advisory and cannot override the
-current preferred-LCL decision. Physical persistence remains globally limited
-to three concurrent jobs, matching rippled's ledger-data running limit.
+NetworkOps does not run the coordinator. A dedicated `acquisition-owner` thread
+runs it in five-millisecond slices of resident-tree work and keeps the exact
+continuation between slices. This is quaxar's version of rippled's
+`gotLedgerData -> jtLEDGER_DATA` boundary: consensus stays responsive, and
+background recovery work survives a moving preferred hash. A retained session
+is advisory and cannot override the current preferred-LCL decision. At most
+three ledger-data jobs run at once, matching rippled's `JtLedgerData` limit.
 
-The crate is intentionally below `xrpld/app`: it depends on ledger-domain
-types, but not on overlay, NetworkOps, LedgerMaster, JobQueue, or concrete
-storage implementations. This makes the state machine deterministic and keeps
-resource locks outside its ownership boundary.
+The crate sits below `xrpld/app`. It depends on ledger types but not on the
+overlay, NetworkOps, LedgerMaster, JobQueue or concrete storage, so the state
+machine is deterministic and resource locks stay outside it.
 
 ```mermaid
 flowchart TB
@@ -81,22 +77,20 @@ flowchart TB
     WK --- EX
 ```
 
-## Ownership model
-
-| State or resource | Sole mutable owner | Other components may do |
+| State or resource | Sole owner | What others may do |
 | --- | --- | --- |
-| Acquisition service phase | Coordinator phase state machine | NetworkOps supplies preferred-LCL and publication facts |
-| Per-hash session lifecycle | One `CoordinatorRunner` | Registry coalesces demand; immutable ingress routes packets |
-| Preferred-LCL policy and LCL switch | NetworkOps strand | Acquisition never installs an arbitrary ledger |
-| Validated and published heads | LedgerMaster | Actors deliver a complete ledger by exact hash |
-| SHAMap traversal plan | Coordinator-owned `SessionPlan` | Dedicated owner advances retained five-millisecond slices |
-| Peer connections and sends | Overlay | Coordinator selects bounded requests through its peer snapshot |
-| Physical NodeStore reads and writes | Read broker and NodeStore | Typed completions wake the coordinator owner |
+| Acquisition service phase | Coordinator phase machine | NetworkOps supplies preferred-LCL and publication facts |
+| Per-hash session lifecycle | `CoordinatorRunner` | The registry coalesces demand; ingress routes packets |
+| Preferred-LCL policy and LCL switch | NetworkOps strand | Acquisition never installs a ledger on its own |
+| Validated and published heads | LedgerMaster | Sessions deliver a complete ledger by exact hash |
+| SHAMap traversal plan | Coordinator's `SessionPlan` | `acquisition-owner` advances it in 5 ms slices |
+| Peer connections and sends | Overlay | The coordinator picks bounded requests from its peer snapshot |
+| NodeStore reads and writes | Read broker and NodeStore | Typed completions wake the coordinator |
 | Admission accounting | Per-session packet and byte leases | Overlay reserves and settles exact leases |
-| Shared immutable nodes | NodeFamily caches, fetch pack, and NodeStore | Any later session may reuse verified nodes |
+| Shared immutable nodes | NodeFamily caches, fetch pack, NodeStore | Any later session may reuse verified nodes |
 
-NetworkOps is neither an acquisition orchestrator nor an I/O executor. It may
-select a target and enqueue demand, but it never advances a SHAMap plan.
+NetworkOps picks targets and enqueues demand. It never advances a SHAMap plan
+or does acquisition I/O.
 
 ```mermaid
 sequenceDiagram
@@ -118,66 +112,53 @@ sequenceDiagram
     Note over Producer,Resource: NetworkOps remains free for heartbeats,<br/>proposals and transaction sets
 ```
 
-## Crate and adapter responsibilities
+## Source files
 
 ### `xrpld/acquisition`
 
-The crate contains the production coordinator model and deterministic parity
-surface:
-
-- `event.rs`: every fact the owner may consume;
-- `effect.rs`: the complete typed output surface;
-- `runner.rs`: coordinator state, budgets, scheduling, and session ownership;
-- `phase.rs`: legal service-phase transitions;
-- `session.rs`: legal per-session transitions;
-- `plan.rs`: retained mailbox, traversal frontier, read/network needs, and
-  persistence intent;
-- `identity.rs`: exact session and operation generations;
-- `ingress.rs`: admission leases and immutable routing snapshots;
-- `io.rs`, `peer.rs`, and `timer.rs`: typed resource requests/completions;
-- `handoff.rs`: durable-ledger delivery and acknowledgement;
-- `port.rs`: dependency-inversion boundary used by application adapters;
-- `shadow.rs`: optional read-only comparison runner; never a second owner.
+| File | Contents |
+| --- | --- |
+| `event.rs` | Every fact the coordinator consumes |
+| `effect.rs` | Every typed output |
+| `runner.rs` | Coordinator state, budgets, scheduling and session ownership |
+| `phase.rs` | Legal service-phase transitions |
+| `session.rs` | Legal per-session transitions |
+| `plan.rs` | Mailbox, traversal frontier, read and network needs, persistence intent |
+| `identity.rs` | Session and operation generations |
+| `ingress.rs` | Admission leases and routing snapshots |
+| `io.rs`, `peer.rs`, `timer.rs` | Typed resource requests and completions |
+| `handoff.rs` | Durable-ledger delivery and acknowledgement |
+| `port.rs` | Interfaces the application adapters implement |
+| `shadow.rs` | Optional read-only comparison runner, off unless `QUAXAR_ACQUISITION_SHADOW=1`; never a second owner |
 
 ### `xrpld/app/src/ledger/inbound_ledgers`
 
-The application side supplies the production runtime:
+| File | Contents |
+| --- | --- |
+| `registry.rs` | Hash-keyed service, coordinator setup, the `acquisition-owner` thread, demand coalescing, failure cooldown, completion delivery |
+| `acquisition.rs`, `scheduler.rs` | Older implementation and parity fixtures; not the production owner |
+| `coordinator_adapter.rs`, `coordinator_engine.rs`, `coordinator_ports.rs`, `coordinator_handoff.rs` | Production adapter, retained tree engine, resource ports and durable handoff |
+| `read_broker.rs` | Bounded, coalesced, prioritized NodeStore reads |
+| `worker_pool.rs` | Ledger-data workers (`quaxar-acq-pool-N`, 3 threads) and the timer thread |
+| `wire_ledger_node.rs` | Checked conversion of wire node IDs and payloads |
 
-- `registry.rs`: global hash-keyed service, coordinator installation, dedicated
-  owner thread, demand coalescing, failure cooldown, and completion delivery;
-- `acquisition.rs` and `scheduler.rs`: retained compatibility implementation
-  and focused parity fixtures; they are not the production lifecycle owner;
-- `coordinator_adapter.rs`, `coordinator_engine.rs`,
-  `coordinator_ports.rs`, and `coordinator_handoff.rs`: deterministic
-  production typed adapter, retained tree engine, resource ports, and durable
-  handoff;
-- `read_broker.rs`: bounded, coalesced and priority-aware NodeStore reads;
-- `worker_pool.rs`: bounded ledger-data and timer work;
-- `wire_ledger_node.rs`: validated conversion of wire node identifiers and
-  payloads.
+`InboundLedgersLocal` in `mod.rs` is only an RPC request cache. It is not the
+network acquisition registry and must stay separate from it.
 
-The similarly named `InboundLedgersLocal` in `mod.rs` is only an RPC resumable
-request cache. It is not the network acquisition registry and must not be
-merged into this lifecycle.
+## Demand, preference and advisory recovery
 
-## Demand, preference, and advisory recovery
+Three responsibilities are kept apart:
 
-Three responsibilities are deliberately separate:
-
-1. **Authoritative preferred-LCL decision**: NetworkOps applies the same
-   validation-trie/peer fallback policy as rippled for each accepted-boundary
-   check. This alone determines `networkClosed`, a consensus-parent change,
-   and whether a completed ledger is eligible for LCL installation.
-2. **Advisory validation-recovery acquisition**: the coordinator may retain a
-   bounded, provenance-backed fetch anchor so useful SHAMap work survives a
-   moving tip. It is phase-neutral and cannot override preferred-LCL policy,
-   demote the node, veto accepted work, or make the node propose on a different
-   parent.
-3. **Per-hash sessions**: independent ledger hashes can be acquired and reused
-   without making an advisory session authoritative.
-
-This preserves useful in-flight tree work without letting an acquisition
-candidate become a second consensus policy owner.
+1. **Preferred-LCL decision.** NetworkOps applies rippled's validation-trie and
+   peer fallback policy at each accepted-boundary check. Only this decides
+   `networkClosed`, a consensus-parent change, and whether a completed ledger
+   may become the LCL.
+2. **Advisory recovery.** The coordinator may keep a bounded fetch anchor,
+   backed by trusted validations, so SHAMap work survives a moving tip. It does
+   not change the phase, override the preferred LCL, demote the node, veto
+   accepted work or change the parent the node proposes on.
+3. **Per-hash sessions.** Different ledger hashes are fetched and reused
+   independently. A session never becomes authoritative.
 
 ```mermaid
 flowchart LR
@@ -194,16 +175,16 @@ flowchart LR
     INSTALL --> TRACK[Tracking]
 ```
 
-A `ConsensusViewChange` is mode-only. It can demote Tracking or Full to
-Connected, but it does not mint or pin an acquisition target. The serialized
+A `ConsensusViewChange` only changes the mode: it can demote Tracking or Full
+to Connected, but creates no acquisition target. The serialized
 `checkLastClosedLedger` path emits the actionable `PreferredLclDivergence` and
-separate acquisition demand.
+the acquisition demand.
 
 ## Per-hash session lifecycle
 
-There is at most one live session identity for a target hash. Multiple callers
-coalesce demand onto it. Consensus/recovery priority may promote an existing
-generic session without discarding its plan.
+Each target hash has at most one live session. Callers share it.
+Consensus or recovery priority can promote an existing generic session without
+discarding its plan.
 
 ```mermaid
 stateDiagram-v2
@@ -222,23 +203,23 @@ stateDiagram-v2
     Cancelled --> [*]
 ```
 
-Only the coordinator owner mutates a session. Wakes arriving during a turn are
-coalesced by typed queues and generation wakeups; CPU-slice continuation retains
-the existing tree and frontier rather than rebuilding either.
+Only the coordinator changes a session. Wakes that arrive during a turn are
+merged by the typed queues; a slice continuation keeps the existing tree and
+frontier instead of rebuilding them.
 
-## Exact identity and stale completion rejection
+## Identity and stale completions
 
-A hash alone is not sufficient callback identity. Production work uses:
+A hash alone does not identify a callback. Work carries:
 
 ```text
-SessionRef = run epoch + session id + target hash + plan epoch + store generation
+SessionRef   = run epoch + session id + target hash + plan epoch + store generation
 OperationRef = SessionRef + operation kind + id + generation
-PacketLease = SessionRef + routing generation + packet and byte charge
+PacketLease  = SessionRef + routing generation + packet and byte charge
 ```
 
-The coordinator accepts work only when the complete identity still names the live
-acquisition. Replacement, cancellation, NodeStore rotation, or restart makes
-old packet, timer, read, and worker callbacks stale by construction.
+The coordinator accepts work only if the full identity still names the live
+session. After replacement, cancellation or restart, old packet, timer, read
+and worker callbacks no longer match and are dropped.
 
 ```mermaid
 flowchart TD
@@ -251,7 +232,7 @@ flowchart TD
     O -- yes --> APPLY[Apply on serialized coordinator owner]
 ```
 
-## End-to-end current-ledger acquisition
+## Current-ledger acquisition, end to end
 
 ```mermaid
 sequenceDiagram
@@ -285,13 +266,13 @@ sequenceDiagram
     L->>L: install compatible LCL and advance validated/published
 ```
 
-The state and transaction roots must both match their ledger header before
-structural completion. A completed ledger is useful but not automatically the
-LCL: NetworkOps rechecks current policy at the accepted boundary.
+Both the state root and the transaction root must match the ledger header
+before the ledger counts as complete. A complete ledger does not automatically
+become the LCL: NetworkOps rechecks current policy at the accepted boundary.
 
 ## Node lookup and reuse
 
-The plan checks cheap shared resident sources before asking peers:
+The plan checks shared in-memory sources before asking peers:
 
 ```mermaid
 flowchart LR
@@ -310,16 +291,15 @@ flowchart LR
     VERIFY --> CACHE
 ```
 
-Session cleanup releases lifecycle ownership, mailboxes, timers, and the exact
-frontier. It does not erase immutable verified nodes already admitted to the
-shared tree cache, fetch pack, FullBelow cache, or NodeStore. This is why weak
-or incomplete work can accelerate a later session without keeping a stale
-session alive forever.
+Cleaning up a session releases its ownership, mailboxes, timers and frontier.
+It does not remove verified nodes already in the tree cache, fetch pack,
+FullBelow cache or NodeStore. Partial work therefore speeds up a later session
+without keeping a stale session alive.
 
 ## Backpressure and scheduling
 
-The production actor path separates packet admission from execution so a data
-flood cannot monopolize NetworkOps:
+Packet admission is separate from execution, so a flood of ledger data cannot
+take over NetworkOps:
 
 ```mermaid
 flowchart TB
@@ -336,26 +316,23 @@ flowchart TB
     SLICE --> OWNER
 ```
 
-Important bounds include:
+The bounds:
 
-- per-session packet and byte leases that remain charged until settlement;
-- exactly one mutable coordinator owner across all session identities;
-- three globally concurrent persistence jobs, matching rippled's
-  `jtLEDGER_DATA` running limit;
-- a five-millisecond CPU slice consulted during resident SHAMap traversal;
-- bounded reads, mailbox packets/bytes, and network request batches;
-- request batch sizes matching the relevant `rippled` paths.
+- per-session packet and byte leases, charged until settled;
+- one coordinator owner for all sessions;
+- three concurrent ledger-data jobs, matching rippled's `jtLEDGER_DATA` limit;
+- a five-millisecond CPU slice during resident SHAMap traversal;
+- bounded reads, mailbox packets and bytes, and network request batches;
+- request batch sizes that match the corresponding rippled code.
 
-NetworkOps owns preferred-ledger policy. The coordinator owns acquisition and
-service-phase transitions, while brokers and NodeStore own physical I/O.
-No per-session thread is created.
+No session gets its own thread.
 
-## Service phase versus session phase
+## Service phase and session phase
 
-The service phase describes whether the node is current. A session phase
-describes one hash acquisition. They are not coupled one-to-one: History and
-Generic sessions can run while the service remains Full, and a completed
-nonpreferred session does not promote the service.
+The service phase says whether the node is current. A session phase describes
+one hash. They are independent: History and Generic sessions can run while the
+service stays Full, and finishing a non-preferred session does not promote the
+service.
 
 ```mermaid
 stateDiagram-v2
@@ -380,14 +357,13 @@ stateDiagram-v2
     Full --> Stopping: shutdown
 ```
 
-`start_valid` can deliberately use a zero consensus-peer threshold. In that
-mode transport connectivity still pauses/resumes acquisition and removes peer
-ids, but does not force a service-mode demotion.
+With `start_valid` the consensus-peer threshold can be zero. Peer connectivity
+then still pauses and resumes acquisition and removes departed peer IDs, but
+does not change the service mode.
 
 ## Durability and handoff
 
-Structural completion, persistence, durability, delivery, installation, and
-publication are distinct gates:
+Each step is a separate gate:
 
 ```mermaid
 flowchart LR
@@ -398,64 +374,61 @@ flowchart LR
     INSTALL --> PUBLISH[Validated and published advancement]
 ```
 
-Storage failure produces no normal adoptable ledger. Completion delivery names
-the exact hash and acquisition id; LedgerMaster and NetworkOps still recheck
-current policy before installation or publication.
+A storage failure produces no ledger that can be adopted. The completion
+message names the exact hash and session; LedgerMaster and NetworkOps still
+recheck current policy before installing or publishing.
 
 ## History and validation acquisition
 
-- Current consensus/recovery work has priority over history.
-- History acquisition is phase-neutral once an LCL is installed.
-- The history floor is derived from the canonical application LCL and the
-  configured fetch depth, not from a secondary stale ledger slot.
-- A trusted validator waiter is replaced by its newer validation. Late
-  completion of the older hash stays reusable but cannot restore superseded
-  validation-trie support.
-- Removing an unacquired newer waiter does not erase the signer's older
-  acquired resident support; removal is hash-exact.
+- Current-ledger work goes before history.
+- Once an LCL is installed, history acquisition does not change the phase.
+- The history floor comes from the application's LCL and the configured fetch
+  depth.
+- A validator's newer validation replaces its older waiter. A late completion
+  of the older hash stays reusable but does not restore the old trie support.
+- Removing an unacquired newer waiter keeps the validator's older acquired
+  support; removal matches the exact hash.
 
-## Shutdown and database rotation
+## Shutdown
 
-Shutdown marks the registry stopping, cancels actor and scheduler identities,
-and makes later callbacks stale. App shutdown then stops overlay producers and
-worker/timer producers before storage and shared caches are released.
+Shutdown marks the registry as stopping and cancels session and scheduler
+identities, so later callbacks are stale. The application then stops overlay,
+worker and timer producers before releasing storage and shared caches.
 
-When NodeStore rotates, active acquisitions are invalidated or restarted at the
-new storage boundary. Cached immutable nodes remain reusable, but work tied to
-the retired physical store cannot complete a new actor.
+The store generation in `SessionRef` exists for a NodeStore that rotates. The
+fjall pruned store does not rotate, so in production the generation stays
+fixed.
 
 ## Observability
 
-Use these views together:
-
-- `server_info.state_accounting`: public operating-mode durations and
-  transitions;
-- actor details: reason, target, lifecycle, plan turns, pending reads,
-  packets, peers, and persistence state;
-- read-broker and worker-pool snapshots: bounded queue/admission pressure;
+- `server_info.state_accounting`: time spent in each operating mode and the
+  number of transitions;
+- `fetch_info`: per-session reason, target, lifecycle, plan turns, pending
+  reads, packets, peers and persistence state;
+- read-broker and worker-pool snapshots: queue and admission pressure;
 - `last_recovery_lcl_decision`: why a preferred candidate was adopted,
-  deferred, or ignored;
-- `complete_ledgers`, validated sequence, and repeated publication samples:
-  proof of real chain advancement.
+  deferred or ignored;
+- `complete_ledgers`, the validated sequence and repeated publication samples:
+  proof that the chain is advancing.
 
-One Full sample, rising RAM, or NodeStore writes alone do not prove sync. See
-[SYNCING.md](SYNCING.md) for the completion checklist.
+One Full sample, rising memory or NodeStore writes do not prove sync. See
+[SYNCING.md](SYNCING.md) for the checklist.
 
 ## Change checklist
 
-Before changing acquisition behavior, verify all of these invariants:
+Before changing acquisition behaviour, check that:
 
-1. NetworkOps never executes a SHAMap traversal or acquisition plan turn.
-2. One actor is the only mutable owner for each acquisition identity.
-3. Every asynchronous callback carries the exact acquisition identity and
-   generation needed to reject stale work.
-4. One live actor is coalesced per hash. Advisory recovery may retain useful
-   fetch work, but it never overrides the current preferred-LCL result.
-5. Session cancellation cannot erase reusable immutable cache/storage data.
-6. Structural completion cannot bypass storage, exact completion delivery, or
-   the accepted-boundary policy check.
-7. Packet pressure cannot bypass mailbox packet/byte limits.
-8. Current-ledger work remains ahead of History work.
-9. Only the NetworkOps strand writes public service mode.
-10. The corresponding `rippled` owner and call order were compared, not only
-    an isolated helper function.
+1. NetworkOps never runs a SHAMap traversal or plan turn.
+2. Each acquisition identity has exactly one mutable owner.
+3. Every asynchronous callback carries the identity and generation needed to
+   reject stale work.
+4. Each hash has one live session. Advisory recovery may keep fetch work but
+   never overrides the current preferred-LCL result.
+5. Cancelling a session cannot remove reusable cached or stored data.
+6. Structural completion cannot skip storage, exact delivery or the
+   accepted-boundary policy check.
+7. Packet pressure cannot bypass mailbox packet and byte limits.
+8. Current-ledger work stays ahead of history work.
+9. Only the NetworkOps strand writes the public service mode.
+10. You compared the matching rippled owner and call order, not just one
+    helper function.

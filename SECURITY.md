@@ -1,25 +1,20 @@
-# Security Policy
+# Security policy
 
-## Reporting a Vulnerability
+## Reporting a vulnerability
 
-If you discover a security vulnerability, please report it responsibly:
+Do not open a public GitHub issue. Report privately, either by email to
+tushar@wellarrive.com or through GitHub's private vulnerability reporting.
+Include a description, steps to reproduce and the impact. You will get an
+acknowledgement within 48 hours and a timeline for the fix.
 
-1. **Do NOT** open a public GitHub issue
-2. Email: tushar@wellarrive.com (or use GitHub's private vulnerability reporting)
-3. Include: description, reproduction steps, impact assessment
-4. We will acknowledge within 48 hours and provide a fix timeline
+## Supported versions
 
-## Supported Versions
+Only the latest release gets security fixes.
 
-| Version | Supported |
-|---------|----------|
-| latest  | ✅ |
-| < latest | ❌ |
+## Validator secrets
 
-## Validator Secrets
-
-Never include a validation seed, node-private key, RFC-1751 validation words,
-validator token, or `validator-keys.json` in a report. Redact credentials and
-private endpoints from configuration and logs. If a validator secret may have
-been exposed, stop using that identity and contact the maintainers privately
-before publishing details.
+Never include a validation seed, node private key, RFC 1751 validation words,
+validator token or `validator-keys.json` in a report. Redact credentials and
+private endpoints from configs and logs. If a validator secret may have been
+exposed, stop using that identity and contact the maintainers privately before
+publishing details.
