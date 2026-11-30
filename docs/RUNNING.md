@@ -1,110 +1,188 @@
-# Running Quaxar
+# Running quaxar
 
-Guide for node operators running the Rust implementation of the XRP Ledger server.
+How to install, run, monitor and maintain a quaxar node.
 
-## Capacity Planning
+## Capacity
 
-| Resource | Starting point | Notes |
-|----------|----------------|-------|
-| CPU | 4 modern cores | More cores help builds, RPC, acquisition, and jobs. |
-| RAM | 16 GiB testnet; 32 GiB public-network evaluation | Size for the chosen cache profile and workload. |
-| Disk | Fast SSD/NVMe | Capacity depends primarily on history and deletion policy. |
-| Network | Stable broadband with public peer ingress | Sustained catch-up and peer relay can be bandwidth intensive. |
+The installer checks the host against these figures and warns below the
+minimum.
 
-These are planning baselines, not guarantees. Measure the actual network,
-history, RPC traffic, and `[node_size]` profile before production use.
+| Resource | Minimum | Recommended |
+|----------|---------|-------------|
+| CPU | 4 cores | 8+ cores |
+| RAM | 16 GB | 32 GB |
+| Disk | 500 GB free | 1 TB NVMe |
+| Network | Stable broadband with inbound TCP 51235 | |
 
-## Supported Platforms
+Disk use depends mostly on `[ledger_history]` and `online_delete`. Measure
+your own network, RPC load and `[node_size]` before relying on a host.
 
-- Linux x86_64 (Ubuntu 22.04+, Debian 12+, RHEL 9+)
-- macOS arm64 (Apple Silicon)
-- macOS x86_64
-- Windows has a build/install script; server-service operation is not yet part
-  of the qualified platform matrix.
+## Platforms
 
-## Building from Source
+Release binaries are built for Linux x86_64 and aarch64 and for macOS x86_64
+and arm64 (Apple Silicon). Windows has a build-and-install script
+(`install.ps1`) but is not tested as a server platform. Per-thread priority
+(see [Systemd service](#systemd-service)) works on Linux only.
 
-### Automated Setup (recommended)
+## Installing
+
+### Installer
 
 ```bash
-# Download and run the interactive installer
 curl -sSf https://raw.githubusercontent.com/TusharPardhe/quaxar/main/install.sh -o install.sh
-chmod +x install.sh
-./install.sh
-
-# Or non-interactive (all defaults, local build)
-./install.sh -y
+bash install.sh       # interactive
+bash install.sh -y    # all defaults
 ```
 
-The installer will:
-- Assess your hardware and warn if below requirements
-- Let you choose Docker or local build
-- Install all dependencies
-- Build and install `quaxar` to your PATH
-- Generate config files with guided essential settings; set
-  `QUAXAR_ADVANCED_CONFIG=1` for the additional installer prompts
-- Optionally set up a systemd service
+The installer checks the hardware, lets you choose a local build or Docker,
+installs dependencies, builds `quaxar` with `cargo install`, writes a config,
+and can install a systemd service. It asks only the essential questions; set
+`QUAXAR_ADVANCED_CONFIG=1` for the rest. It writes `/etc/quaxar/quaxar.cfg`
+when it can use `sudo`, and `~/.config/quaxar/quaxar.cfg` otherwise.
 
-### Manual Setup
+### Manual build
 
-### Prerequisites
+Install Rust 1.90 or newer:
 
-**Rust toolchain (1.90+):**
 ```bash
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 ```
 
-**Linux (Ubuntu/Debian):**
+Then the system packages:
+
 ```bash
-sudo apt install build-essential pkg-config libssl-dev cmake git
+sudo apt install build-essential pkg-config libssl-dev cmake git   # Ubuntu/Debian
+brew install openssl cmake                                         # macOS
 ```
 
-**macOS:**
-```bash
-brew install openssl cmake
-```
-
-### Build & Install
+Build and install:
 
 ```bash
 git clone https://github.com/TusharPardhe/quaxar.git
 cd quaxar
-CC=clang CXX=clang++ cargo install --path xrpld/main --locked
+cargo install --path xrpld/main --locked
 ```
 
-This builds the release binary and installs it to `~/.cargo/bin/quaxar` (already in PATH).
-For the dedicated system service below, install a root-owned copy:
+This installs `~/.cargo/bin/quaxar`. For the dedicated service account below,
+install a root-owned copy:
 
 ```bash
 sudo install -o root -g root -m 0755 ~/.cargo/bin/quaxar /usr/local/bin/quaxar
 ```
 
-### Build Troubleshooting
+Build notes:
 
-**Rustc segfault during build (too many parallel jobs):**
+- The fjall node store is pure Rust, so storage needs no RocksDB or C++
+  toolchain.
+- If `rustc` crashes or the machine runs out of memory during the build, limit
+  parallel jobs: `CARGO_BUILD_JOBS=2 cargo install --path xrpld/main --locked`.
+  The installer does this on hosts with 16 GB of RAM or less.
+- An OpenSSL build failure usually means `libssl-dev` and `pkg-config` are
+  missing.
+- `.cargo/config.toml` has commented `clang` + `lld` linker settings for faster
+  links. Install both before enabling them.
+
+## Configuration
+
+Start from the repository `quaxar.cfg`. It binds RPC (5005) and WebSocket
+(6006) administration to `127.0.0.1` and peers to `0.0.0.0:51235`, and uses
+the fjall store at `/var/lib/quaxar/db/fjall` with `online_delete = 512`. On a
+persistent node also set `fast_load = 1` in `[node_db]` so restarts load the
+local ledger instead of starting from genesis.
+
+[CONFIGURATION.md](CONFIGURATION.md) describes every section. Docker uses the
+separate files in `infra/docker/`. Never expose an admin port publicly.
+
+## Starting the node
 
 ```bash
-CARGO_BUILD_JOBS=2 cargo install --path xrpld/main --locked
+RUST_LOG=info quaxar --conf quaxar.cfg
 ```
 
-**OpenSSL build failure:**
+For anything long-running, use systemd or Docker.
+
+## Systemd service
+
+Without the installer, create a service account and directories:
 
 ```bash
-sudo apt install libssl-dev pkg-config
+sudo useradd --system --home /var/lib/quaxar --shell /usr/sbin/nologin quaxar
+sudo install -d -o quaxar -g quaxar /var/lib/quaxar
+sudo install -d -o root -g quaxar -m 0750 /etc/quaxar
+sudo install -o root -g quaxar -m 0640 quaxar.cfg /etc/quaxar/quaxar.cfg
 ```
 
-### Build Notes
+Then create `/etc/systemd/system/quaxar.service`:
 
-- **No C/C++ node store:** The fjall node store is pure Rust, so the build needs
-  no `librocksdb-dev`, no `clang`, and no C++ toolchain for storage.
-- **Low-memory machines:** Use `CARGO_BUILD_JOBS=2` to limit parallelism
-- **Faster linking:** `.cargo/config.toml` contains commented examples. Install `clang` and `lld` before enabling the stanza for your target.
+```ini
+[Unit]
+Description=Quaxar XRP Ledger Node
+After=network-online.target
+Wants=network-online.target
 
-### Checksum-staged service deployment
+[Service]
+Type=simple
+User=quaxar
+Group=quaxar
+ExecStart=/usr/local/bin/quaxar --conf /etc/quaxar/quaxar.cfg
+Restart=on-failure
+RestartSec=10
+LimitNOFILE=65536
+LimitNICE=-15
+Environment=RUST_LOG=info
 
-For a Linux host that already has `quaxar.service`, build the exact clean
-checkout with all available CPUs and incremental artifacts disabled. Run the
-build as the checkout owner, not as root:
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now quaxar
+```
+
+The installer writes the same unit, but runs it as the user who ran the
+installer and points `ExecStart` at that user's `quaxar` binary.
+
+`LimitNICE=-15` lets the consensus thread raise itself to nice −15 without
+root, so it keeps getting CPU time when RPC load spikes. The pruned-store and graph-dropper
+threads lower themselves to nice +10, which needs no permission. Without the
+limit the node still runs, but logs `thread priority not raised` and keeps the
+consensus thread at nice 0. To add it to an existing unit, run
+`sudo systemctl edit quaxar`, add `LimitNICE=-15` under `[Service]`, and
+restart. Docker needs `--ulimit nice=35` instead (the bundled compose files set
+it). To check, run `ps -L -o ni,comm -p "$(pgrep -x quaxar)"`: the
+`networkops-stra` thread should show `-15`.
+
+## Docker
+
+```bash
+docker compose up -d
+```
+
+`docker-compose.yml` builds the image from the `Dockerfile` and:
+
+- mounts `infra/docker/quaxar.cfg` (or `$QUAXAR_CONFIG_FILE`) read-only at
+  `/etc/quaxar/quaxar.cfg`;
+- publishes admin RPC 5005 and WebSocket 6006 on host loopback only, and the
+  peer port 51235 on all interfaces;
+- sets `ulimits: nice: 35` and a 16 GB memory limit;
+- stores data in a named volume at `/var/lib/quaxar`.
+
+The entrypoint fixes ownership of an existing root-owned data volume once,
+then runs quaxar as the `quaxar` user. `docker-compose-testnet.yml` is the
+testnet equivalent; it mounts `infra/docker/quaxar-testnet.cfg` (or
+`$QUAXAR_TESTNET_CONFIG_FILE`). The [README](../README.md#docker) covers the
+data-volume name (`QUAXAR_DATA_VOLUME`) and migrating an old `xrpld.cfg`.
+
+## Upgrading
+
+### Checksum-staged deployment
+
+This procedure fits a Linux host that already runs `quaxar.service` from a
+symlink (`/opt/quaxar/bin/quaxar` here). Change the paths to match your
+layout.
+
+Build a clean checkout as its owner, not as root:
 
 ```bash
 set -euo pipefail
@@ -118,16 +196,8 @@ test -x target/release/quaxar
 sha256sum target/release/quaxar
 ```
 
-Validate the intended configuration with the newly built binary before the
-restart. Then checksum-stage that same binary, atomically replace the live
-symlink, and restart only the existing unit:
-
-For a persistent network node, set `fast_load = 1` in `[node_db]`. This makes
-normal service restarts hydrate the newest complete ledger from the relational
-database and NodeStore. Without `fast_load` (or an explicit `--load` startup
-flag), both Quaxar and rippled intentionally start from genesis and reacquire a
-network ledger. `fast_load` retains the safe first-install fallback to network
-bootstrap when no complete local ledger exists.
+Then validate the config with the new binary as the unit's account, stage the
+binary under its commit, swap the symlink atomically, and restart:
 
 ```bash
 set -euo pipefail
@@ -167,14 +237,14 @@ test "$(sha256sum "$(readlink -f "$live_link")" | awk '{print $1}')" = "$expecte
 echo "rollback=$previous"
 ```
 
-The procedure resolves ownership from the existing unit, including upgraded
-hosts that still run under a legacy account. After restart, sample
-`server_info`, `fetch_info`, local closed hashes, validated/published
-advancement, RSS, and the journal across several closes. Keep the prior staged
-path as the rollback target; do not declare readiness from process liveness or
-memory growth alone.
-If post-restart validation fails, atomically repoint the symlink and restart
-the same unit:
+The script reads the account from the unit, so it also works on hosts that
+still run under an older account. It refuses to continue unless the config
+sets `fast_load`, so the restart does not start from genesis.
+
+After the restart, sample `server_info`, `fetch_info`, local closed hashes,
+validated ledger progress, RSS and the journal over several ledger closes. A
+running process or growing memory does not show the node is healthy. If the
+checks fail, point the symlink back at the printed rollback path:
 
 ```bash
 set -euo pipefail
@@ -187,201 +257,62 @@ sudo mv -Tf "${live_link}.rollback" "$live_link"
 sudo systemctl restart quaxar.service
 ```
 
-## Configuration
+### Moving from an older layout
 
-Use the repository `quaxar.cfg` as the default starting point. The following is
-a smaller bare-metal example; detailed parameter explanations are kept in
-[CONFIGURATION.md](CONFIGURATION.md).
+Before you start, record the old unit's `User`, `Group`, `ExecStart`, config
+path, database paths and a tested rollback point. Build and stage the new
+binary before the outage. Then:
 
-```ini
-[server]
-port_rpc_admin_local
-port_peer
+1. Stop the old unit. Never run two daemons against one node store.
+2. Copy (do not move) the old config to `/etc/quaxar/quaxar.cfg`, update its
+   paths and listeners, and validate it.
+3. Move only the directories that config names, and fix their ownership.
+4. Start quaxar, leaving the old unit installed.
+5. Enable quaxar and disable the old unit only after the node stays `full` or
+   `proposing`, the closed and validated ledgers advance, modes stop changing,
+   and the database is writable.
 
-[port_rpc_admin_local]
-port = 5005
-ip = 127.0.0.1
-protocol = http
-admin = 127.0.0.1
+On failure, stop quaxar, restore the paths and ownership, and start the old
+unit. A host that deliberately keeps running `quaxar.service` under an `xrpld`
+account must keep that ownership in deployment commands until it is migrated.
 
-[port_peer]
-port = 51235
-ip = 0.0.0.0
-protocol = peer
+## ConfidentialTransfer native library
 
-[node_size]
-medium
+ConfidentialTransfer proofs need the official `mpt-crypto/1.0.2` C library.
+The amendment is not supported in this release, so a normal deployment needs
+no library.
 
-[node_db]
-type = fjall
-path = /var/lib/quaxar/db/fjall
-online_delete = 512
-advisory_delete = 0
+If `QUAXAR_MPT_CRYPTO_LIBRARY` is set, startup loads that library, resolves
+every required symbol and runs pinned ABI test vectors. A missing,
+incompatible or failing library is then a fatal startup error. The same check
+will be mandatory in a release that supports the amendment. To deploy it:
 
-[database_path]
-/var/lib/quaxar/db
+- build the shared library from the pinned Conan package
+  (`mpt-crypto/*:shared=True`, with its pinned OpenSSL, secp256k1 and zlib);
+- install the versioned file next to the binary (`libmpt-crypto.so.1` on
+  Linux, `libmpt-crypto.1.dylib` on macOS, `mpt-crypto.dll` on Windows) with
+  its runtime dependencies, and record checksums for all of them;
+- set an absolute path in the unit:
 
-[ledger_history]
-256
+  ```ini
+  Environment=QUAXAR_MPT_CRYPTO_LIBRARY=/opt/quaxar/lib/libmpt-crypto.so.1
+  ```
 
-[validator_list_sites]
-https://vl.ripple.com
+- check the dependencies with `ldd` (Linux) or `otool -L` (macOS), restart,
+  and confirm the journal shows no native library error.
 
-[validator_list_keys]
-ED2677ABFFD1B33AC6FBC3062B71F1E8397C1505E1C42C64D11AD1B28FF73F4734
-
-[ips]
-s1.ripple.com 51235
-s2.ripple.com 51235
-```
-
-### Validator List
-
-Configure the trusted validator-list publisher directly in `quaxar.cfg`:
-
-```ini
-[validator_list_sites]
-https://vl.ripple.com
-
-[validator_list_keys]
-ED2677ABFFD1B33AC6FBC3062B71F1E8397C1505E1C42C64D11AD1B28FF73F4734
-```
-
-### Configuration Sections
-
-| Section | Purpose |
-|---------|---------|
-| `[server]` | Lists port definitions to activate |
-| `[port_*]` | Port binding: port number, IP, protocol (http/ws/peer) |
-| `[node_db]` | Database backend (fjall), path, deletion policy |
-| `[node_size]` | Memory tuning: tiny, small, medium, large, huge |
-| `[validator_list_sites]` | URLs to fetch trusted validator lists |
-| `[validator_list_keys]` | Public keys of validator list publishers |
-| `[ips]` | Peer endpoints to connect to on startup |
-
-See [CONFIGURATION.md](CONFIGURATION.md) for operator-facing config sections
-and compatibility notes.
-
-The root example binds HTTP/WebSocket administration to `127.0.0.1` and is safe
-for the bare-metal service below. Docker Compose uses separate files under
-`infra/docker/` that listen inside the container while publishing admin ports
-only on host loopback. Never expose an admin listener publicly.
-
-## Starting the Node
-
-```bash
-RUST_LOG=info ./target/release/quaxar --conf quaxar.cfg
-```
-
-Background:
-```bash
-RUST_LOG=info nohup ./target/release/quaxar --conf quaxar.cfg > quaxar.log 2>&1 &
-```
-
-## Systemd Service
-
-Create a dedicated account and writable state directories when not using the
-interactive installer:
-
-```bash
-sudo useradd --system --home /var/lib/quaxar --shell /usr/sbin/nologin quaxar
-sudo install -d -o quaxar -g quaxar /var/lib/quaxar
-sudo install -d -o root -g quaxar -m 0750 /etc/quaxar
-sudo install -o root -g quaxar -m 0640 quaxar.cfg /etc/quaxar/quaxar.cfg
-```
-
-Then create `/etc/systemd/system/quaxar.service`:
-
-```ini
-[Unit]
-Description=Quaxar XRP Ledger Node
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-User=quaxar
-Group=quaxar
-ExecStart=/usr/local/bin/quaxar --conf /etc/quaxar/quaxar.cfg
-Restart=on-failure
-RestartSec=10
-LimitNOFILE=65536
-LimitNICE=-15
-Environment=RUST_LOG=info
-
-[Install]
-WantedBy=multi-user.target
-```
-
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable --now quaxar
-```
-
-`LimitNICE=-15` lets the consensus thread raise its own priority to nice −15
-without root, so heavy RPC load cannot starve it. Without it the node still
-runs, but logs `thread priority not raised` at startup. For an existing unit,
-add the line with `sudo systemctl edit quaxar` and restart. Docker needs
-`--ulimit nice=35` (already set in the bundled compose files). Check the result
-with `ps -L -o ni,comm -p "$(pgrep -x quaxar)"`: `networkops-stra` should show
-`-15`.
-
-For an older or custom-layout host, first record the unit's `User`, `Group`,
-`ExecStart`, config path, database paths, and a tested rollback point. Build and
-stage the new binary before the outage; then stop both old and new units before
-moving data or changing ownership. Copy (do not remove) the protected legacy
-config to `/etc/quaxar/quaxar.cfg`, update and validate its paths/listeners, and
-transfer only the directories actually named by that config. Start Quaxar
-without disabling the old unit, require sustained `full`/`proposing` operation,
-advancing local-closed and validated ledgers, no recurring mode churn, and a
-writable database before enabling Quaxar and disabling the old unit. On
-failure, stop Quaxar, restore paths/ownership, and restart the old unit. Never
-run both daemons against one node store. Deployments that still intentionally run
-`quaxar.service` under an `xrpld` account must keep that ownership in deployment
-commands until this explicit cutover is performed.
-
-### ConfidentialTransfer native artifact
-
-ConfidentialTransfer proof verification uses the official
-`mpt-crypto/1.0.2` C ABI. It is a consensus dependency, not an optional RPC
-accelerator. Releases must keep the amendment unsupported until exact replay
-certification is complete. Once a release advertises support, package the
-versioned native library beside the Quaxar binary and set an absolute path in
-the service unit:
-
-```ini
-Environment=QUAXAR_MPT_CRYPTO_LIBRARY=/opt/quaxar/lib/libmpt-crypto.so.1
-```
-
-On macOS the versioned artifact is `libmpt-crypto.1.dylib`; Windows uses
-`mpt-crypto.dll`. Build the shared artifact from the pinned Conan package with
-`mpt-crypto/*:shared=True` and its pinned OpenSSL, secp256k1, and zlib
-dependencies. Stage those runtime dependencies, preserve the major-versioned
-name, ownership, and mode, and record checksums for the binary and every native
-library in the deployment manifest. Do not point production at an unversioned
-developer build.
-
-At startup Quaxar resolves every required symbol and runs pinned context-hash
-ABI vectors before starting application components. A supported release with a
-missing library, or any explicitly configured path that is missing,
-ABI-incompatible, or fails the vectors, is a fatal startup error. After
-staging, verify the runtime dependency closure (`ldd` on Linux or `otool -L` on
-macOS), restart the service, and confirm the journal contains no native
-capability failure. Staging only the `quaxar` executable is insufficient for a
-ConfidentialTransfer-capable release.
+Do not use an unversioned developer build in production.
 
 ## Monitoring
 
-### Liveness and readiness
+### Health and readiness
 
 ```bash
-quaxar health
-# Exit code 0 = reachable (including while syncing)
-# Exit code 1 = unreachable (down)
+quaxar health   # exit 0: reachable (including while syncing); exit 1: down
 ```
 
-`health` is a liveness check, not a readiness gate. Sample these commands over
-multiple ledger closes before declaring a node ready:
+`health` checks reachability only. Before calling a node ready, sample these
+over several ledger closes:
 
 ```bash
 quaxar ledger-closed
@@ -391,33 +322,33 @@ quaxar fetch-info
 quaxar get-counts
 ```
 
-Or via RPC:
+Or over RPC:
 
 ```bash
 curl -s http://127.0.0.1:5005 -d '{"method":"server_info"}' | jq .result.info.server_state
 ```
 
-A non-validator node normally progresses through `connected`, `syncing`, `tracking`, and `full`; it must not enter `proposing` without validator credentials.
+A non-validator moves through `connected`, `syncing`, `tracking` and `full`.
+It never reaches `proposing`, which needs validator keys.
 
-On a fresh database, an early small local ledger sequence is only the bootstrap
-chain. The process can consume substantial RAM while the shared NodeFamily
-fills from partial state trees and still remain unready. Require installation
-of a current network LCL and consecutive canonical validated/published
-advances; neither a target RSS nor one `full` sample is a readiness test.
+On a fresh database the first small local ledger sequence is only the
+bootstrap chain. The node can use a lot of RAM while it fills its cache from
+partial state trees and still not be ready. It is ready once it has installed
+a current network ledger and its validated ledger keeps advancing with the
+network. Neither a memory figure nor one `full` sample shows that.
 
-### System Time
+### System time
 
-Quaxar reads the host operating system's UTC clock. On hosts where NTP can be
-configured, use your platform's standard time synchronisation:
+quaxar uses the host's UTC clock. Where you can, run the platform's NTP
+service:
 
 ```bash
 timedatectl status
 sudo timedatectl set-ntp true
 ```
 
-**For LXC containers, Docker, or managed VPS** where host NTP cannot be
-configured, quaxar supports a built-in SNTP client via the `[sntp_servers]`
-configuration section (matching rippled's former `[sntp_servers]` support):
+Where you cannot (LXC, Docker, managed VPS), list servers in `[sntp_servers]`
+and quaxar applies the measured offset itself, as rippled once did:
 
 ```ini
 [sntp_servers]
@@ -427,193 +358,155 @@ time.nist.gov
 pool.ntp.org
 ```
 
-When configured, quaxar queries these servers in the background and applies the
-computed clock offset to the node's time. This ensures correct time
-synchronisation even in containerised environments where the host kernel's NTP
-daemon is inaccessible.
+Use one of the two before running a production node.
 
-Use your platform's standard NTP service or the `[sntp_servers]` section before
-running a production node.
-
-### Database Usage
+### Disk and counters
 
 ```bash
 quaxar db-stats --conf /etc/quaxar/quaxar.cfg
-```
-
-Shows the configured node-store path, fjall data file sizes, total disk
-usage, and live node-store counters when the local RPC server is reachable.
-
-For raw counters:
-
-```bash
 quaxar get-counts
 ```
 
-For one-off RPC checks:
+`db-stats` shows the node-store path, fjall file sizes, total disk use and,
+when RPC is reachable, live node-store counters. `get-counts` prints the raw
+counters, including the fjall sizing values described in
+[CONFIGURATION.md](CONFIGURATION.md#sizing-compaction_base_mb).
+
+### Prometheus
+
+There is no `/metrics` endpoint. The `quaxar-metrics` crate defines `quaxar_*`
+instruments and records some acquisition and mode events, but the `quaxar`
+binary never starts its exporter. Monitor with `server_info`, `fetch_info`,
+`get_counts`, the supervisor and host metrics.
+
+## Logs
+
+`RUST_LOG` sets the level and per-module filters:
 
 ```bash
-quaxar server-info
-quaxar server-state
-quaxar rpc ledger '{"ledger_index":"validated"}'
-```
-
-### Prometheus metrics
-
-The `quaxar-metrics` package defines `quaxar_*` Prometheus instruments and the
-runtime currently records acquisition queue/latency and operating-mode events.
-Normal `quaxar` bootstrap does not initialize the package's HTTP exporter, so
-the standard binary and Docker Compose files do not expose a `/metrics`
-endpoint. Use `server_info`, `fetch_info`, `get_counts`, the process supervisor,
-and host monitoring for packaged deployments. A custom embedding may call the
-metrics package's `init_prometheus` API, but that is an application integration
-surface rather than a supported `quaxar.cfg` setting.
-
-## Log Management
-
-Control log verbosity with the `RUST_LOG` environment variable:
-
-```bash
-# Levels: error, warn, info, debug, trace
 RUST_LOG=info quaxar --conf quaxar.cfg
-
-# Per-module control
 RUST_LOG=info,consensus=debug,overlay=warn quaxar --conf quaxar.cfg
 ```
 
-Change at runtime:
+Change the level at runtime with `quaxar log-level debug`.
 
-```bash
-quaxar log-level debug
-```
-
-`quaxar log-rotate` is currently a compatibility no-op because the runtime
-does not own a logfile; use the systemd/Docker supervisor's rotation policy.
+By default the node logs to stdout for systemd or Docker to collect. With
+`[debug_logfile]` it writes its own file and rotates it at 256 MB, keeping 8
+old files (see [CONFIGURATION.md](CONFIGURATION.md#debug_logfile)).
+`quaxar log-rotate` does nothing.
 
 ## Rebuilding the NodeStore with Current Options
 
 **IMPORTANT:** fjall saves each keyspace's options when the keyspace is
-created and reuses them on every open. A change to the nodes keyspace options
-(for example partitioned indexes, #135) applies only to stores created after
-it. Check with `fjall-inspect` on a hard-linked snapshot: `index_region None`
-means whole-table indexes.
+created and reuses them on every open. A change to the node keyspace options,
+such as partitioned indexes (#135) or `compaction_base_mb`, applies only to
+stores created after it.
 
-`tools/fjall-rebuild` rewrites a stopped store into a new one with the current
-options, keeping all data and pruning bookkeeping, so nothing is downloaded
-again. Measured on mainnet (2026-11-06, 59.5M nodes, 4-core ARM): 191 s copy
-plus 160 s compaction.
+`tools/fjall-rebuild` copies a stopped store into a new one with the current
+options. It keeps all data and pruning bookkeeping, so nothing is downloaded
+again, and it drops all deleted entries because it copies each live node once.
+It sets the new store's `compaction_base_mb` from `FJALL_REBUILD_BASE_MB`
+(default `2048`, the quaxar default); set the same value in `[node_db]`. The
+tool's node keyspace options must match `keyspace_options` in
+`xrpld/nodestore/src/backends/fjall_backend.rs`. You need free disk of about
+twice the store size during compaction.
+
+The examples use the default paths (`/var/lib/quaxar/db/fjall` for the store,
+`/var/lib/quaxar/db` for the SQLite files) and the `quaxar` service account.
+Run the tool as the service account so it creates no root-owned files.
 
 ```bash
 cargo build --release --manifest-path tools/fjall-rebuild/Cargo.toml
 sudo systemctl stop quaxar
-sudo ./tools/fjall-rebuild/target/release/fjall-rebuild \
-    /srv/quaxar/rippled/db/fjall /srv/quaxar/rippled/db/fjall.new
-sudo mv /srv/quaxar/rippled/db/fjall /srv/quaxar/fjall.old
-sudo mv /srv/quaxar/rippled/db/fjall.new /srv/quaxar/rippled/db/fjall
-sudo chown -R rippled:rippled /srv/quaxar/rippled/db/fjall
+sudo -u quaxar ./tools/fjall-rebuild/target/release/fjall-rebuild \
+    /var/lib/quaxar/db/fjall /var/lib/quaxar/db/fjall.new
+sudo mv /var/lib/quaxar/db/fjall /var/lib/quaxar/fjall.old
+sudo mv /var/lib/quaxar/db/fjall.new /var/lib/quaxar/db/fjall
 sudo systemctl start quaxar
 ```
 
-The tool's nodes options must match `keyspace_options` in
-`xrpld/nodestore/src/backends/fjall_backend.rs`. It creates the new store with
-`compaction_base_mb` from `FJALL_REBUILD_BASE_MB` (default `2048`, the quaxar
-default); set the same value in `[node_db]`. Keep the old directory until the
-node has run cleanly.
-Needs free disk of about twice the store size during compaction. The copy
-writes each node once and no tombstones, so a plain rebuild also removes all
-deleted entries.
+Keep the old directory until the node has run cleanly. On mainnet
+(2026-11-06, 59.5M nodes, 4-core ARM) the copy took 191 s and compaction
+160 s.
 
 ### Dropping untracked nodes (`--reachable`)
 
-Nodes written before the leak fix (`docs/design/2026-11-09-pruned-store-leak.md`)
-are in no retained ledger and in none of the pruning bookkeeping, so the
-pruned store never deletes them. `--reachable` copies only the `nodes` entries
-that are:
+Nodes written before the leak fix
+([design note](design/2026-11-09-pruned-store-leak.md)) belong to no retained
+ledger and to none of the pruning bookkeeping, so the pruned store never
+deletes them. `--reachable` copies only the `nodes` entries that are:
 
-- reachable from a ledger at or above the retained floor (`meta/pruned_to + 1`):
-  the state, transaction and header roots of each such row in `ledger.db` and
-  `ledger_headers.db`, plus the claimed and completed state roots in `meta`;
+- reachable from a ledger at or above the retained floor
+  (`meta/pruned_to + 1`): the state, transaction and header roots of each such
+  row in `ledger.db` and `ledger_headers.db`, plus the claimed and completed
+  state roots in `meta`;
 - named by a `counts`, `notebook` or `unclaimed` row;
 - ledger header objects.
 
 All other keyspaces are copied whole. The copy stops if the claimed state tree
 is incomplete in the old store. After compaction the tool walks every root
-again in the new store and fails unless it finds exactly the nodes found in
+again in the new store and fails unless it finds exactly the nodes it found in
 the old one.
-
-Run it as the service user, so that SQLite creates no root-owned files beside
-the databases:
 
 ```bash
 sudo systemctl stop quaxar
-sudo -u rippled ./tools/fjall-rebuild/target/release/fjall-rebuild --reachable \
-    /srv/quaxar/rippled/db/fjall /srv/quaxar/rippled/db/fjall.new /srv/quaxar/rippled/db
-sudo mv /srv/quaxar/rippled/db/fjall /srv/quaxar/fjall.old
-sudo mv /srv/quaxar/rippled/db/fjall.new /srv/quaxar/rippled/db/fjall
+sudo -u quaxar ./tools/fjall-rebuild/target/release/fjall-rebuild --reachable \
+    /var/lib/quaxar/db/fjall /var/lib/quaxar/db/fjall.new /var/lib/quaxar/db
+sudo mv /var/lib/quaxar/db/fjall /var/lib/quaxar/fjall.old
+sudo mv /var/lib/quaxar/db/fjall.new /var/lib/quaxar/db/fjall
 sudo systemctl start quaxar
 ```
 
-`--reachable-dry-run <store> <db-dir>` walks and counts without writing. It can
-run on a hard-linked copy of the store (journals and version files copied,
-`keyspaces/*/tables` linked with `cp -al`) and of the SQLite files. The walk's
-node set takes about 75 bytes per node (2.2 GB at 30M nodes), plus the block
-cache (`FJALL_REBUILD_CACHE_MB`, default 2048). Beside a live node on an 8 GB
-host that does not fit: a dry run there with a 2.2 GB cap was killed at the
-end of the claimed tree walk.
+`--reachable-dry-run <store> <db-dir>` walks and counts without writing. It
+can run on a hard-linked copy of the store (copy the journals and version
+files, link `keyspaces/*/tables` with `cp -al`) and of the SQLite files. The
+walk needs about 75 bytes per node (2.2 GB at 30M nodes) plus the block cache
+(`FJALL_REBUILD_CACHE_MB`, default 2048). That does not fit next to a live node
+on an 8 GB host: a dry run there with a 2.2 GB cache was killed at the end of
+the claimed-tree walk.
 
-Measured on mainnet (2026-11-25, 4-core ARM, NVMe): 30.4M of 76.3M nodes kept
-(11.3 GB of 37.3 GB), the store went from 28.0 GB to 6.4 GB on disk, and the
-run took 22.5 minutes: 10.5 min walking, 2 min copying, 1 min compacting,
-8.7 min verifying. Peak memory was 6.1 GB. The walk is bound by random reads
-(about 48k nodes/s with 16 threads, `FJALL_REBUILD_THREADS`). The node was
-proposing 3 minutes after the start.
+On mainnet (2026-11-25, 4-core ARM, NVMe) it kept 30.4M of 76.3M nodes
+(11.3 GB of 37.3 GB), and the store shrank from 28.0 GB to 6.4 GB on disk. The
+run took 22.5 minutes: 10.5 walking, 2 copying, 1 compacting and 8.7
+verifying, with 6.1 GB peak memory. The walk is limited by random reads, about
+48k nodes/s with 16 threads (`FJALL_REBUILD_THREADS`). The node was proposing
+3 minutes after it started.
 
 ## Priming the NodeStore from a Snapshot
 
-A snapshot transfers immutable node objects from an existing node. Importing
-one can reduce later network fetches, but it does not currently install
-relational ledger metadata, select the snapshot ledger as the startup LCL, or
-bypass normal network synchronization by itself.
+A snapshot copies node objects from an existing node. Loading one reduces
+later network fetches, but the node still syncs normally: the snapshot does
+not install relational ledger data or become the startup ledger.
 
-**On the source node (online):**
+On the source node, while it runs:
 
 ```bash
 quaxar export-snapshot --output /var/lib/quaxar/snapshots/bootstrap.xrpls
 ```
 
-The node exports in a background job and remains online. The CLI displays a
-spinner while it polls the admin `snapshot_status` RPC, then reports completion
-or failure and the resulting file size. On an older node without
-`snapshot_status`, the CLI reports that export was started and instructs the
-operator to monitor snapshot logs instead. The snapshot uses LZ4-compressed
-chunks with SHA-256 integrity verification; duration depends on store size and
-host I/O.
-
-**On the new node (stopped):**
+On the new node, while it is stopped:
 
 ```bash
 quaxar load-snapshot --input /path/to/snapshot.xrpls --conf /etc/quaxar/quaxar.cfg
 ```
 
-The CLI displays a spinner while it imports and verifies all chunk and final
-file hashes. After it reports completion, start the node normally. Network
-acquisition can reuse matching objects from the primed NodeStore while the node
-establishes its current validated chain and relational metadata normally.
+The snapshot is made of LZ4-compressed chunks, each with a SHA-256 hash that
+the loader verifies. Start the node normally afterwards. See
+[CLI.md](CLI.md#snapshots) for the flags and signed snapshots, and
+[SYNCING.md](SYNCING.md) for other ways to sync.
 
-See [CLI.md](CLI.md) for command details and [SYNCING.md](SYNCING.md) for
-alternative sync methods.
-
-## Common Issues
+## Common issues
 
 | Problem | Cause | Fix |
 |---------|-------|-----|
-| OOM during sync | Cache/workload exceeds available memory | Select a smaller `[node_size]`, reduce competing workloads, or add RAM |
-| OpenSSL build failure | Missing system OpenSSL | `sudo apt install libssl-dev pkg-config` |
-| Node stuck in "connected" | No suitable current LCL has been installed | Check peers and trust data, preferred target, coordinator sessions/phase, `last_recovery_lcl_decision`, recovery latch, and current-open freshness |
-| Node reports "disconnected" with peers listed | Active peer count is below `[network_quorum]` | Compare the configured threshold with repeated peer counts; retained peers may still serve acquisition while consensus is paused |
-| Slow sync | Slow storage, limited bandwidth, or unstable peers | Use fast SSD storage and verify sustained network throughput and peer stability |
-| Full/proposing repeatedly returns to syncing | Preferred-LCL reconciliation is not converging | Compare repeated local closed, validated, published, and coordinator phase identities; capture mode-transition logs and `last_recovery_lcl_decision` |
-| Validated advances while local closed/coordinator LCL lags | Local consensus or recovery-anchor state is stale | Capture `server_info`, `ledger-closed`, `fetch-info`, session counters, and a redacted config; do not treat RAM growth as proof of correctness |
-| Port already in use | Another process on same port | Check with `lsof -i :51235`, change port in config |
-| No peers connecting | Firewall blocking port 51235 | Open TCP 51235 inbound |
-| Linker error after enabling optional config | The selected linker is unavailable | Install the configured linker or comment out only the operator-enabled target stanza |
+| `thread priority not raised` in the log | No `LimitNICE` (systemd) or `nice` ulimit (Docker) | Add `LimitNICE=-15` or `--ulimit nice=35` and restart |
+| OOM during sync | Cache and workload exceed memory | Use a smaller `[node_size]`, cut other workloads, or add RAM |
+| Stuck in `connected` | No current network ledger installed yet | Check peers, validator lists, `fetch-info` sessions and phase, and `last_recovery_lcl_decision` |
+| `disconnected` with peers listed | Peer count below `[network_quorum]` | Compare the threshold with repeated peer counts |
+| Slow sync | Slow disk, limited bandwidth or unstable peers | Use SSD/NVMe and check sustained throughput and peer stability |
+| `full`/`proposing` keeps dropping to `syncing` | Preferred-ledger choice not converging | Sample local closed, validated and `fetch-info` phase repeatedly; capture mode-change logs and `last_recovery_lcl_decision` |
+| Validated advances but local closed lags | Stale local consensus or recovery state | Capture `server_info`, `ledger-closed`, `fetch-info`, session counters and a redacted config |
+| Missed ledgers about every 30 minutes, `fjall_base_undersized = 1` | `compaction_base_mb` too small for a pruned store | Rebuild the store with `fjall_recommended_base_mb` (see [CONFIGURATION.md](CONFIGURATION.md#sizing-compaction_base_mb)) |
+| Port already in use | Another process on the port | `lsof -i :51235`, then change the port |
+| No inbound peers | Firewall blocks 51235 | Open TCP 51235 inbound |
+| Linker error after editing `.cargo/config.toml` | Configured linker missing | Install `clang` and `lld`, or comment the stanza out again |

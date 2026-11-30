@@ -1,38 +1,32 @@
 # Architecture
 
-Quaxar is a Rust implementation of an XRP Ledger server. Its runtime follows
-the ownership and sequencing model used by `rippled`, while using Rust crates,
-channels, and explicit shared-state boundaries. The `xrpld/` directory name is
-retained intentionally so source paths remain easy to compare with upstream;
-operator-facing package prefixes, installed programs, configuration, metrics,
-and services use the Quaxar name. Generic internal crates keep concise domain
-names such as `ledger`, `rpc`, and `server`.
+quaxar is an XRP Ledger server written in Rust. It keeps `rippled`'s ownership
+and ordering model: one owner for each piece of shared state, with other work
+handed to it through queues. The source keeps the `xrpld/` directory name so
+files are easy to compare with upstream. Packages, binaries, config, metrics and
+services use the `quaxar` name; internal crates use short domain names such as
+`ledger`, `rpc` and `server`.
 
 ## Runtime ownership
 
-`ApplicationRoot` owns the application-wide services and long-lived state. It
-wires the overlay, PeerFinder, resource manager, JobQueue, NodeStore, SHAMap
-`NodeFamily`, the typed acquisition coordinator and per-hash registries,
-LedgerMaster state, validations, validator lists, consensus, RPC, and shutdown
-tree.
+`ApplicationRoot` owns the long-lived services: overlay and PeerFinder, resource
+manager, JobQueue, NodeStore, the SHAMap `NodeFamily`, the acquisition
+coordinator and its per-hash registry, LedgerMaster, validations, validator
+lists, consensus, RPC and the shutdown tree.
 
-Network and consensus mutations are serialized through the application-owned
-NetworkOps strand. Work that may block or run in parallel is admitted to the
-JobQueue or a bounded subsystem worker; completion is handed back to the owner
-that is allowed to publish the result. This avoids competing owners for the
-closed, validated, and published ledger heads.
+The NetworkOps strand is the single owner of network and consensus state. Work
+that blocks or runs in parallel goes to the JobQueue or a bounded worker pool,
+and its result is handed back to the owner allowed to publish it. No two owners
+compete for the closed, validated and published ledger heads.
 
-Consensus quorum and acquisition transport are separate facts. Falling below
-the configured peer threshold changes the operating phase without discarding
-still-usable peer sessions. Conversely, a zero-threshold `start_valid` runtime
-continues consensus without peers while phase-neutral transport updates still
-remove departed peer IDs and pause or resume acquisition work.
+Consensus quorum and peer transport are separate. Falling below the configured
+peer threshold changes the operating mode but keeps usable peer sessions. With
+`start_valid` the threshold is zero: consensus runs without peers, and peer
+changes still pause or resume acquisition.
 
-The main runtime also owns HTTP/WebSocket listeners, the peer overlay runtime,
-periodic maintenance, and ordered shutdown. Instrumentation records through
-the metrics crate, but the current bootstrap does not initialize a Prometheus
-exporter. Components register with the stop tree so producers stop before the
-consumers and storage they use.
+Components register with the stop tree, so producers stop before the queues and
+storage they use. Metrics are recorded through the `quaxar-metrics` crate, but
+bootstrap does not start a Prometheus exporter.
 
 ```mermaid
 flowchart TB
@@ -56,11 +50,61 @@ flowchart TB
     STORE --> LEDGER
 ```
 
-The acquisition coordinator deserves its own detailed design because it is the
-orchestrator across policy, peer transport, SHAMap traversal, persistence, and
-durable handoff while remaining independent of their concrete implementations.
-See [ACQUISITION.md](ACQUISITION.md) for its ownership model, event/effect
-loop, state machines, backpressure lanes, and end-to-end sequence diagrams.
+The acquisition coordinator has its own document,
+[ACQUISITION.md](ACQUISITION.md), covering ownership, the event/effect loop,
+state machines, backpressure and sequence diagrams.
+
+## Threads
+
+| Thread (name) | Count | What runs there | Source |
+| --- | --- | --- | --- |
+| `networkops-strand` | 1 | All consensus work: proposals, tx-set completions, heartbeat handling, `doAccept → endConsensus → startRound`, preferred-LCL checks and mode changes. It reads a FIFO command queue (`ConsensusIngress`, a bounded `std::sync::mpsc::sync_channel` of 1,024). Trusted proposals block when the queue is full; accepts retry. | `xrpld/app/src/network/network_ops_strand.rs`, `xrpld/app/src/runtime/component_runtime.rs` |
+| `JobQueue-N` | 2 + min(cores, 4) by default | Jobs of every `JobType`. The heartbeat timer (`JtNetopTimer`) and accept (`JtAccept`) jobs only post a command to the strand's queue; the work itself runs on the strand. Other jobs include transactions, ledger requests and data, validations, writes and fetch packs. | `xrpld/app/src/job/job_queue.rs`, `default_job_queue_threads` in `xrpld/app/src/bootstrap/bootstrap.rs` |
+| `quaxar-server-<port>` | 1 per RPC listener | A Tokio runtime with 4 workers and up to 128 blocking threads for HTTP and WebSocket RPC. | `xrpld/server/src/runtime/runtime.rs` |
+| `quaxar-overlay-session` | Tokio default (one per core) | Peer sessions. | `xrpld/overlay/src/runtime/overlay_impl.rs` |
+| `quaxar-peerfinder` | 1 | PeerFinder slot and connection management. | `xrpld/app/src/runtime/overlay_runtime.rs` |
+| `start-mode-consensus` | 1 | Overlay service loop: serves GetLedger requests, drains completed acquisitions, processes fetch packs and inbound transactions. | `xrpld/app/src/bootstrap/bootstrap.rs` |
+| `acquisition-owner` | 1 | The acquisition coordinator, in 5 ms slices. | `xrpld/app/src/ledger/inbound_ledgers/registry.rs` |
+| `quaxar-acq-pool-N`, `ledger-data-N` | 3 each | Ledger-data work, matching rippled's `JtLedgerData` limit of 3. | `inbound_ledgers/worker_pool.rs`, `xrpld/acquisition/src/runner.rs` |
+| `pruned-store` | 1 | Continuous online deletion. | `xrpld/app/src/shamap/pruned_driver.rs` |
+| `quaxar-graph-drop` | 1 | Frees large ledger graphs off the hot path (queue of 64). | `xrpld/app/src/network/background_dropper.rs` |
+| `io svc #N` | 6, or `[io_workers]` | Application I/O runtime. | `xrpld/app/src/state/basic_app.rs` |
+
+JobQueue size depends on `[node_size]` and the core count: `large` on 8 or more
+cores uses 4 + min(cores, 6), `huge` on 16 or more cores uses 6 + min(cores, 8),
+and standalone mode uses 1. `[workers]` overrides the formula.
+
+### RPC lanes
+
+`xrpld/server/src/transport/router.rs` admits each request through one of three
+semaphores, per listener:
+
+| Lane | Permits | Methods |
+| --- | --- | --- |
+| `p0` | 128 | `submit`, `fee` |
+| `p1` | 2 × handler threads | Every method not in `p0` or `p2` |
+| `p2` | handler threads | Heavy pages: `ledger_data`, `book_offers`, `account_objects`, `account_tx`, `account_lines`, `account_offers`, `account_nfts`, `account_channels`, `ledger`, `tx_history`, `noripple_check`, `gateway_balances` |
+
+Handler threads default to the core count (at least 2) and can be set with
+`QUAXAR_RPC_HANDLER_THREADS`. `ping` and `random` run inline on the async
+worker; every other handler runs on the blocking pool. When `p1` or `p2` is
+full and the server reports itself unhealthy, non-admin requests get `tooBusy`.
+
+### Thread priority
+
+rippled does not change thread priorities. On Linux, quaxar sets a per-thread
+nice value (`xrpld/app/src/runtime/thread_priority.rs`):
+
+| Thread | Nice |
+| --- | --- |
+| `networkops-strand` | -15 |
+| `pruned-store` | +10 |
+| `quaxar-graph-drop` | +10 |
+
+Raising priority needs `LimitNICE=-15` in the systemd unit or
+`--ulimit nice=35` in Docker. Without it quaxar logs `thread priority not
+raised` and the strand runs at nice 0. Threads spawned from the strand start
+at nice 0 (`SCHED_RESET_ON_FORK`). Other platforms skip this step.
 
 ## Ledger flow
 
@@ -85,123 +129,104 @@ flowchart TD
     HEADS --> OUTPUT[RPC views, history,<br/>and relational metadata]
 ```
 
-The acquisition coordinator serializes typed events into phase transitions and
-effects. A bounded recovery acquisition may retain a stable fetch anchor so a
-moving peer tip does not discard useful traversal work. That anchor is
-advisory: it never replaces the current rippled-compatible preferred-LCL
-decision, selects `networkClosed`, vetoes an accepted consensus result, or
-changes the consensus parent. Only NetworkOps' current preferred-LCL decision
-can select a candidate for installation, after the candidate is complete,
-current, and compatible. The coordinator owns retry policy, durable completion
-handoff, and per-hash session lifecycle. A retained session keeps its traversal
-plan and exact frontier across timeouts and deferred I/O. After cancellation or
-terminal cleanup the actor-owned plan may be released, but verified
-hash-canonical nodes remain reusable through the shared tree cache, fetch pack,
-and NodeStore.
+The acquisition coordinator turns typed events into phase transitions and
+effects. It owns retries, per-hash session lifecycle and the durable completion
+handoff. A recovery acquisition may keep a stable fetch anchor so a moving peer
+tip does not throw away traversal work. The anchor is advisory. It never
+replaces NetworkOps' current preferred-LCL decision, selects `networkClosed`,
+vetoes an accepted consensus result or changes the consensus parent. Only that
+decision can select a ledger to install, and only once the ledger is complete,
+current and compatible.
 
-NetworkOps owns the closed-ledger/LCL switch and reconciles it with the latest
-preferred-ledger policy. LedgerMaster owns validation acceptance plus validated
-and published advancement. Ordinary bounded gaps publish sequentially and do
-not skip a missing intermediate; first publication or an excessive gap may
-snap directly to the validated tip, with a large gap logged. The
-application/NetworkOps
-`need_network_ledger` startup/recovery latch is independent from the
-coordinator's visible phase and clears only on an authoritative LCL switch or
-full-ledger publication. Accepted local closes and contiguous publications
-advance the coordinator's separate LCL and publication identities. Once an LCL
-is installed, ordinary Consensus, Generic, and History acquisitions are
-phase-neutral; only a serialized actionable preferred-LCL divergence demotes
-Tracking or Full into target-bearing recovery. A timer-time consensus view
-change is mode-only: it may demote Tracking or Full to Connected, but target
-selection and acquisition remain owned by serialized
-`checkLastClosedLedger`. During recovery, historical acquisition is
-subordinate to acquiring and publishing the current validated chain.
+A retained session keeps its traversal plan and frontier across timeouts and
+deferred I/O. After cancellation the plan may be released, but verified nodes
+stay reusable through the shared tree cache, fetch pack and NodeStore.
 
-Validation-trie residency follows the current trusted validation, not the
-historical ledger index. If validator N is waiting for ledger A and then sends
-a newer validation for ledger B, the B waiter replaces A. A late completion of
-A remains reusable in history and storage, but cannot resurrect that
-validator's old trie support or steer a stale consensus round.
-Removing B's still-unacquired waiter does not remove A when A is the signer's
-last acquired resident support; resident trie support is retracted only for an
-exact matching ledger hash.
+NetworkOps owns the closed-ledger (LCL) switch. LedgerMaster owns validation
+acceptance and the validated and published heads. Small gaps publish in order
+without skipping a ledger; the first publication or a large gap jumps to the
+validated tip and logs the gap.
 
-The published identity is a fact observed from LedgerMaster, not itself a mode
-transition. NetworkOps forwards an installed, chain-contiguous published head
-to the coordinator even when the current open-ledger timing is stale. The
-separate `fresh` bit is true only on a non-divergent end-consensus pass with a
-fresh open-ledger parent. It may promote `tracking` to `full`; it does not gate
-publication identity updates for a node that is already `full`. Keeping these
-meanings separate prevents stale coordinator status without letting background
-maintenance manufacture readiness.
+The `need_network_ledger` startup latch is separate from the coordinator's
+phase. It clears only on an authoritative LCL switch or a full-ledger
+publication. Once an LCL is installed, Consensus, Generic and History
+acquisitions do not change the phase. Only a serialized, actionable
+preferred-LCL divergence demotes Tracking or Full into recovery with a target.
+A consensus view change seen at timer time only changes the mode (Tracking or
+Full to Connected); `checkLastClosedLedger` still picks and acquires the target.
+During recovery, history acquisition waits behind the current validated chain.
 
-See [SYNCING.md](SYNCING.md) for the operator-visible state transitions.
+Validation-trie support follows each validator's latest trusted validation, not
+the ledger index. If validator N waits on ledger A and then validates ledger B,
+the B waiter replaces A. A late completion of A stays in history and storage but
+does not restore N's support for A. Removing B's unacquired waiter does not
+remove A if A is N's last acquired support; support is withdrawn only for an
+exact hash match.
+
+The published head is a fact LedgerMaster reports, not a mode change.
+NetworkOps forwards an installed, chain-contiguous published head to the
+coordinator even when open-ledger timing is stale. The separate `fresh` flag is
+set only on a non-divergent end-of-consensus pass with a fresh open-ledger
+parent. It can promote `tracking` to `full`. It does not gate publication
+updates for a node that is already `full`.
+
+See [SYNCING.md](SYNCING.md) for the operator-visible states.
 
 ## Payment and offer flow
 
-Consensus builds a child through an apply view that separates state ancestry
-from ledger context. Reads begin at the immutable parent state tree, while
-transaction code observes the prospective child's sequence, parent hash, and
-close-time fields. This is consensus-critical for account creation,
-expiration, offer, and metadata rules; exposing the parent header while
-building the child changes the resulting ledger hash.
+These rules decide ledger hashes. Changing any of them can change a transaction
+result or a ledger hash even when the same offers and balances are present.
 
-Transaction metadata is part of the transaction SHAMap. `DeliveredAmount` is
-recorded only at the same `ApplyContext::deliver` call sites as `rippled`:
-partial path payments whose actual output differs from `Amount`, the applicable
+**Child-ledger view.** Consensus builds a child through an apply view that reads
+state from the immutable parent tree but exposes the child's sequence, parent
+hash and close time. Account creation, expiration, offers and metadata depend on
+this; showing the parent header instead changes the ledger hash.
+
+**Metadata.** Transaction metadata is part of the transaction SHAMap.
+`DeliveredAmount` is written only at rippled's `ApplyContext::deliver` call
+sites: partial path payments whose output differs from `Amount`, the applicable
 CheckCash deliveries, and AccountDelete's remaining XRP. Exact path payments
-must not serialize an extra delivered field. Metadata selection also follows
-the typed SLE slots, not merely the fields that serialize to bytes: when a
-selected original slot is `NotPresent`, the affected node retains the canonical
-empty `PreviousFields: {}` object. Omitting that empty object changes the
-transaction-map root even though the resulting account state is identical.
-Owner directories likewise use
-the shared owner describer and sorted `dirInsert` capacity semantics across
-every transaction family so `sfOwner`, ordering, and `tecDIR_FULL` behavior are
-canonical; book-quality directories remain append-ordered.
+must not add it. Metadata follows the typed SLE slots: when a selected original
+slot is `NotPresent`, the node keeps an empty `PreviousFields: {}`, and dropping
+it changes the transaction-map root. Owner directories use the shared owner
+describer and sorted `dirInsert` capacity rules for every transaction type, so
+`sfOwner`, ordering and `tecDIR_FULL` match rippled. Book-quality directories
+stay append-ordered.
 
-Flow strands carry the complete `Asset` identity. XRP, IOU, and MPT endpoints
-retain their native amount type through reverse and forward passes, and book
-steps do not normalize MPT assets into XRP/IOU placeholders. MPT endpoint
-funding, authorization, lock state, issuance capacity, and transfer-rate
-rounding are checked before state is committed. `CheckCash` uses the same flow
-path for issued assets, including temporary destination-limit handling and the
-actual delivered amount for `DeliverMin`. Fill-or-kill completion switches
-between its historical input rule and corrected output rule only when the
-`fixFillOrKill` amendment is enabled.
+**Assets in strands.** Flow strands carry the full `Asset`. XRP, IOU and MPT
+endpoints keep their native amount type in both passes, and book steps do not
+turn MPT into XRP or IOU placeholders. MPT funding, authorization, locks,
+issuance capacity and transfer-rate rounding are checked before commit.
+`CheckCash` uses the same flow for issued assets, including the temporary
+destination limit and the actual delivered amount for `DeliverMin`.
+Fill-or-kill switches from the old input rule to the corrected output rule only
+when `fixFillOrKill` is enabled.
 
-Path/offer execution creates one shared AMM context for the complete flow, not
-one context per `BookStep`. Reverse and forward book passes receive that same
-context. It records the transaction account, whether more than one strand is
-active, the selected strand's AMM-use/iteration state, and the AMM's initial
-balances in both book directions. Candidate state is cleared before each strand
-is evaluated and committed only for the strand that is selected; discarded
-candidates therefore cannot consume the multipath AMM iteration budget.
+**AMM context.** One AMM context is shared by the whole flow, not one per
+`BookStep`, and both passes use it. It holds the transaction account, whether
+more than one strand is active, the selected strand's AMM use and iteration
+state, and the pool's initial balances in both directions. Candidate state is
+cleared before each strand and committed only for the selected one, so rejected
+candidates do not use up the multipath AMM iteration budget.
 
-Within a book quality, AMM liquidity is considered before the CLOB offer, as in
-`rippled`. Single-path maximum offers use pool spot quality. CLOB-targeted AMM
-offers use their generated amount quality, account-aware auction-slot fees, and
-the active AMM amendments. Multipath execution derives its bounded Fibonacci
-offers from the shared initial balances and selected-iteration state. These
-ordering and ownership rules are consensus-critical: changing them can produce
-a different transaction result and ledger hash even when the same offers and
-pool balances are present.
+**AMM before CLOB.** Within a book quality, AMM liquidity is tried before the
+order book, as in rippled. Single-path maximum offers use the pool's spot
+quality. CLOB-targeted AMM offers use their generated quality, account-aware
+auction-slot fees and the active AMM amendments. Multipath execution derives its
+Fibonacci-sized offers from the shared initial balances and iteration state.
 
-Issued-currency helpers preserve the reference distinction between
-`creditBalance` and spendable `accountHolds`. `creditBalance` is oriented as
-credit from the queried account and carries that account as issuer;
-`accountHolds` is oriented as the account's spendable balance and carries the
-asset issuer. Payment, DirectStep, BookStep, and AMM execution use the
-spendable form. A missing trust line returns a typed zero in the same asset
-orientation instead of an untyped numeric zero.
+**Balances.** `creditBalance` is credit from the queried account, with that
+account as issuer. `accountHolds` is the account's spendable balance, with the
+asset issuer as issuer. Payment, DirectStep, BookStep and AMM use the spendable
+form. A missing trust line returns a typed zero in the same orientation.
 
-Direct OfferCreate crossing follows the reference callback order within a book
-quality: establish funding and same-quality eligibility, cancel an eligible
-self-cross, check authorization, then apply the general quality threshold. A
+**Self-crossing.** Direct OfferCreate crossing follows rippled's callback order
+within a book quality: check funding and same-quality eligibility, cancel an
+eligible self-cross, check authorization, then apply the quality threshold. A
 self offer is cancelled only when both strand endpoints are its owner and its
-quality meets the taker's limit; a worse self offer remains on the book. The
-cancellation is accumulated outside speculative strand state so it survives a
-later dry-strand result without exposing candidate-state side effects.
+quality meets the taker's limit; a worse self offer stays on the book. The
+cancellation is recorded outside speculative strand state, so it survives a
+later dry strand.
 
 ## Storage and caches
 
@@ -213,53 +238,48 @@ flowchart LR
     PLAN --> NS[NodeStore abstraction]
     NS --> FJ[fjall LSM store]
     FJ --> NODES[nodes keyspace<br/>hash to encoded node]
-    FJ --> IDX[notebook / counts / meta<br/>pruned index]
+    FJ --> IDX[notebook / counts / meta / unclaimed<br/>pruned index]
     HEAD[LedgerMaster] --> HIST[Ledger history indexes]
     HEAD --> RDB[Relational ledger and tx metadata]
 ```
 
-- `NodeStore` persists immutable ledger objects in the fjall pruned store.
-- `NodeFamily` supplies the shared tree-node and full-below caches used by
-  ledger acquisition and SHAMap reads.
-- LedgerMaster owns the fetch-pack cache; NodeStore and acquisition services
-  own their read, negative, and write-dedup caches.
-- Ledger history indexes complete ledger objects by sequence and hash.
-- Relational databases store ledger and transaction metadata used by RPC.
-- Online deletion prunes retained history according to configuration; it is
-  independent of the short-lived acquisition registry.
+| Store or cache | Owner and contents |
+| --- | --- |
+| NodeStore | Immutable ledger objects in the fjall pruned store. |
+| NodeFamily | Shared tree-node and FullBelow caches for acquisition and SHAMap reads. |
+| Fetch-pack cache | LedgerMaster. |
+| Read, negative and write-dedup caches | NodeStore and acquisition services. |
+| Ledger history | Complete ledgers by sequence and hash. |
+| Relational databases | Ledger and transaction metadata for RPC. |
 
-Cache limits and sweep cadence derive primarily from `[node_size]`. Normal
-closed-ledger advancement does not clear the NodeFamily. Periodic application
-maintenance performs bounded sweeping based on cache age and size.
-Per-hash acquisition expiry removes registry/session ownership only; it does
-not discard valid immutable nodes already admitted to the shared caches or
-NodeStore. A later target can therefore complete from earlier partial work.
+`[node_size]` sets most cache limits and the sweep cadence. Closing a ledger
+does not clear the NodeFamily; periodic maintenance sweeps it by age and size.
+When a per-hash acquisition expires, only its registry entry goes. Verified
+nodes already in the shared caches or NodeStore stay, so a later target can
+finish from earlier partial work.
 
-Online deletion is continuous, not generational. Validated ledgers are handed
-to a dedicated pruned-store worker, so the publish path does no pruning I/O.
-For each ledger the worker diffs its state tree against the last claimed one
-(reading released subtrees back from the store), records reference counts for
-new state nodes and death records for retired ones, then deletes nodes whose
-death falls below the retention floor (`validated - online_delete`, capped by
-`can_delete`). A node written again after it died is kept until the next claim
-decides its fate. Each prune that deletes nodes clears the FullBelow cache, and
-the advertised `complete_ledgers` range and relational history are lowered to
-the retained floor in the same step. A periodic verify halts pruning if any
-required node is missing. See
+Online deletion is continuous. Each validated ledger is handed to the
+`pruned-store` worker, so the publish path does no pruning I/O. For each ledger
+the worker diffs its state tree against the last claimed one (reading released
+subtrees back from the store), records reference counts for new nodes and death
+records for retired ones, then deletes nodes that died below the retention
+floor (`validated - online_delete`, capped by `can_delete`). A node written
+again after it died is kept until the next claim decides. Every prune that
+deletes nodes clears the FullBelow cache, and lowers the advertised
+`complete_ledgers` range and relational history to the retained floor in the
+same step. A periodic verify halts pruning if a required node is missing. See
 [the pruned node store design](design/2026-10-07-fjall-pruned-nodestore.md).
 
 ## Networking and trust
 
-The overlay handles encrypted peer sessions, XRPL handshakes, message framing,
-relay policy, and endpoint exchange. PeerFinder owns slot accounting,
-boot-cache selection, fixed peers, connection attempts, and inbound/outbound
-budgets. The resource manager applies per-client load accounting before work is
-accepted.
+The overlay handles encrypted peer sessions, the XRPL handshake, message
+framing, relay policy and endpoint exchange. PeerFinder owns slot accounting,
+the boot cache, fixed peers, connection attempts and inbound/outbound limits.
+The resource manager charges each client for load before work is accepted.
 
-Validator-list publishers, configured validators, manifests, revocations, and
-the local validation identity are application services. Peer connectivity does
-not establish trust: only trusted validations contribute to preferred-ledger
-and quorum decisions.
+Validator-list publishers, configured validators, manifests, revocations and
+the local validation key are application services. A peer connection grants no
+trust: only trusted validations count toward the preferred ledger and quorum.
 
 ## Crate map
 
@@ -269,53 +289,50 @@ and quorum decisions.
 | `xrpl/core` | XRPL cryptography and key/seed handling |
 | `xrpl/protocol` | Serialized types, protocol fields, messages and amendments |
 | `xrpl/shamap` | SHAMap nodes, traversal, synchronization and caches |
-| `xrpl/resource` | Resource/load accounting |
-| `xrpld/acquisition` | Typed coordinator, phase machine, sessions, retries and durable handoff |
+| `xrpl/resource` | Resource and load accounting |
+| `xrpld/acquisition` | Acquisition coordinator, phase machine, sessions, retries and durable handoff |
 | `xrpld/app` | Application owner, bootstrap, NetworkOps, jobs and orchestration |
 | `xrpld/core` | Port configuration, RPC status and SQLite state utilities (`quaxar-core`) |
-| `xrpld/consensus` | Consensus algorithm and timing primitives |
-| `xrpld/ledger` | Ledger domain model, history, acquisition and LedgerMaster |
+| `xrpld/consensus` | Consensus algorithm and timing |
+| `xrpld/ledger` | Ledger model, history, acquisition and LedgerMaster |
 | `xrpld/overlay` | Peer protocol, PeerFinder and overlay runtime |
-| `xrpld/nodestore` | Immutable node-object storage, fjall backend and pruned index |
-| `xrpld/rdb` | Relational ledger/transaction metadata |
+| `xrpld/nodestore` | Node-object storage, fjall backend and pruned index |
+| `xrpld/rdb` | Relational ledger and transaction metadata |
 | `xrpld/tx` | Transaction checks, application and queueing |
 | `xrpld/rpc` | RPC handlers, request roles and subscriptions |
 | `xrpld/server` | HTTP/WebSocket transport and RPC dispatch |
 | `xrpld/perflog` | Runtime activity and performance counters |
-| `xrpld/metrics` | Metrics recording and optional Prometheus exporter integration (`quaxar-metrics` package); normal bootstrap does not start the exporter |
-| `xrpld/cli` | Operator CLI (`quaxar-cli` package) |
-| `xrpld/main` | Bootstrap and `quaxar` executable (`quaxar-main` package) |
+| `xrpld/metrics` | Metrics recording (`quaxar-metrics`); bootstrap does not start its Prometheus exporter |
+| `xrpld/cli` | Operator CLI (`quaxar-cli`) |
+| `xrpld/main` | Bootstrap and the `quaxar` executable (`quaxar-main`) |
 
-`xrpld/rpc-integration-tests` is a test-only workspace member and is not a
-runtime package.
+`xrpld/rpc-integration-tests` is a test-only workspace member.
 
 ## Concurrency rules
 
-When changing the runtime, preserve these invariants:
+When changing the runtime, keep these invariants:
 
-1. One owner mutates network/consensus lifecycle state.
-2. One active inbound acquisition exists per object hash.
-3. Blocking work runs outside the owner strand and returns through an explicit
+1. One owner mutates network and consensus lifecycle state.
+2. One inbound acquisition is active per object hash.
+3. Blocking work runs off the strand and returns through an explicit
    completion path.
-4. Ledger heads only reference complete, immutable ledgers.
-5. Caches are shared and swept by policy; they are not cleared on every ledger.
-6. Shutdown stops producers before queues, storage, and shared state.
-7. A recovery anchor may retain useful fetch work, but only the current
-   rippled-compatible preferred-LCL result controls consensus and LCL changes.
-8. The phase LCL tracks the canonical local closed ledger, while publication
-   advances independently only on the proven contiguous chain.
-9. Full requires coherent advancing LCL/publication state, not merely a
-   completed acquisition.
-10. Tracking records publication when freshness authorizes Full promotion;
-    once Full, newer contiguous identities update independently of freshness.
-11. Consensus-critical balance orientation and self-cross callback ordering
-    must match the reference call sites, not only produce equivalent-looking
-    amounts in isolated tests.
-12. Child-ledger transaction views read parent state but expose the child
-    header; metadata fields and owner-directory describers are ledger-hash
-    inputs.
-13. Validation acquisition completion updates only exact current waiters; it
-    never revives a superseded validation from historical indexes.
+4. Ledger heads only point at complete, immutable ledgers.
+5. Caches are shared and swept by policy, not cleared on every ledger.
+6. Shutdown stops producers before queues, storage and shared state.
+7. A recovery anchor may keep fetch work, but only the current preferred-LCL
+   result controls consensus and LCL changes.
+8. The phase LCL tracks the local closed ledger; publication advances
+   separately, only along the proven contiguous chain.
+9. Full needs advancing, coherent LCL and publication state, not just a
+   finished acquisition.
+10. Tracking records publication when freshness promotes it to Full; once Full,
+    newer contiguous identities update regardless of freshness.
+11. Balance orientation and self-cross callback order must match rippled's call
+    sites, not just give equal-looking amounts in isolated tests.
+12. Child-ledger views read parent state but expose the child header. Metadata
+    fields and owner-directory describers are ledger-hash inputs.
+13. A validation acquisition completion updates only exact current waiters. It
+    never revives a superseded validation from history.
 
-For behavior-parity changes, compare the corresponding `rippled` owner and
-call sequence, not just the shape of an individual function.
+For parity changes, compare the matching rippled owner and call sequence, not
+just the shape of one function.

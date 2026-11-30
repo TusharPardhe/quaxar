@@ -1,0 +1,1281 @@
+{
+ "generated_at": "2026-11-25T04:27:23Z",
+ "generated_on": "0.10.0",
+ "pinned_ledger": 108554618,
+ "history_window": [
+  108554599,
+  108554618
+ ],
+ "accounts": {
+  "busy": "rBTwLga3i2gz3doX6Gva3MgEV8ZCD8jjah",
+  "trader": "rBTwLga3i2gz3doX6Gva3MgEV8ZCD8jjah",
+  "issuer": "rvYAfWj5gh67oV6fW32ZzP3Aw4Eubs59B",
+  "small": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
+ },
+ "cases": [
+  {
+   "name": "ping",
+   "tier": "trivial",
+   "method": "ping",
+   "params": {}
+  },
+  {
+   "name": "server_info",
+   "tier": "trivial",
+   "method": "server_info",
+   "params": {},
+   "compare": "keys"
+  },
+  {
+   "name": "server_state",
+   "tier": "trivial",
+   "method": "server_state",
+   "params": {},
+   "compare": "keys"
+  },
+  {
+   "name": "fee",
+   "tier": "trivial",
+   "method": "fee",
+   "params": {},
+   "compare": "keys"
+  },
+  {
+   "name": "ledger_current",
+   "tier": "trivial",
+   "method": "ledger_current",
+   "params": {},
+   "compare": "keys"
+  },
+  {
+   "name": "ledger_closed",
+   "tier": "trivial",
+   "method": "ledger_closed",
+   "params": {},
+   "compare": "keys"
+  },
+  {
+   "name": "account_info_small",
+   "tier": "point",
+   "method": "account_info",
+   "params": {
+    "account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "account_info_issuer",
+   "tier": "point",
+   "method": "account_info",
+   "params": {
+    "account": "rvYAfWj5gh67oV6fW32ZzP3Aw4Eubs59B",
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "account_info_busy",
+   "tier": "point",
+   "method": "account_info",
+   "params": {
+    "account": "rBTwLga3i2gz3doX6Gva3MgEV8ZCD8jjah",
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "ledger_entry_account",
+   "tier": "point",
+   "method": "ledger_entry",
+   "params": {
+    "account_root": "rBTwLga3i2gz3doX6Gva3MgEV8ZCD8jjah",
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "ledger_header",
+   "tier": "point",
+   "method": "ledger",
+   "params": {
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "ledger_entry_offer",
+   "tier": "point",
+   "method": "ledger_entry",
+   "params": {
+    "index": "B8D0B9DB99C445997D4AB11577B92813113B40F623343AF8199A1E27B9E0F640",
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "tx_recent",
+   "tier": "point",
+   "method": "tx",
+   "params": {
+    "transaction": "0E2A67083F8DE451897B51E1AC457287AFA1F8C40AA3885C95DE59B20BAF7C27"
+   }
+  },
+  {
+   "name": "deposit_authorized",
+   "tier": "point",
+   "method": "deposit_authorized",
+   "params": {
+    "source_account": "rBTwLga3i2gz3doX6Gva3MgEV8ZCD8jjah",
+    "destination_account": "rvYAfWj5gh67oV6fW32ZzP3Aw4Eubs59B",
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "account_currencies_issuer",
+   "tier": "point",
+   "method": "account_currencies",
+   "params": {
+    "account": "rvYAfWj5gh67oV6fW32ZzP3Aw4Eubs59B",
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "amm_info_xrp_rlusd",
+   "tier": "point",
+   "method": "amm_info",
+   "params": {
+    "asset": {
+     "currency": "XRP"
+    },
+    "asset2": {
+     "currency": "524C555344000000000000000000000000000000",
+     "issuer": "rMxCKbEDwqr76QuheSUMdEGf4B9xJ8m5De"
+    },
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "account_lines_200",
+   "tier": "medium",
+   "method": "account_lines",
+   "params": {
+    "account": "rvYAfWj5gh67oV6fW32ZzP3Aw4Eubs59B",
+    "limit": 200,
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "account_objects_200",
+   "tier": "medium",
+   "method": "account_objects",
+   "params": {
+    "account": "rvYAfWj5gh67oV6fW32ZzP3Aw4Eubs59B",
+    "limit": 200,
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "account_offers_trader",
+   "tier": "medium",
+   "method": "account_offers",
+   "params": {
+    "account": "rBTwLga3i2gz3doX6Gva3MgEV8ZCD8jjah",
+    "limit": 200,
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "book_offers_usd_50",
+   "tier": "medium",
+   "method": "book_offers",
+   "params": {
+    "taker_pays": {
+     "currency": "XRP"
+    },
+    "taker_gets": {
+     "currency": "USD",
+     "issuer": "rvYAfWj5gh67oV6fW32ZzP3Aw4Eubs59B"
+    },
+    "limit": 50,
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "book_offers_rlusd_200",
+   "tier": "medium",
+   "method": "book_offers",
+   "params": {
+    "taker_pays": {
+     "currency": "XRP"
+    },
+    "taker_gets": {
+     "currency": "524C555344000000000000000000000000000000",
+     "issuer": "rMxCKbEDwqr76QuheSUMdEGf4B9xJ8m5De"
+    },
+    "limit": 200,
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "ledger_tx_hashes",
+   "tier": "medium",
+   "method": "ledger",
+   "params": {
+    "ledger_index": 108554618,
+    "transactions": true
+   }
+  },
+  {
+   "name": "book_changes",
+   "tier": "medium",
+   "method": "book_changes",
+   "params": {
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "noripple_check_50",
+   "tier": "medium",
+   "method": "noripple_check",
+   "params": {
+    "account": "rvYAfWj5gh67oV6fW32ZzP3Aw4Eubs59B",
+    "role": "gateway",
+    "limit": 50,
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "account_tx_busy_50",
+   "tier": "medium",
+   "method": "account_tx",
+   "params": {
+    "account": "rBTwLga3i2gz3doX6Gva3MgEV8ZCD8jjah",
+    "ledger_index_min": 108554599,
+    "ledger_index_max": 108554618,
+    "limit": 50
+   }
+  },
+  {
+   "name": "account_nfts_minter",
+   "tier": "medium",
+   "method": "account_nfts",
+   "params": {
+    "account": "rhTTtx8YyKzcmPDsoroYXuHdGMThrnweb1",
+    "limit": 100,
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "ledger_full_expanded",
+   "tier": "heavy",
+   "method": "ledger",
+   "params": {
+    "ledger_index": 108554618,
+    "transactions": true,
+    "expand": true
+   }
+  },
+  {
+   "name": "ledger_data_256",
+   "tier": "heavy",
+   "method": "ledger_data",
+   "params": {
+    "ledger_index": 108554618,
+    "limit": 256
+   }
+  },
+  {
+   "name": "ledger_data_2048_binary",
+   "tier": "heavy",
+   "method": "ledger_data",
+   "params": {
+    "ledger_index": 108554618,
+    "limit": 2048,
+    "binary": true
+   }
+  },
+  {
+   "name": "account_tx_busy_200",
+   "tier": "heavy",
+   "method": "account_tx",
+   "params": {
+    "account": "rBTwLga3i2gz3doX6Gva3MgEV8ZCD8jjah",
+    "ledger_index_min": 108554599,
+    "ledger_index_max": 108554618,
+    "limit": 200
+   }
+  },
+  {
+   "name": "account_lines_400",
+   "tier": "heavy",
+   "method": "account_lines",
+   "params": {
+    "account": "rvYAfWj5gh67oV6fW32ZzP3Aw4Eubs59B",
+    "limit": 400,
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "dex_book_offers_top1",
+   "tier": "dex",
+   "method": "book_offers",
+   "params": {
+    "taker_pays": {
+     "currency": "XRP"
+    },
+    "taker_gets": {
+     "currency": "4245415200000000000000000000000000000000",
+     "issuer": "rBEARGUAsyu7tUw53rufQzFdWmJHpJEqFW"
+    },
+    "limit": 20,
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "dex_amm_info_top1",
+   "tier": "dex",
+   "method": "amm_info",
+   "params": {
+    "asset": {
+     "currency": "XRP"
+    },
+    "asset2": {
+     "currency": "4245415200000000000000000000000000000000",
+     "issuer": "rBEARGUAsyu7tUw53rufQzFdWmJHpJEqFW"
+    },
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "dex_book_offers_top2",
+   "tier": "dex",
+   "method": "book_offers",
+   "params": {
+    "taker_pays": {
+     "currency": "XRP"
+    },
+    "taker_gets": {
+     "currency": "524C555344000000000000000000000000000000",
+     "issuer": "rMxCKbEDwqr76QuheSUMdEGf4B9xJ8m5De"
+    },
+    "limit": 20,
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "dex_amm_info_top2",
+   "tier": "dex",
+   "method": "amm_info",
+   "params": {
+    "asset": {
+     "currency": "XRP"
+    },
+    "asset2": {
+     "currency": "524C555344000000000000000000000000000000",
+     "issuer": "rMxCKbEDwqr76QuheSUMdEGf4B9xJ8m5De"
+    },
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "dex_book_offers_top3",
+   "tier": "dex",
+   "method": "book_offers",
+   "params": {
+    "taker_pays": {
+     "currency": "XRP"
+    },
+    "taker_gets": {
+     "currency": "46555A5A59000000000000000000000000000000",
+     "issuer": "rhCAT4hRdi2Y9puNdkpMzxrdKa5wkppR62"
+    },
+    "limit": 20,
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "dex_amm_info_top3",
+   "tier": "dex",
+   "method": "amm_info",
+   "params": {
+    "asset": {
+     "currency": "XRP"
+    },
+    "asset2": {
+     "currency": "46555A5A59000000000000000000000000000000",
+     "issuer": "rhCAT4hRdi2Y9puNdkpMzxrdKa5wkppR62"
+    },
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "dex_simulate_payment_xrp",
+   "tier": "dex",
+   "method": "simulate",
+   "params": {
+    "tx_json": {
+     "TransactionType": "Payment",
+     "Account": "rBTwLga3i2gz3doX6Gva3MgEV8ZCD8jjah",
+     "Destination": "rMsXVzCug7nUsMYFGPXBTWY732fRZqxgfY",
+     "Amount": "1000000"
+    }
+   },
+   "compare": "keys"
+  },
+  {
+   "name": "dex_simulate_offer_cross_rlusd",
+   "tier": "dex",
+   "method": "simulate",
+   "params": {
+    "tx_json": {
+     "TransactionType": "OfferCreate",
+     "Account": "rBTwLga3i2gz3doX6Gva3MgEV8ZCD8jjah",
+     "TakerGets": "1000000",
+     "TakerPays": {
+      "currency": "524C555344000000000000000000000000000000",
+      "issuer": "rMxCKbEDwqr76QuheSUMdEGf4B9xJ8m5De",
+      "value": "0.5"
+     }
+    }
+   },
+   "compare": "keys"
+  },
+  {
+   "name": "dex_simulate_amm_deposit_xrp",
+   "tier": "dex",
+   "method": "simulate",
+   "params": {
+    "tx_json": {
+     "TransactionType": "AMMDeposit",
+     "Account": "rBTwLga3i2gz3doX6Gva3MgEV8ZCD8jjah",
+     "Asset": {
+      "currency": "XRP"
+     },
+     "Asset2": {
+      "currency": "524C555344000000000000000000000000000000",
+      "issuer": "rMxCKbEDwqr76QuheSUMdEGf4B9xJ8m5De"
+     },
+     "Amount": "1000000",
+     "Flags": 524288
+    }
+   },
+   "compare": "keys"
+  },
+  {
+   "name": "tx_recent_v2",
+   "tier": "variant",
+   "method": "tx",
+   "params": {
+    "transaction": "0E2A67083F8DE451897B51E1AC457287AFA1F8C40AA3885C95DE59B20BAF7C27",
+    "api_version": 2
+   }
+  },
+  {
+   "name": "tx_recent_binary",
+   "tier": "variant",
+   "method": "tx",
+   "params": {
+    "transaction": "0E2A67083F8DE451897B51E1AC457287AFA1F8C40AA3885C95DE59B20BAF7C27",
+    "binary": true
+   }
+  },
+  {
+   "name": "transaction_entry",
+   "tier": "point",
+   "method": "transaction_entry",
+   "params": {
+    "tx_hash": "0E2A67083F8DE451897B51E1AC457287AFA1F8C40AA3885C95DE59B20BAF7C27",
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "ledger_by_hash",
+   "tier": "variant",
+   "method": "ledger",
+   "params": {
+    "ledger_hash": "0E79455133D7B3BC03A4101FA0B2AB07B657117F885BC8A5B548222A17BA429C"
+   }
+  },
+  {
+   "name": "version",
+   "tier": "meta",
+   "method": "version",
+   "params": {}
+  },
+  {
+   "name": "server_definitions",
+   "tier": "meta",
+   "method": "server_definitions",
+   "params": {}
+  },
+  {
+   "name": "feature_all",
+   "tier": "meta",
+   "method": "feature",
+   "params": {}
+  },
+  {
+   "name": "feature_amm",
+   "tier": "meta",
+   "method": "feature",
+   "params": {
+    "feature": "AMM"
+   }
+  },
+  {
+   "name": "random",
+   "tier": "meta",
+   "method": "random",
+   "params": {},
+   "compare": "none"
+  },
+  {
+   "name": "manifest_quaxar",
+   "tier": "meta",
+   "method": "manifest",
+   "params": {
+    "public_key": "n9K4MSvBALQDBWbfJDzrssXi1FTxxYdkpJDgjV91R7FyEBaAa6Rw"
+   }
+  },
+  {
+   "name": "server_info_counters",
+   "tier": "meta",
+   "method": "server_info",
+   "params": {
+    "counters": true
+   },
+   "compare": "keys"
+  },
+  {
+   "name": "validators",
+   "tier": "admin",
+   "method": "validators",
+   "params": {},
+   "compare": "keys"
+  },
+  {
+   "name": "validator_list_sites",
+   "tier": "admin",
+   "method": "validator_list_sites",
+   "params": {},
+   "compare": "keys"
+  },
+  {
+   "name": "unl_list",
+   "tier": "admin",
+   "method": "unl_list",
+   "params": {},
+   "compare": "keys"
+  },
+  {
+   "name": "consensus_info",
+   "tier": "admin",
+   "method": "consensus_info",
+   "params": {},
+   "compare": "keys"
+  },
+  {
+   "name": "peers",
+   "tier": "admin",
+   "method": "peers",
+   "params": {},
+   "compare": "keys"
+  },
+  {
+   "name": "fetch_info",
+   "tier": "admin",
+   "method": "fetch_info",
+   "params": {},
+   "compare": "keys"
+  },
+  {
+   "name": "ledger_header_method",
+   "tier": "point",
+   "method": "ledger_header",
+   "params": {
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "owner_info",
+   "tier": "medium",
+   "method": "owner_info",
+   "params": {
+    "account": "rBTwLga3i2gz3doX6Gva3MgEV8ZCD8jjah",
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "tx_history",
+   "tier": "medium",
+   "method": "tx_history",
+   "params": {
+    "start": 0
+   },
+   "compare": "keys"
+  },
+  {
+   "name": "account_info_v2",
+   "tier": "variant",
+   "method": "account_info",
+   "params": {
+    "account": "rBTwLga3i2gz3doX6Gva3MgEV8ZCD8jjah",
+    "ledger_index": 108554618,
+    "api_version": 2
+   }
+  },
+  {
+   "name": "account_info_signer_lists",
+   "tier": "variant",
+   "method": "account_info",
+   "params": {
+    "account": "rBTwLga3i2gz3doX6Gva3MgEV8ZCD8jjah",
+    "ledger_index": 108554618,
+    "signer_lists": true
+   }
+  },
+  {
+   "name": "account_lines_peer",
+   "tier": "variant",
+   "method": "account_lines",
+   "params": {
+    "account": "rvYAfWj5gh67oV6fW32ZzP3Aw4Eubs59B",
+    "peer": "rBTwLga3i2gz3doX6Gva3MgEV8ZCD8jjah",
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "account_objects_type_offer",
+   "tier": "variant",
+   "method": "account_objects",
+   "params": {
+    "account": "rBTwLga3i2gz3doX6Gva3MgEV8ZCD8jjah",
+    "type": "offer",
+    "limit": 50,
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "account_objects_type_state",
+   "tier": "variant",
+   "method": "account_objects",
+   "params": {
+    "account": "rvYAfWj5gh67oV6fW32ZzP3Aw4Eubs59B",
+    "type": "state",
+    "limit": 50,
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "account_tx_v2",
+   "tier": "variant",
+   "method": "account_tx",
+   "params": {
+    "account": "rBTwLga3i2gz3doX6Gva3MgEV8ZCD8jjah",
+    "ledger_index_min": 108554599,
+    "ledger_index_max": 108554618,
+    "limit": 50,
+    "api_version": 2
+   }
+  },
+  {
+   "name": "account_tx_binary",
+   "tier": "variant",
+   "method": "account_tx",
+   "params": {
+    "account": "rBTwLga3i2gz3doX6Gva3MgEV8ZCD8jjah",
+    "ledger_index_min": 108554599,
+    "ledger_index_max": 108554618,
+    "limit": 50,
+    "binary": true
+   }
+  },
+  {
+   "name": "account_tx_forward",
+   "tier": "variant",
+   "method": "account_tx",
+   "params": {
+    "account": "rBTwLga3i2gz3doX6Gva3MgEV8ZCD8jjah",
+    "ledger_index_min": 108554599,
+    "ledger_index_max": 108554618,
+    "limit": 50,
+    "forward": true
+   }
+  },
+  {
+   "name": "account_tx_one_ledger",
+   "tier": "variant",
+   "method": "account_tx",
+   "params": {
+    "account": "rBTwLga3i2gz3doX6Gva3MgEV8ZCD8jjah",
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "ledger_expanded_v2",
+   "tier": "variant",
+   "method": "ledger",
+   "params": {
+    "ledger_index": 108554618,
+    "transactions": true,
+    "expand": true,
+    "api_version": 2
+   }
+  },
+  {
+   "name": "ledger_tx_binary",
+   "tier": "variant",
+   "method": "ledger",
+   "params": {
+    "ledger_index": 108554618,
+    "transactions": true,
+    "expand": true,
+    "binary": true
+   }
+  },
+  {
+   "name": "ledger_owner_funds",
+   "tier": "variant",
+   "method": "ledger",
+   "params": {
+    "ledger_index": 108554618,
+    "transactions": true,
+    "expand": true,
+    "owner_funds": true
+   }
+  },
+  {
+   "name": "ledger_data_v2",
+   "tier": "variant",
+   "method": "ledger_data",
+   "params": {
+    "ledger_index": 108554618,
+    "limit": 256,
+    "api_version": 2
+   }
+  },
+  {
+   "name": "ledger_data_type_amm",
+   "tier": "variant",
+   "method": "ledger_data",
+   "params": {
+    "ledger_index": 108554618,
+    "limit": 20,
+    "type": "amm"
+   }
+  },
+  {
+   "name": "book_offers_taker",
+   "tier": "variant",
+   "method": "book_offers",
+   "params": {
+    "taker_pays": {
+     "currency": "XRP"
+    },
+    "taker_gets": {
+     "currency": "524C555344000000000000000000000000000000",
+     "issuer": "rMxCKbEDwqr76QuheSUMdEGf4B9xJ8m5De"
+    },
+    "limit": 50,
+    "taker": "rBTwLga3i2gz3doX6Gva3MgEV8ZCD8jjah",
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "book_offers_reverse",
+   "tier": "variant",
+   "method": "book_offers",
+   "params": {
+    "taker_pays": {
+     "currency": "524C555344000000000000000000000000000000",
+     "issuer": "rMxCKbEDwqr76QuheSUMdEGf4B9xJ8m5De"
+    },
+    "taker_gets": {
+     "currency": "XRP"
+    },
+    "limit": 50,
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "book_offers_iou_iou",
+   "tier": "variant",
+   "method": "book_offers",
+   "params": {
+    "taker_pays": {
+     "currency": "USD",
+     "issuer": "rvYAfWj5gh67oV6fW32ZzP3Aw4Eubs59B"
+    },
+    "taker_gets": {
+     "currency": "524C555344000000000000000000000000000000",
+     "issuer": "rMxCKbEDwqr76QuheSUMdEGf4B9xJ8m5De"
+    },
+    "limit": 50,
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "gateway_balances_rlusd",
+   "tier": "heavy",
+   "method": "gateway_balances",
+   "params": {
+    "account": "rMxCKbEDwqr76QuheSUMdEGf4B9xJ8m5De",
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "account_lines_200_page2",
+   "tier": "page",
+   "method": "account_lines",
+   "params": {},
+   "page_of": "account_lines_200"
+  },
+  {
+   "name": "account_objects_200_page2",
+   "tier": "page",
+   "method": "account_objects",
+   "params": {},
+   "page_of": "account_objects_200"
+  },
+  {
+   "name": "account_tx_busy_50_page2",
+   "tier": "page",
+   "method": "account_tx",
+   "params": {},
+   "page_of": "account_tx_busy_50"
+  },
+  {
+   "name": "ledger_data_256_page2",
+   "tier": "page",
+   "method": "ledger_data",
+   "params": {},
+   "page_of": "ledger_data_256"
+  },
+  {
+   "name": "err_unknown_method",
+   "tier": "error",
+   "method": "no_such_method",
+   "params": {},
+   "expect_error": true
+  },
+  {
+   "name": "err_account_malformed",
+   "tier": "error",
+   "method": "account_info",
+   "params": {
+    "account": "rNotAnAccount",
+    "ledger_index": 108554618
+   },
+   "expect_error": true
+  },
+  {
+   "name": "err_account_not_found",
+   "tier": "error",
+   "method": "account_info",
+   "params": {
+    "account": "rMVYJENt9hpENsBeJLfFf2Bhbm2TGNtHbK",
+    "ledger_index": 108554618
+   },
+   "expect_error": true
+  },
+  {
+   "name": "err_account_missing",
+   "tier": "error",
+   "method": "account_info",
+   "params": {
+    "ledger_index": 108554618
+   },
+   "expect_error": true
+  },
+  {
+   "name": "err_ledger_future",
+   "tier": "error",
+   "method": "ledger",
+   "params": {
+    "ledger_index": 108654628
+   },
+   "expect_error": true
+  },
+  {
+   "name": "err_ledger_pruned",
+   "tier": "error",
+   "method": "ledger",
+   "params": {
+    "ledger_index": 108549618
+   },
+   "expect_error": true
+  },
+  {
+   "name": "err_ledger_bad_index",
+   "tier": "error",
+   "method": "ledger",
+   "params": {
+    "ledger_index": "notaledger"
+   },
+   "expect_error": true
+  },
+  {
+   "name": "err_tx_not_found",
+   "tier": "error",
+   "method": "tx",
+   "params": {
+    "transaction": "0000000000000000000000000000000000000000000000000000000000000000"
+   },
+   "expect_error": true
+  },
+  {
+   "name": "err_tx_malformed",
+   "tier": "error",
+   "method": "tx",
+   "params": {
+    "transaction": "ABCD"
+   },
+   "expect_error": true
+  },
+  {
+   "name": "err_ledger_entry_not_found",
+   "tier": "error",
+   "method": "ledger_entry",
+   "params": {
+    "index": "0000000000000000000000000000000000000000000000000000000000000000",
+    "ledger_index": 108554618
+   },
+   "expect_error": true
+  },
+  {
+   "name": "err_ledger_entry_no_selector",
+   "tier": "error",
+   "method": "ledger_entry",
+   "params": {
+    "ledger_index": 108554618
+   },
+   "expect_error": true
+  },
+  {
+   "name": "err_book_offers_no_gets",
+   "tier": "error",
+   "method": "book_offers",
+   "params": {
+    "taker_pays": {
+     "currency": "XRP"
+    },
+    "ledger_index": 108554618
+   },
+   "expect_error": true
+  },
+  {
+   "name": "err_account_lines_bad_marker",
+   "tier": "error",
+   "method": "account_lines",
+   "params": {
+    "account": "rvYAfWj5gh67oV6fW32ZzP3Aw4Eubs59B",
+    "marker": "garbage",
+    "ledger_index": 108554618
+   },
+   "expect_error": true
+  },
+  {
+   "name": "err_account_tx_bad_range",
+   "tier": "error",
+   "method": "account_tx",
+   "params": {
+    "account": "rBTwLga3i2gz3doX6Gva3MgEV8ZCD8jjah",
+    "ledger_index_min": 108554618,
+    "ledger_index_max": 108554599
+   },
+   "expect_error": true
+  },
+  {
+   "name": "err_amm_not_found",
+   "tier": "error",
+   "method": "amm_info",
+   "params": {
+    "asset": {
+     "currency": "XRP"
+    },
+    "asset2": {
+     "currency": "ZZZ",
+     "issuer": "rvYAfWj5gh67oV6fW32ZzP3Aw4Eubs59B"
+    },
+    "ledger_index": 108554618
+   },
+   "expect_error": true
+  },
+  {
+   "name": "err_bad_api_version",
+   "tier": "error",
+   "method": "account_info",
+   "params": {
+    "account": "rBTwLga3i2gz3doX6Gva3MgEV8ZCD8jjah",
+    "ledger_index": 108554618,
+    "api_version": 99
+   },
+   "expect_error": true
+  },
+  {
+   "name": "ledger_entry_check",
+   "tier": "point",
+   "method": "ledger_entry",
+   "params": {
+    "index": "CAD4F1B614C7EB5A9041D67C03588CE4A58B24BCD9F470A6E33FDAC7978D2207",
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "ledger_entry_check_binary",
+   "tier": "variant",
+   "method": "ledger_entry",
+   "params": {
+    "index": "CAD4F1B614C7EB5A9041D67C03588CE4A58B24BCD9F470A6E33FDAC7978D2207",
+    "ledger_index": 108554618,
+    "binary": true
+   }
+  },
+  {
+   "name": "ledger_entry_credential",
+   "tier": "point",
+   "method": "ledger_entry",
+   "params": {
+    "index": "0DD4CB95CAE443CF942BC50407FE410E14E2D8D3AF9007B8C47A2A69AFA62573",
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "ledger_entry_credential_binary",
+   "tier": "variant",
+   "method": "ledger_entry",
+   "params": {
+    "index": "0DD4CB95CAE443CF942BC50407FE410E14E2D8D3AF9007B8C47A2A69AFA62573",
+    "ledger_index": 108554618,
+    "binary": true
+   }
+  },
+  {
+   "name": "ledger_entry_delegate",
+   "tier": "point",
+   "method": "ledger_entry",
+   "params": {
+    "index": "26D0EB0857AB760D60BF61A60ECCBBBE5DC256DE9C8848CBF5639708FBE41D82",
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "ledger_entry_delegate_binary",
+   "tier": "variant",
+   "method": "ledger_entry",
+   "params": {
+    "index": "26D0EB0857AB760D60BF61A60ECCBBBE5DC256DE9C8848CBF5639708FBE41D82",
+    "ledger_index": 108554618,
+    "binary": true
+   }
+  },
+  {
+   "name": "ledger_entry_nftokenoffer",
+   "tier": "point",
+   "method": "ledger_entry",
+   "params": {
+    "index": "01AEE62C7F77F72F64DC4FA40B1A921A66A77FB8B401E9E230C9BDB95D451A43",
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "ledger_entry_nftokenoffer_binary",
+   "tier": "variant",
+   "method": "ledger_entry",
+   "params": {
+    "index": "01AEE62C7F77F72F64DC4FA40B1A921A66A77FB8B401E9E230C9BDB95D451A43",
+    "ledger_index": 108554618,
+    "binary": true
+   }
+  },
+  {
+   "name": "ledger_entry_nftokenpage",
+   "tier": "point",
+   "method": "ledger_entry",
+   "params": {
+    "index": "BE3B405A21B4E31CB7FA49B7C0FE34604F78603FFFFFFFFFFFFFFFFFFFFFFFFF",
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "ledger_entry_nftokenpage_binary",
+   "tier": "variant",
+   "method": "ledger_entry",
+   "params": {
+    "index": "BE3B405A21B4E31CB7FA49B7C0FE34604F78603FFFFFFFFFFFFFFFFFFFFFFFFF",
+    "ledger_index": 108554618,
+    "binary": true
+   }
+  },
+  {
+   "name": "ledger_entry_offer",
+   "tier": "point",
+   "method": "ledger_entry",
+   "params": {
+    "index": "2F3F7AA276F1491A1B1DD83CA5CDC740AE68DDD07AF38598CD8ED23D1B4A9A04",
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "ledger_entry_offer_binary",
+   "tier": "variant",
+   "method": "ledger_entry",
+   "params": {
+    "index": "2F3F7AA276F1491A1B1DD83CA5CDC740AE68DDD07AF38598CD8ED23D1B4A9A04",
+    "ledger_index": 108554618,
+    "binary": true
+   }
+  },
+  {
+   "name": "ledger_entry_offer_typed",
+   "tier": "variant",
+   "method": "ledger_entry",
+   "params": {
+    "offer": {
+     "account": "rBTwLga3i2gz3doX6Gva3MgEV8ZCD8jjah",
+     "seq": 298224330
+    },
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "ledger_entry_ripplestate",
+   "tier": "point",
+   "method": "ledger_entry",
+   "params": {
+    "index": "000103996A3BAD918657F86E12A67D693E8FC8A814DA4B958A244B5F14D93E58",
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "ledger_entry_ripplestate_binary",
+   "tier": "variant",
+   "method": "ledger_entry",
+   "params": {
+    "index": "000103996A3BAD918657F86E12A67D693E8FC8A814DA4B958A244B5F14D93E58",
+    "ledger_index": 108554618,
+    "binary": true
+   }
+  },
+  {
+   "name": "ledger_entry_ripplestate_typed",
+   "tier": "variant",
+   "method": "ledger_entry",
+   "params": {
+    "ripple_state": {
+     "accounts": [
+      "rvYAfWj5gh67oV6fW32ZzP3Aw4Eubs59B",
+      "rKUK9omZqVEnraCipKNFb5q4tuNTeqEDZS"
+     ],
+     "currency": "BTC"
+    },
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "ledger_entry_ticket",
+   "tier": "point",
+   "method": "ledger_entry",
+   "params": {
+    "index": "FEAB1A350C57DC964F4621F53CEBD903E4D987C932CCEEF6414089A573E8F6EE",
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "ledger_entry_ticket_binary",
+   "tier": "variant",
+   "method": "ledger_entry",
+   "params": {
+    "index": "FEAB1A350C57DC964F4621F53CEBD903E4D987C932CCEEF6414089A573E8F6EE",
+    "ledger_index": 108554618,
+    "binary": true
+   }
+  },
+  {
+   "name": "ledger_entry_ticket_typed",
+   "tier": "variant",
+   "method": "ledger_entry",
+   "params": {
+    "ticket": {
+     "account": "rMsXVzCug7nUsMYFGPXBTWY732fRZqxgfY",
+     "ticket_seq": 92421953
+    },
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "ledger_entry_directory_owner",
+   "tier": "variant",
+   "method": "ledger_entry",
+   "params": {
+    "directory": {
+     "owner": "rBTwLga3i2gz3doX6Gva3MgEV8ZCD8jjah"
+    },
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "ledger_entry_amm_typed",
+   "tier": "variant",
+   "method": "ledger_entry",
+   "params": {
+    "amm": {
+     "asset": {
+      "currency": "XRP"
+     },
+     "asset2": {
+      "currency": "524C555344000000000000000000000000000000",
+      "issuer": "rMxCKbEDwqr76QuheSUMdEGf4B9xJ8m5De"
+     }
+    },
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "nft_buy_offers",
+   "tier": "medium",
+   "method": "nft_buy_offers",
+   "params": {
+    "nft_id": "00081388145D9B828F16D70AC849B2BDF5964EEF91CD4CC714C27FB105C75115",
+    "ledger_index": 108554618
+   }
+  },
+  {
+   "name": "ripple_path_find_rlusd",
+   "tier": "heavy",
+   "method": "ripple_path_find",
+   "params": {
+    "source_account": "rBTwLga3i2gz3doX6Gva3MgEV8ZCD8jjah",
+    "destination_account": "rMxCKbEDwqr76QuheSUMdEGf4B9xJ8m5De",
+    "destination_amount": {
+     "currency": "524C555344000000000000000000000000000000",
+     "issuer": "rMxCKbEDwqr76QuheSUMdEGf4B9xJ8m5De",
+     "value": "1"
+    },
+    "ledger_index": 108554618
+   },
+   "gen_error": "notSupported"
+  },
+  {
+   "name": "ripple_path_find_validator",
+   "tier": "dex",
+   "method": "ripple_path_find",
+   "params": {
+    "source_account": "rBTwLga3i2gz3doX6Gva3MgEV8ZCD8jjah",
+    "destination_account": "rMxCKbEDwqr76QuheSUMdEGf4B9xJ8m5De",
+    "destination_amount": {
+     "currency": "524C555344000000000000000000000000000000",
+     "issuer": "rMxCKbEDwqr76QuheSUMdEGf4B9xJ8m5De",
+     "value": "1"
+    },
+    "ledger_index": 108554618
+   },
+   "gen_error": "notSupported"
+  },
+  {
+   "name": "nft_sell_offers",
+   "tier": "medium",
+   "method": "nft_sell_offers",
+   "params": {
+    "nft_id": "00081388145D9B828F16D70AC849B2BDF5964EEF91CD4CC714C27FB105C75115",
+    "ledger_index": 108554618
+   },
+   "gen_error": "objectNotFound"
+  }
+ ]
+}

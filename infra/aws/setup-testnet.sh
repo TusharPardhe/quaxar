@@ -205,6 +205,7 @@ ExecStart=/usr/local/bin/quaxar --conf /etc/quaxar/quaxar.cfg
 Restart=on-failure
 RestartSec=10
 LimitNOFILE=65536
+LimitNICE=-15
 Environment=RUST_LOG=info
 NoNewPrivileges=true
 PrivateTmp=true
