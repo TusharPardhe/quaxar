@@ -11,15 +11,15 @@ line by line, with the xrpld source of the benchmarked binary.
 ## Result
 
 There are 32 cells: 8 methods × HTTP or WebSocket × 1 or 16 connections. Each
-cell compares quaxar with the **faster of two xrpld configurations** for that
+cell compares quaxar with the faster of two xrpld configurations for that
 cell.
 
-- **Throughput:** quaxar serves **1.5x to 234x the requests per second**.
-- **p99 latency:** lower in every cell.
-- **Median latency:** lower in every cell but one. In HTTP `fee` at 16
+- quaxar serves 1.5x to 234x the requests per second.
+- quaxar's p99 latency is lower in every cell.
+- quaxar's median latency is lower in every cell but one. In HTTP `fee` at 16
   connections, standalone xrpld's median is 0.26 ms against quaxar's 0.28 ms,
   while quaxar served 28x the requests.
-- **Errors:** no response from either server contained an `error` member.
+- No response from either server contained an `error` member.
 
 ```
 WebSocket, 16 connections, requests per second (best xrpld configuration vs quaxar)
@@ -42,7 +42,7 @@ orders of magnitude.
 | | xrpld | quaxar |
 |---|---|---|
 | Build | Official release image `rippleci/xrpld:3.4.0` (`sha256:8105dae3856f…`). `xrpld --version` reports commit `4a4fded2eba11427c48ce3f24d9c1aea5e7a9d17`, which is tag [`3.4.0`](https://github.com/XRPLF/rippled/tree/4a4fded2eba11427c48ce3f24d9c1aea5e7a9d17). | Release build of [`b9c7c66b`](https://github.com/TusharPardhe/quaxar/commit/b9c7c66b), cross-compiled to x86-64 ([`Dockerfile.cross`](../../infra/bench/Dockerfile.cross)) and packaged with [`Dockerfile.runtime`](../../infra/bench/Dockerfile.runtime). |
-| Architecture | linux/amd64 under emulation (xrpld publishes no arm64 image) | linux/amd64 under the **same** emulation |
+| Architecture | linux/amd64 under emulation (xrpld publishes no arm64 image) | linux/amd64 under the same emulation |
 | Container limits | 4 CPUs, 4 GiB, data directory on tmpfs | identical |
 | Node store | NuDB, `online_delete = 512` | fjall, `online_delete = 512` |
 | Config | [`rippled.cfg`](../../infra/bench/rippled.cfg) (standalone), [`rippled-net.cfg`](../../infra/bench/rippled-net.cfg) (network) | [`quaxar.cfg`](../../infra/bench/quaxar.cfg) |
@@ -50,15 +50,15 @@ orders of magnitude.
 Every link to xrpld's code in these documents points at that commit
 (`4a4fded2`), so the source read is the binary measured.
 
-**Host.** A Docker VM with 10 CPUs and 12 GiB on an Apple M1 Pro (arm64).
+The host is a Docker VM with 10 CPUs and 12 GiB on an Apple M1 Pro (arm64).
 Each server runs alone and is stopped before the next one starts. The load
 generator runs in its own container with 4 CPUs. Compose file:
 [`infra/bench/docker-compose.yml`](../../infra/bench/docker-compose.yml).
 
 ### Two xrpld configurations, the faster one counted
 
-Standalone xrpld runs its job queue, which executes every RPC, on
-**one thread**
+Standalone xrpld runs its job queue, which executes every RPC, on one
+thread
 ([`Application.cpp` L330-L345](https://github.com/XRPLF/rippled/blob/4a4fded2eba11427c48ce3f24d9c1aea5e7a9d17/src/xrpld/app/main/Application.cpp#L330-L345)):
 
 ```cpp
@@ -74,7 +74,7 @@ xrpld as a one-validator network: `--start --valid --quorum 1`.
 In that mode the queue is sized from `hardware_concurrency()`, and
 `server_info` reported 6 threads.
 
-The ratio column divides by the **faster** of the two xrpld configurations.
+The ratio column divides by the faster of the two xrpld configurations.
 quaxar runs in standalone mode, which does not shrink its RPC pool.
 
 ### The ledger
@@ -130,7 +130,7 @@ sending less. HTTP response bytes:
 
 ## Full results
 
-Cells: **p50 ms / p99 ms / requests per second**.
+Cells: p50 ms / p99 ms / requests per second.
 
 | method | transport | conns | xrpld standalone | xrpld network | quaxar | quaxar vs best xrpld |
 |---|---|---|---|---|---|---|
@@ -174,11 +174,11 @@ table.
 
 ### Reading the table
 
-- **xrpld network vs standalone.** Under concurrency the extra job-queue
-  threads help xrpld (`ledger_data` at 16 connections: 70 → 224 rps). With
+- Under concurrency the extra job-queue threads in xrpld's network
+  configuration help it (`ledger_data` at 16 connections: 70 → 224 rps). With
   one connection they do not, because requests arrive one at a time.
-- **The ~45-50 ms HTTP p99 on xrpld.** xrpld turns Nagle's algorithm off
-  (`TCP_NODELAY`) only for loopback clients
+- xrpld's HTTP p99 of about 45-50 ms most likely comes from Nagle's
+  algorithm. xrpld turns it off (`TCP_NODELAY`) only for loopback clients
   ([`PlainHTTPPeer.h` L77-L82](https://github.com/XRPLF/rippled/blob/4a4fded2eba11427c48ce3f24d9c1aea5e7a9d17/include/xrpl/server/detail/PlainHTTPPeer.h#L77-L82)).
   Between containers the client is not on loopback. Stalls of 40-50 ms match
   the known interaction of Nagle's algorithm with delayed ACKs. That cause is
@@ -186,7 +186,7 @@ table.
   quaxar sets `TCP_NODELAY` on every connection, which is why HTTP `ping` at
   1 connection has the largest ratio (234x). The WebSocket rows (3x-5x for
   `ping`) are not affected.
-- **Ledger-walking methods** (`ledger_data`, `book_offers`,
+- The ledger-walking methods (`ledger_data`, `book_offers`,
   `account_objects`, `account_tx`) do the most work per request. quaxar is
   5x to 20x faster on them, and [IMPROVEMENTS.md](IMPROVEMENTS.md) explains
   each part of that gap.
@@ -201,9 +201,9 @@ corpus of real mainnet and testnet data,
 
 Times are ns per record in a 4-CPU container:
 
-- **tree:** build a JSON value tree, then serialize it, as xrpld's `getJson`
+- tree: build a JSON value tree, then serialize it, as xrpld's `getJson`
   does ([IMPROVEMENTS.md §3](IMPROVEMENTS.md#3-json-rendering)).
-- **direct:** quaxar's writer. Each direct output is asserted byte-identical
+- direct: quaxar's writer. Each direct output is asserted byte-identical
   to the tree output.
 
 | class | count | decode | tree | direct | speedup |
@@ -219,16 +219,15 @@ Times are ns per record in a 4-CPU container:
 
 ## Limits of this benchmark
 
-- **Emulated x86-64 on an arm64 host.** Both servers run under the same
-  emulation, so the comparison is like for like. Absolute numbers on native
+- Both servers run emulated x86-64 on an arm64 host, so the comparison is
+  like for like. Absolute numbers on native
   x86 hardware will differ.
-- **In-memory ledger.** Data directories are on tmpfs and the ledger is
-  small. The benchmark measures the RPC and WebSocket path, ledger reads and
+- Data directories are on tmpfs and the ledger is small. The benchmark measures the RPC and WebSocket path, ledger reads and
   rendering, not disk I/O, cache misses or network sync.
-- **One ledger shape and one request set.** Other ledgers or request mixes
-  need their own runs. The scripts below make that a small change.
-- **quaxar standalone vs xrpld network.** xrpld's network configuration also
-  runs consensus rounds (one validator, nearly empty ledgers). Its standalone
+- The benchmark uses one ledger shape and one request set. Other ledgers or
+  request mixes need their own runs. The scripts below make that a small change.
+- quaxar runs standalone. xrpld's network configuration also runs consensus
+  rounds (one validator, nearly empty ledgers). Its standalone
   numbers are shown alongside for that reason.
 
 ## Reproduce

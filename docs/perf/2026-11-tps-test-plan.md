@@ -1,6 +1,6 @@
 # Throughput test plan: a quaxar network under RippleX's 2025 method
 
-This is the plan written before the 28 November 2026 run; the results are in
+I wrote this plan before the 28 November 2026 run. The results are in
 [2026-11-28-throughput-vs-rippled.md](2026-11-28-throughput-vs-rippled.md).
 Prices were checked on 2026-11-26. The tools it names (`tps.py`, `tps-fork`,
 `tps-loadgen`) are not in this repository.
@@ -55,34 +55,34 @@ One run in the report covers about 900–1,000 ledgers, about an hour.
 Funding 250k accounts needs XRP, and we hold no mainnet funds. RippleX does
 not say how it funded its accounts. Our method:
 
-1. **Sync.** One P2P host starts first, alone, as a non-validating mainnet
+1. Sync: one P2P host starts first, alone, as a non-validating mainnet
    node, and syncs. The mainnet validator is not touched.
-2. **Fork offline.** Stop it. A new offline tool, `tools/tps-fork`, opens the
+2. Fork offline: stop it. A new offline tool, `tools/tps-fork`, opens the
    store and takes the last validated ledger L. In ledger L+1 it sets a
    `RegularKey` that we control on one account holding a large liquid XRP
    balance, and changes nothing else. No XRP is created or moved. The tool
    writes L+1's state, header and SQLite rows.
-3. **Copy.** The forked store (about 8 GB) is copied to the other 8 nodes over
+3. Copy: the forked store (about 8 GB) is copied to the other 8 nodes over
    the private network, in about 10 s per host.
-4. **Start.** All 9 nodes start with `--load --valid`, on the same ledger,
+4. Start: all 9 nodes start with `--load --valid`, on the same ledger,
    with mainnet's amendments and fees.
 
 ## 5. Workload
 
-- **Market.** Built by transactions at setup: 4 issuers with currencies USD,
-  EUR, JPY and GBP; trust lines and balances for the accounts that make IOU
-  and path payments; AMM pools and order books for XRP and every currency
+- Market: transactions at setup create 4 issuers with currencies USD, EUR,
+  JPY and GBP; trust lines and balances for the accounts that make IOU and
+  path payments; and AMM pools and order books for XRP and every currency
   pair. Liquidity is sized so that payments do not drain it.
-- **Payments.** Validators do no path finding, so the load generator builds
-  the `Paths` and `SendMax` itself:
+- Payments: validators do no path finding, so the load generator builds
+  the `Paths` and `SendMax` itself. The five types are:
   - XRP to XRP;
   - IOU direct;
   - cross-currency with 1 path of 1 step;
   - 3 paths of 3 steps;
   - 6 paths of 8 steps (the protocol maximum).
-- **Fees.** Paid at the open-ledger fee reported by `fee`, so the default fee
+- Fees: paid at the open-ledger fee reported by `fee`, so the default fee
   escalation stays in effect as it would on mainnet.
-- **Optional baseline.** XRP payments only, to give context for RippleX's
+- Optional baseline: XRP payments only, to give context for RippleX's
   2022 figure of 2,199 TPS.
 
 ## 6. Making setup fast
@@ -98,18 +98,18 @@ not say how it funded its accounts. Our method:
 
 ## 7. Load generator (`tools/tps-loadgen`)
 
-- **Distribution.** One process per load host, each sending to one P2P node
+- Distribution: one process per load host, each sending to one P2P node
   over WebSocket. The four processes are coordinated by start time and
   account ranges.
-- **Sending.** Open loop at a fixed target rate. Signing runs on a thread pool
+- Sending: open loop at a fixed target rate. Signing runs on a thread pool
   just ahead of sending. Each account's sequence number is tracked, and no
   account is sent from twice within one ledger.
-- **Measurement.** A validated-ledger subscription on one validator records,
+- Measurement: a validated-ledger subscription on one validator records,
   per ledger: transaction count by type, close time, and publish latency
   (time from the previous validated ledger). The load generator records the
   submit response time and engine result. `resource_sampler.sh` runs on every
   host.
-- **Schedule.** Fixed target rates, as in the report. First 2-minute steps
+- Schedule: fixed target rates, as in the report. First 2-minute steps
   (50, 100, 150, 200, 300, 400, 600, 800, 1,000 TPS, …) to find where ledgers
   start missing the 5 s deadline. Then a 60-minute run at the highest rate
   with at most 1% of ledgers late, and one run one step above it.
@@ -144,7 +144,7 @@ the G5 host becomes its sync host.
 | | Rate | Time | Cost |
 |---|---|---|---|
 | Sync host alone | $0.18/h | ~1 h | $0.18 |
-| 13 hosts (9 × z1d + 4 × c7i.xlarge, spot) | $1.83/h | ~2.3 h (3 h with the baseline) | **$4.2–5.5** |
+| 13 hosts (9 × z1d + 4 × c7i.xlarge, spot) | $1.83/h | ~2.3 h (3 h with the baseline) | $4.2–5.5 |
 | Worst case, all on-demand | $7.41/h | 3 h | $22 |
 
 Sources:

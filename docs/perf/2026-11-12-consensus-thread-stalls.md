@@ -1,7 +1,7 @@
 # Consensus-thread stalls: resident-tree trim off the strand, timing logs
 
-**Date:** 2026-11-12
-**Trigger:** 3 missed ledgers at 02:46 UTC (108273245–108273247) on mainnet.
+2026-11-12. The mainnet validator missed 3 ledgers (108273245–108273247) at
+02:46 UTC.
 
 ## What was measured
 
@@ -17,7 +17,7 @@ also runs consensus).
 
 | | p50 | p99 | max |
 |---|---|---|---|
-| Quiet period before a trim (n = 224) | 2.06 s | — | 7.7 s |
+| Quiet period before a trim (n = 224) | 2.06 s | n/a | 7.7 s |
 | Every other quiet period | 0.0002 s | 2.04 s | 10.9 s |
 | Dirty-node persistence (`elapsed_us`, n = 14,317) | 73 ms | 416 ms | 2.2 s |
 
@@ -43,7 +43,7 @@ submit(v) ─────── bounded queue (64) ────► log backgroun
 log resident_tree_trimmed detach_ms
 ```
 
-IMPORTANT: detaching leaves the tree in the same state as before (the same
+Detaching leaves the tree in the same state as before (the same
 child links are cleared). Only the thread that frees the nodes changes. When
 the queue is full, the caller drops the nodes itself, as before, and logs
 `background_drop_inline`.
@@ -67,12 +67,13 @@ same path, without the purge (it runs often during catch-up).
 grep -E 'strand_(step|turn)_slow|update_positions_slow|background_drop_done' journal
 ```
 
-- `background_drop_done drop_ms` large and `detach_ms` small → this change
-  removed the trim stall.
-- `detach_ms` large → the walk itself is slow; trim less often or walk
+- If `background_drop_done drop_ms` is large and `detach_ms` is small, this
+  change removed the trim stall.
+- If `detach_ms` is large, the walk itself is slow. Trim less often or walk
   incrementally.
-- `strand_turn_slow sections_ms=end_consensus=…` with `execute_accept` slow →
-  look at ledger build and persistence (dirty-node p99 is 416 ms).
+- If `strand_turn_slow sections_ms=end_consensus=…` appears with a slow
+  `execute_accept`, look at ledger build and persistence (dirty-node p99 is
+  416 ms).
 
 ## Update: the stalls line up with paging (Nov 12 evening)
 
@@ -84,7 +85,7 @@ grep -E 'strand_(step|turn)_slow|update_positions_slow|background_drop_done' jou
 | Nov 12 02:46 | 02:40–02:50 | 506.9 | 02:30–02:40 | 8.2 |
 | Nov 12 13:52 | 13:50–14:00 | 862.5 | 13:40–13:50 | 9.6 |
 
-IMPORTANT: on an 8 GB host the node (5.2–5.8 GB RSS) leaves little room for
+On an 8 GB host the node (5.2–5.8 GB RSS) leaves little room for
 the page cache, so the kernel evicts pages the node still uses. At 13:52 a
 long `journalctl` read during a health check added to the pressure. Two
 changes follow:

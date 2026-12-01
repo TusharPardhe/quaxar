@@ -1,4 +1,4 @@
-# Running a Validator
+# Running a validator
 
 A validator is a fully synced quaxar server that signs and publishes
 validations. Other servers count those validations only if they trust the
@@ -124,7 +124,7 @@ when both of these match (the same check as rippled's validator-keys tool):
 The attestation is the master key's signature, in upper-case hex, over
 `[domain-attestation-blob:<domain>:<master public key>]`.
 
-IMPORTANT: only a manifest can carry a domain, so the validator must run with
+Only a manifest can carry a domain, so the validator must run with
 `[validator_token]` instead of `[validation_seed]`. The master public key,
 which is the validator identity, stays the same.
 

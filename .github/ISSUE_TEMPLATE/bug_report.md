@@ -1,5 +1,5 @@
 ---
-name: Bug Report
+name: Bug report
 about: Report a bug in Quaxar
 labels: bug
 ---
@@ -7,10 +7,10 @@ labels: bug
 ## Description
 <!-- What happened? -->
 
-## Steps to Reproduce
+## Steps to reproduce
 1. 
 
-## Expected Behavior
+## Expected behavior
 <!-- What should have happened? -->
 
 ## Environment

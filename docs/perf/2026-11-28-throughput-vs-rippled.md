@@ -4,18 +4,17 @@
 
 In 2025 RippleX published how much payment traffic rippled can carry before
 its ledgers fall behind. I rebuilt their test network on AWS, ran quaxar on it,
-and pushed it until it broke. This post covers what I found.
+and pushed it until it broke.
 
-- quaxar processed **250 payments per second for 50 minutes** and kept
-  **99.5% of ledgers inside the 5-second deadline**. RippleX's published
-  figure for rippled on the same layout is **161 per second**, so that is
-  **1.55×**.
-- With no deadline, quaxar landed up to **497 payments per second**. The
-  largest ledger held **12,538 transactions**.
-- All five validators built byte-identical ledgers in every run: **0 hash
-  mismatches**.
-- The next limit is known. At 300 payments per second, turning the agreed
-  payments into a ledger takes about a second.
+- quaxar processed 250 payments per second for 50 minutes and kept 99.5% of
+  ledgers inside the 5-second deadline. RippleX's published figure for
+  rippled on the same layout is 161 per second, so that is 1.55×.
+- With no deadline, quaxar landed up to 497 payments per second. The largest
+  ledger held 12,538 transactions.
+- All five validators built byte-identical ledgers in every run, with 0 hash
+  mismatches.
+- At 300 payments per second, turning the agreed payments into a ledger takes
+  about a second. That is the next limit.
 
 ![Throughput: rippled 161 TPS, quaxar 250 TPS sustained, 497 TPS peak](img/2026-11-28-throughput-vs-rippled/fig1-headline.svg)
 
@@ -26,14 +25,14 @@ and pushed it until it broke. This post covers what I found.
 RippleX measured rippled in its
 [*Batch Transaction Performance Testing Report*](https://dev.to/ripplexdev/batch-transaction-performance-testing-report-13j8)
 (Qi Zhao and Luc des Trois Maisons, 2025). Its baseline row, "Payment Mixed
-load", is **161.22 payments per second, with 2 of 936 ledgers late, 10% CPU
-and 16 GB of memory**. I did not run rippled myself; every rippled number here
+load", is 161.22 payments per second, with 2 of 936 ledgers late, 10% CPU
+and 16 GB of memory. I did not run rippled myself; every rippled number here
 is theirs.
 
 I ran two builds of quaxar on the same network:
 
-- **quaxar** is `main` at `975aee9a`.
-- **quaxar (rippled ticks)** is the same code with my two tick-timing changes
+- "quaxar" is `main` at `975aee9a`.
+- "quaxar (rippled ticks)" is the same code with my two tick-timing changes
   (#183 and #185) reverted, so its consensus heartbeat behaves exactly like
   rippled's. I built it locally; it is not a published branch.
 
@@ -92,9 +91,9 @@ normal fee escalation: 1.2× the current fee, capped at 1 XRP.
 
 | Run | What it shows |
 |---|---|
-| **Ramp**: 100 → 600 per second in 120 s steps | where ledgers start missing the deadline |
-| **Hold**: one rate for 50–60 minutes | whether a rate is sustainable (at most 1% of ledgers late) |
-| **Stress**: 300 → 1,300 per second | what happens past the limit |
+| Ramp: 100 → 600 per second in 120 s steps | where ledgers start missing the deadline |
+| Hold: one rate for 50–60 minutes | whether a rate is sustainable (at most 1% of ledgers late) |
+| Stress: 300 → 1,300 per second | what happens past the limit |
 
 Every run started from the same saved copy of the ledger.
 
@@ -160,8 +159,8 @@ as 107 landed.
   than 5 s.
 - At 500, every ledger is late (about 7 s), yet quaxar still lands 497 per
   second.
-- **Both builds break at the same point.** The tick changes make ledgers 0.5
-  to 0.7 s quicker at normal load. They don't add capacity.
+- Both builds break at the same point. The tick changes make ledgers 0.5 to
+  0.7 s quicker at normal load, but they don't add capacity.
 
 ### Past the limit
 
@@ -260,7 +259,7 @@ The changes are described one by one at
 
 ![Accept time at 300 TPS](img/2026-11-28-throughput-vs-rippled/fig7-accept.svg)
 
-At 300 per second, a validator needs about **1 second** to turn the agreed
+At 300 per second, a validator needs about 1 second to turn the agreed
 payments into a ledger:
 
 | Step | Median |
@@ -285,17 +284,17 @@ rebuild and cheaper saving, is the path to 2× rippled (about 320 per second).
 
 ## Caveats
 
-- **Payment shares.** RippleX lists the same five types but not their shares.
-  If its mix is lighter than 20% each, 1.55× understates quaxar; if heavier, it
-  overstates it.
-- **I didn't run rippled.** Its figures are RippleX's, on a 2024 ledger and an
+- RippleX lists the same five payment types but not their shares. If its mix
+  is lighter than this test's 20% each, 1.55× understates quaxar; if it is
+  heavier, 1.55× overstates it.
+- I didn't run rippled. Its figures are RippleX's, on a 2024 ledger and an
   unstated rippled version.
-- **One run per threshold.** The 250 hold was 50 minutes, not 60.
-- **The rippled-ticks build wasn't held at 250**, so the comparison of the two
+- There was one run per threshold, and the 250 hold was 50 minutes, not 60.
+- The rippled-ticks build wasn't held at 250, so the comparison of the two
   builds rests on the ramps and the 300 holds.
-- **CPU.** RippleX's CPU measure is not defined. Memory is comparable: their
-  RES is RSS.
-- **Lateness** is measured from one validator's ledger stream.
+- RippleX's CPU measure is not defined. Memory is comparable: their RES is
+  RSS.
+- Lateness is measured from one validator's ledger stream.
 
 ## How the numbers were measured
 

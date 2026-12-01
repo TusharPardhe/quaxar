@@ -1,4 +1,4 @@
-# Configuration Reference
+# Configuration reference
 
 quaxar reads a rippled-style config file. Start from the repository
 `quaxar.cfg` and use this page for what each section does.
@@ -112,7 +112,7 @@ plain unsigned integers.
 | `cache_mb` | `256` | fjall block cache, in MB. Not derived from `node_size`. |
 | `reserve_mb` | `1024` | Disk-full ballast created at open, in MB; `0` disables it. It is released when the disk is nearly full so compaction and deletes can run. |
 | `journal_mb` | `128` | Cap on fjall's write-ahead journals, in MB. Values below `64` are raised to `64`. Past the cap fjall flushes the memtables holding the oldest journal. Applies on restart. |
-| `compaction_base_mb` | `2048` | Size of the first compaction level of the node keyspace, `16`–`65536` MB. **Fixed when the store is created.** See [Sizing `compaction_base_mb`](#sizing-compaction_base_mb). |
+| `compaction_base_mb` | `2048` | Size of the first compaction level of the node keyspace, `16`–`65536` MB. Fixed when the store is created. See [Sizing `compaction_base_mb`](#sizing-compaction_base_mb). |
 | `delete_batch` | `100` | Rows per relational cleanup batch. |
 | `back_off_milliseconds` | `100` | Pause between relational cleanup batches. The legacy key `backOff` is also read. |
 
@@ -131,34 +131,43 @@ retained floor are deleted in batches too.
 
 ### Sizing `compaction_base_mb`
 
-> **IMPORTANT:** on a pruned node (`online_delete > 0`), a
-> `compaction_base_mb` that is small next to the live data fills the store
-> with deleted entries and stalls writes. The node then misses ledgers, about
-> every 30 minutes on mainnet. fjall fixes the value when the store is
-> created, so changing it later needs a new store: a clean resync, a snapshot
-> load, or a rebuild (see [RUNNING.md](RUNNING.md#rebuilding-the-nodestore-with-current-options)).
+> [!WARNING]
+> On a pruned node (`online_delete > 0`), a `compaction_base_mb` that is small
+> next to the live data stalls writes, and only a new store can fix it.
 
-**Why.** The node store is an LSM tree. New writes land in level 0 and are
-merged into larger levels, each 10 times the size of the one above, starting
-from `compaction_base_mb`. A delete writes a tombstone, and fjall drops an
-ordinary tombstone only when it reaches the bottom level. A pruned node
-deletes millions of nodes a day. With a small base, the live data spans many
-levels, the level above the bottom never fills to its target, and tombstones
-never reach the bottom. The mainnet validator on 2026-11-01 (base 64 MB) had
-8 GB of live data in a 46 GB store, 575 million tombstones, and level 0 at
-fjall's 20-table write limit.
+Deleted entries pile up until writes stall, and the node then misses ledgers,
+about every 30 minutes on mainnet. fjall fixes the value when the store is
+created, so changing it later needs a clean resync, a snapshot load, or a
+rebuild (see
+[RUNNING.md](RUNNING.md#rebuilding-the-nodestore-with-current-options)).
 
-**Weak tombstones.** Nodes are content-addressed and written once, so node
-deletes use weak tombstones. fjall drops a weak tombstone together with its
-node whenever a compaction merges the two, at any level, and a node written
-and deleted before its memtable is flushed leaves nothing on disk. The other
-keyspaces still use ordinary tombstones. A weak tombstone still waits in the
-level above the bottom until that level merges down, so a smaller base helps
-here too. On 2026-11-26 (base 4096 MB, ordinary tombstones) the mainnet
-validator's level above the bottom held 4.17 GB, 87% of its 44.7M entries
-tombstones: at 3.9 GiB it stayed under its 4 GiB target and never merged.
+#### Why a small base stalls writes
 
-**Formula.** Set the base to about a quarter of the store's live data:
+The node store is an LSM tree. New writes land in level 0 and are merged into
+larger levels, each 10 times the size of the one above, starting from
+`compaction_base_mb`. A delete writes a tombstone, and fjall drops an ordinary
+tombstone only when it reaches the bottom level. A pruned node deletes
+millions of nodes a day. With a small base, the live data spans many levels,
+the level above the bottom never fills to its target, and tombstones never
+reach the bottom. The mainnet validator on 2026-11-01 (base 64 MB) had 8 GB of
+live data in a 46 GB store, 575 million tombstones, and level 0 at fjall's
+20-table write limit.
+
+#### Weak tombstones
+
+Nodes are content-addressed and written once, so node deletes use weak
+tombstones. fjall drops a weak tombstone together with its node whenever a
+compaction merges the two, at any level, and a node written and deleted
+before its memtable is flushed leaves nothing on disk. The other keyspaces
+still use ordinary tombstones. A weak tombstone still waits in the level above
+the bottom until that level merges down, so a smaller base helps here too. On
+2026-11-26 (base 4096 MB, ordinary tombstones) the mainnet validator's level
+above the bottom held 4.17 GB, and 87% of its 44.7M entries were tombstones.
+At 3.9 GiB it stayed under its 4 GiB target and never merged.
+
+#### Choosing a value
+
+Set the base to about a quarter of the store's live data:
 
 ```
 live_MB            ≈ state_MB + online_delete × ledger_MB
@@ -178,12 +187,14 @@ compaction_base_mb ≈ live_MB ÷ 4, rounded up to a power of two
 | testnet or devnet, 256–512 | ≈ 4–6 GB | 1024–2048 (2048 above 4 GB) |
 | any network, `0` (full history) | grows without bound | **256** |
 
-**Measurements.** A benchmark of the same write-once, delete-later pattern
-(250 MB live) kept the store's size steady, with level 0 at 7 tables or fewer,
-when the base was ¼ to 1× the live data. At 1/31 the store kept growing and
-level 0 reached 26 tables. At 1/125, the old 64 MB mainnet setting, writes
-stopped. A second run with weak tombstones (2M keys, 290 MB live, 30,000 steps
-of 370 deletes and 370 inserts, 3 MB memtable; 2026-11-26):
+#### Measurements
+
+A benchmark of the same write-once, delete-later pattern (250 MB live) kept the
+store's size steady, with level 0 at 7 tables or fewer, when the base was ¼ to
+1× the live data. At 1/31 the store kept growing and level 0 reached 26 tables.
+At 1/125, the old 64 MB mainnet setting, writes stopped. A second run with weak
+tombstones (2M keys, 290 MB live, 30,000 steps of 370 deletes and 370 inserts,
+3 MB memtable; 2026-11-26):
 
 | Base ÷ live | Mainnet equivalent | Tombstones | End size | Peak size | Peak L0 tables |
 |-------------|--------------------|------------|----------|-----------|----------------|
@@ -198,29 +209,36 @@ below the ¼ ratio the watchdog checks. Do not set the base far above the live
 data either: larger bases mean larger merges out of level 0 and more disk
 writes.
 
-**Installer.** `install.sh` computes the value with this formula from the
-chosen network and `online_delete`, and writes it with an IMPORTANT comment.
-`QUAXAR_COMPACTION_BASE_MB` overrides it.
+#### Installer
 
-**Full history (`online_delete = 0`).** Nothing is deleted, so the ratio does
-not apply. Keep the base small (`256`); a large base only makes each merge
-rewrite more data.
+`install.sh` computes the value with this formula from the chosen network and
+`online_delete`, and writes it with a comment noting that it is fixed when the
+store is created. `QUAXAR_COMPACTION_BASE_MB` overrides it.
 
-**Tables and the block cache.** fjall sizes each table at
-`compaction_base_mb ÷ 4` (512 MiB at the default). New stores partition the
-node keyspace's index and filter blocks and pin only their top levels, so a
-point read loads one 4 KiB index block. Stores created before this change
-have one index per table, 10–20 MB for a 1 GiB table. For those, keep
-`cache_mb` above the total size of the indexes and filters (about 2.5% of the
-store, so `cache_mb = 1024` for a 10 GB mainnet store), or rebuild the store.
+#### Full history (`online_delete = 0`)
 
-**Monitoring.** On a pruned node quaxar checks the ratio at open and then
-hourly. `get_counts` reports `fjall_effective_base_mb` (the value the store
-was created with), `fjall_live_mb`, `fjall_recommended_base_mb`,
-`fjall_l0_tables` and `fjall_base_undersized`. When the base falls below a
-quarter of the live data, `fjall_base_undersized` becomes `1` and the log
-warns. This happens as ledger state grows or after `online_delete` is raised.
-Rebuild the store with the recommended value before stalls begin.
+Nothing is deleted, so the ratio does not apply. Keep the base small (`256`);
+a large base only makes each merge rewrite more data.
+
+#### Tables and the block cache
+
+fjall sizes each table at `compaction_base_mb ÷ 4` (512 MiB at the default).
+New stores partition the node keyspace's index and filter blocks and pin only
+their top levels, so a point read loads one 4 KiB index block. Stores created
+before this change have one index per table, 10–20 MB for a 1 GiB table. For
+those, keep `cache_mb` above the total size of the indexes and filters (about
+2.5% of the store, so `cache_mb = 1024` for a 10 GB mainnet store), or rebuild
+the store.
+
+#### Monitoring the ratio
+
+On a pruned node quaxar checks the ratio at open and then hourly. `get_counts`
+reports `fjall_effective_base_mb` (the value the store was created with),
+`fjall_live_mb`, `fjall_recommended_base_mb`, `fjall_l0_tables` and
+`fjall_base_undersized`. When the base falls below a quarter of the live data,
+`fjall_base_undersized` becomes `1` and the log warns. This happens as ledger
+state grows or after `online_delete` is raised. Rebuild the store with the
+recommended value before stalls begin.
 
 ### `[database_path]`
 
@@ -442,7 +460,7 @@ file's directory, and the directory is created if missing.
 - Without this section the node logs to stdout, for systemd, Docker or another
   supervisor to collect.
 
-IMPORTANT: on a validator, prefer the log file to journald. Reading a large
+On a validator, prefer the log file to journald. Reading a large
 journal back (`journalctl --since …`) pulls it through the page cache and, on
 a host with little free memory, evicts pages the node needs.
 

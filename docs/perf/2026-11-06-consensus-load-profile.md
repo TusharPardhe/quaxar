@@ -27,11 +27,11 @@ memory down to 1.5 GB, quaxar peak 6.9 GB. Median transaction apply time was
 |---|---|
 | `getPreferred(curr, minValidSeq)` | Same. Validations for ledgers not yet acquired stay in `acquiring_` and do not move the trie until `checkAcquired` succeeds, so a node that is behind stays on its own chain. |
 | `checkLedger` on every `timerEntry` | Same. |
-| `checkConsensus` → `MovedOn` | Same rule. |
+| `checkConsensus` declaring `MovedOn` | Same rule. |
 | No validation after `MovedOn` | Same. |
 
-**IMPORTANT:** the logic matches rippled; the node was too slow. Under
-rippled's rules a node that cannot keep up closes its own ledger and recovers.
+The logic matches rippled. The node was too slow, and under rippled's rules a
+node that cannot keep up closes its own ledger and recovers.
 
 ## Profile
 
@@ -42,26 +42,26 @@ CPU share of the quaxar process by thread:
 
 | Thread | Share | Where |
 |---|---|---|
-| `pruned-store` | 42% | 97% in fjall point reads from the prune claim (`compute_claim_delta` → `visit_differences`); 85% of those in kernel `pread` copying |
+| `pruned-store` | 42% | 97% in fjall point reads from the prune claim (`compute_claim_delta` calling `visit_differences`); 85% of those in kernel `pread` copying |
 | overlay | 18% | message routing (`HashRouter::emplace`) |
 | `fjall:worker` | 16% | LZ4 compression during compaction |
 | `networkops-strand` (consensus) | 10% | see below |
 
 Consensus thread breakdown (share of its own time): applying the accepted
 transaction set 50%, open-ledger rebuild 12%, ledger build and persist 10%,
-**coordinator bookkeeping 22%** (`coordinator_report_peer_availability`,
+coordinator bookkeeping 22% (`coordinator_report_peer_availability`,
 `coordinator_heartbeat`, both republishing `publish_coordinator_mirror`).
 
 ### Finding 1: whole-table indexes re-read from the page cache
 
 `strace` on `pruned-store` for 6 s showed 161 reads of ≥4 MB, each of one of
-**4 index blocks of 19.5 MB**: about 1.2 GB/s read, of which 9 MB/s came from
+4 index blocks of 19.5 MB: about 1.2 GB/s read, of which 9 MB/s came from
 disk. A probe on a hard-linked snapshot, with a 1 GiB cache like the live
 node's, measured 0.14 MB read and 541 µs per point read.
 
 - The live store was created before #135 (partitioned, pinned indexes). fjall
   persists keyspace options at creation and `from_kvs` reuses them on reopen,
-  so **#135 never applied to this store**. Every table has one ~20 MB index.
+  so #135 never applied to this store. Every table has one ~20 MB index.
 - fjall's block cache is a `quick_cache` with cores × 4 = 16 shards of 64 MB
   each. A 20 MB index fits in a shard, but the steady stream of 4 KB data
   blocks appears to evict it before its next use. A `quick_cache` model with
@@ -78,8 +78,8 @@ caused the slowdown.
 The strand loop wakes every 50 ms and on every proposal and validation. On
 each wake it reported active peers to the acquisition coordinator and sent a
 heartbeat fact. Each of those calls takes a new snapshot of the peers and
-republishes the coordinator mirror. rippled does the equivalent once per `ledgerGranularity` (1 s) in
-`NetworkOPsImp::processHeartbeatTimer`.
+republishes the coordinator mirror. rippled does the equivalent once per
+`ledgerGranularity` (1 s) in `NetworkOPsImp::processHeartbeatTimer`.
 
 ## Options considered
 
@@ -92,26 +92,26 @@ republishes the coordinator mirror. rippled does the equivalent once per `ledger
 
 ## Decisions
 
-1. **B, implemented** (`CoordinatorPeerReportCadence` in
+1. B is implemented (`CoordinatorPeerReportCadence` in
    `network_ops_strand.rs`). The peer set is still compared on every wake, so a
    connect or disconnect is reported at once; otherwise the report and the
    heartbeat go out once per second. The below-quorum gate still runs on every
    wake. Test: `coordinator_peer_report_runs_once_per_second_or_on_peer_change`.
-2. **A, done by an offline store rebuild** (2026-11-06 02:27–02:35 UTC,
+2. A was done by an offline store rebuild (2026-11-06 02:27–02:35 UTC,
    8 minutes out of service). See "Store rebuild" below.
-3. **C and D:** decide after a busy-period profile on the rebuilt store. A
+3. C and D will be decided after a busy-period profile on the rebuilt store. A
    script on the validator (not in the repository) records 90 s when 3 of 5
    ledgers carry ≥1,500 transactions.
 
 ## Store rebuild (A)
 
-**Snapshot route abandoned.** The online `export-snapshot` walks the state
+I first tried a snapshot and abandoned it. The online `export-snapshot` walks the state
 tree with point reads on the old store, so it hit the same whole-table index
 reads: 4 export threads at about 1.1 GB/s each and 70% CPU, 100 MB of output
 after 15 minutes. At that rate the export would have taken hours and loaded
 the validator, so I stopped it.
 
-**Offline copy instead** (`tools/fjall-rebuild`):
+I used an offline copy instead (`tools/fjall-rebuild`):
 
 1. Stop quaxar.
 2. Read every live key of the old store in key order and bulk-ingest it into
@@ -119,7 +119,7 @@ the validator, so I stopped it.
    index and filter blocks; 1 GiB tables). Tombstones are not copied.
 3. Ingestion writes uncompressed 64 MB tables at canonical level 1. A major
    compaction of `nodes` then moves them into the last level as 1 GiB tables
-   and applies the last-level LZ4 policy (28 GB → 16.5 GB).
+   and applies the last-level LZ4 policy, shrinking it from 28 GB to 16.5 GB.
 4. Move the old store aside, put the new one in place, start quaxar.
 
 All state carries over, including the pruned-store bookkeeping (`notebook`,
@@ -132,11 +132,11 @@ snapshot took 6 + 5 minutes at idle priority.
 | `nodes` | L5 3.9 GB (76% tombstones) + L6 12.4 GB | L6 16.5 GB, 59.5M entries, 0 tombstones |
 | Index per table | one ~20 MB block (`index_region None`) | partitioned: 361 KB pinned top level (`index_region Some`) on all 16 tables |
 | Probe on a snapshot, 1 GiB cache | 0.14 MB read per point read | 0.01 MB read per point read |
-| `pruned-store` thread, live | 80% CPU, 1,232 MB/s read | **4.5% CPU, 2.4 MB/s read** |
+| `pruned-store` thread, live | 80% CPU, 1,232 MB/s read | 4.5% CPU, 2.4 MB/s read |
 | Copy time | | 191 s ingest + 160 s compaction |
 | Back to `proposing` | | 40 s after start |
 
-**IMPORTANT:** fjall persists keyspace options when a keyspace is created, so
+fjall persists keyspace options when a keyspace is created, so
 a changed option in `keyspace_options` reaches an existing store only through
 a rebuild like this one. The old store is kept at
 `/srv/quaxar/fjall.old-20261106` until the rebuilt one has run cleanly.

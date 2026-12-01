@@ -1,13 +1,14 @@
-# rippled develop sync — November 2026
+# rippled develop sync, November 2026
 
-**Date:** 2026-11-11
-**Branch:** `sync/rippled-nov-2026`
-**Upstream range:** `XRPLF/rippled` `develop` `1f46f75318..58b73715c7` (36 commits,
-Oct 26 – Nov 10, after part 3 of the October sync).
+- Date: 2026-11-11
+- Branch: `sync/rippled-nov-2026`
+- Upstream range: `XRPLF/rippled` `develop` `1f46f75318..58b73715c7` (36 commits,
+  Oct 26 to Nov 10, after [part 3](2026-10-23-rippled-oct-2026-sync-3.md) of the
+  October sync)
 
-IMPORTANT: none of these changes alters ledger results on mainnet. The new
-amendment gates nothing yet; the peer-protocol changes drop fields that no
-server reads.
+None of these changes alters ledger results on mainnet. The new amendment
+gates nothing yet, and the peer-protocol changes drop fields that no server
+reads.
 
 ## Ported
 

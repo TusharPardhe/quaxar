@@ -1,5 +1,5 @@
 ---
-name: Feature Request
+name: Feature request
 about: Suggest a feature for Quaxar
 labels: enhancement
 ---
@@ -7,8 +7,8 @@ labels: enhancement
 ## Problem
 <!-- What problem does this solve? -->
 
-## Proposed Solution
+## Proposed solution
 <!-- How should it work? -->
 
-## Alternatives Considered
+## Alternatives considered
 <!-- Other approaches you thought about -->

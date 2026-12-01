@@ -1,12 +1,12 @@
-# rippled develop sync — November 2026, part 2
+# rippled develop sync, November 2026 (part 2)
 
-**Date:** 2026-11-21
-**Branch:** `sync/rippled-nov-2026-2`
-**Upstream range:** `XRPLF/rippled` `develop` `58b73715c7..82217fbd0a` (11 commits,
-Nov 11 – Nov 20, after the November sync).
+- Date: 2026-11-21
+- Branch: `sync/rippled-nov-2026-2`
+- Upstream range: `XRPLF/rippled` `develop` `58b73715c7..82217fbd0a` (11 commits,
+  Nov 11 to Nov 20, after the [November sync](2026-11-11-rippled-nov-2026-sync.md))
 
-IMPORTANT: none of these changes alters ledger results. No amendment, transactor
-result or wire format changed upstream in this range.
+None of these changes alters ledger results. No amendment, transactor result or
+wire format changed upstream in this range.
 
 ## Ported
 
@@ -41,10 +41,10 @@ quaxar changes:
 | Accepted ledger has missing nodes | `failedSave` (clear range + reacquire) on every path; SAVED stays set | `failed_save` only for queued saves; SAVED cleared | `failed_save` on every path; SAVED stays set |
 | Database write fails | clear range, finish work, clear SAVED, rethrow | queued: `failed_save` (clear + reacquire); sync: nothing; SAVED cleared before finish work | clear range, finish work, clear SAVED, return `false` |
 
-**Deliberate difference:** rippled rethrows the database error. From a job
+One difference is deliberate. rippled rethrows the database error. From a job
 that ends the process, and on the synchronous path it unwinds into the caller.
-quaxar returns `false` and logs instead, and keeps running with the same
-state rippled leaves behind before the throw.
+quaxar logs and returns `false` instead, and keeps running with the same state
+rippled leaves behind before the throw.
 
 ## Not ported
 

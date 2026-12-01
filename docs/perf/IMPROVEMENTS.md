@@ -1,24 +1,25 @@
 # RPC and WebSocket changes: line-by-line reference against xrpld 3.4.0
 
-This is the technical reference for the RPC and WebSocket changes behind
-[BENCHMARKS.md](BENCHMARKS.md). It compares each change with rippled's code.
-The story of each change, for a general reader, is at
-[quaxar.xyz/improvements](https://quaxar.xyz/improvements), and the benchmark results at [quaxar.xyz/benchmarks](https://quaxar.xyz/benchmarks).
+The RPC and WebSocket changes behind [BENCHMARKS.md](BENCHMARKS.md), each
+compared with rippled's code. The story of each change, for a general reader,
+is at [quaxar.xyz/improvements](https://quaxar.xyz/improvements), and the
+benchmark results are at [quaxar.xyz/benchmarks](https://quaxar.xyz/benchmarks).
 
 xrpld is rippled's binary name from 3.x. Every xrpld statement below links to
 its source at tag `3.4.0`
 ([`4a4fded2`](https://github.com/XRPLF/rippled/tree/4a4fded2eba11427c48ce3f24d9c1aea5e7a9d17)),
 the commit of the benchmarked binary.
 
-Each section covers:
+Each section has the same parts:
 
-1. **xrpld:** what xrpld does.
-2. **quaxar before / after:** what quaxar did before the change and does now,
-   with the commit and files.
-3. **Example:** a small case, usually with a diagram.
-4. **Measured:** the effect, and how correctness was checked.
+| Part | Content |
+|---|---|
+| xrpld | What xrpld does |
+| quaxar before / after | What quaxar did before the change and does now, with the commit and files |
+| Example | A small case, usually with a diagram |
+| Measured | The effect, and how correctness was checked |
 
-## Summary
+## Changes at a glance
 
 | # | Area | xrpld 3.4.0 | quaxar now | Verdict |
 |---|---|---|---|---|
@@ -40,13 +41,13 @@ Each section covers:
 ## 1. Request path
 
 **xrpld.**
-- **HTTP:** every request is posted to the job queue as a coroutine
+- Over HTTP, every request is posted to the job queue as a coroutine
   ([`ServerHandler.cpp` L320-L323](https://github.com/XRPLF/rippled/blob/4a4fded2eba11427c48ce3f24d9c1aea5e7a9d17/src/xrpld/rpc/detail/ServerHandler.cpp#L320-L323)).
   It is parsed into a `json::Value`
   ([L614-L615](https://github.com/XRPLF/rippled/blob/4a4fded2eba11427c48ce3f24d9c1aea5e7a9d17/src/xrpld/rpc/detail/ServerHandler.cpp#L614-L615)),
   and the reply is turned into a string
   ([L994](https://github.com/XRPLF/rippled/blob/4a4fded2eba11427c48ce3f24d9c1aea5e7a9d17/src/xrpld/rpc/detail/ServerHandler.cpp#L994)).
-- **WebSocket:** the message is parsed on the I/O thread
+- Over WebSocket, the message is parsed on the I/O thread
   ([L340](https://github.com/XRPLF/rippled/blob/4a4fded2eba11427c48ce3f24d9c1aea5e7a9d17/src/xrpld/rpc/detail/ServerHandler.cpp#L340))
   and posted as a coroutine job
   ([L358-L367](https://github.com/XRPLF/rippled/blob/4a4fded2eba11427c48ce3f24d9c1aea5e7a9d17/src/xrpld/rpc/detail/ServerHandler.cpp#L358-L367)).
