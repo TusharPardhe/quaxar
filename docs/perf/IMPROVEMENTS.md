@@ -3,7 +3,7 @@
 This is the technical reference for the RPC and WebSocket changes behind
 [BENCHMARKS.md](BENCHMARKS.md). It compares each change with rippled's code.
 The story of each change, for a general reader, is at
-[quaxar.xyz/improvements](https://quaxar.xyz/improvements).
+[quaxar.xyz/improvements](https://quaxar.xyz/improvements), and the benchmark results at [quaxar.xyz/benchmarks](https://quaxar.xyz/benchmarks).
 
 xrpld is rippled's binary name from 3.x. Every xrpld statement below links to
 its source at tag `3.4.0`

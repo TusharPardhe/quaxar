@@ -52,7 +52,7 @@ quaxar is beta software, version 0.10.0.
   (30 November 2026), against 15.3 GiB for rippled 3.4.1 in the same report:
   2.7x less.
 
-For how quaxar gets there, see [quaxar.xyz/improvements](https://quaxar.xyz/improvements).
+The tests are explained at [quaxar.xyz/benchmarks](https://quaxar.xyz/benchmarks), and each change behind them at [quaxar.xyz/improvements](https://quaxar.xyz/improvements).
 
 ## Install
 
