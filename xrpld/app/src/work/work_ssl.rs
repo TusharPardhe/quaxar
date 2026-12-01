@@ -65,7 +65,7 @@ impl Work for WorkSSL {
                     let resp = client
                         .get(&url)
                         .header("Host", format!("{}:{}", host, port))
-                        .header("User-Agent", "quaxar/0.1")
+                        .header("User-Agent", protocol::get_full_version_string())
                         .send()
                         .await
                         .map_err(|e| WorkError::Http(e.to_string()))?;

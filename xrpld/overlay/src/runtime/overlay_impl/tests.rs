@@ -2613,3 +2613,203 @@ mod relay_history_expiry {
         assert_eq!(last_expiry, Some(now));
     }
 }
+
+fn crawl_setup() -> Setup {
+    Setup {
+        crawl_options: crate::overlay::CRAWL_OPTION_OVERLAY
+            | crate::overlay::CRAWL_OPTION_SERVER_INFO,
+        ..test_setup()
+    }
+}
+
+fn json_object(value: &JsonValue) -> &BTreeMap<String, JsonValue> {
+    match value {
+        JsonValue::Object(object) => object,
+        other => panic!("expected JSON object, got {other:?}"),
+    }
+}
+
+#[test]
+fn configure_connected_peer_records_handshake_software_version_and_crawl() {
+    let overlay = OverlayImpl::new(test_setup(), Arc::new(TestHandoff)).expect("overlay");
+    let mut headers = HeaderMap::new();
+    headers.insert("User-Agent", "rippled-3.5.0".parse().expect("header"));
+    headers.insert("Server", "xrpla-0.4.6".parse().expect("header"));
+    headers.insert("Crawl", "public".parse().expect("header"));
+
+    let inbound = inbound_peer(301, 31);
+    overlay.configure_connected_peer(&inbound, &headers);
+    assert_eq!(inbound.software_version().as_deref(), Some("rippled-3.5.0"));
+    assert!(inbound.crawl_public());
+
+    let outbound = peer(302, 32);
+    headers.insert("Crawl", "private".parse().expect("header"));
+    overlay.configure_connected_peer(&outbound, &headers);
+    assert_eq!(outbound.software_version().as_deref(), Some("xrpla-0.4.6"));
+    assert!(!outbound.crawl_public());
+}
+
+#[test]
+fn crawl_reports_rippled_shaped_overlay_and_server_sections() {
+    let overlay = OverlayImpl::new(crawl_setup(), Arc::new(TestHandoff)).expect("overlay");
+
+    let public_peer = peer(311, 41);
+    public_peer.set_software_version(Some("rippled-3.5.0".to_owned()));
+    public_peer.set_crawl_public(true);
+    public_peer.set_ledger_range(100, 200);
+    let private_peer = inbound_peer(312, 42);
+    private_peer.set_software_version(Some(protocol::get_full_version_string().to_owned()));
+    assert!(overlay.activate(Arc::clone(&public_peer)));
+    assert!(overlay.activate(Arc::clone(&private_peer)));
+
+    let crawl = overlay.crawl_json();
+    let body = json_object(&crawl);
+    assert_eq!(body.get("version"), Some(&JsonValue::Unsigned(2)));
+
+    // Without an app source, the server section still names the build,
+    // using the bare version like rippled's server_info.build_version.
+    let server = json_object(body.get("server").expect("server section"));
+    assert_eq!(
+        server.get("build_version"),
+        Some(&JsonValue::String(env!("CARGO_PKG_VERSION").to_owned()))
+    );
+
+    let overlay_info = json_object(body.get("overlay").expect("overlay section"));
+    let JsonValue::Array(active) = overlay_info.get("active").expect("active") else {
+        panic!("active must be an array");
+    };
+    assert_eq!(active.len(), 2);
+    let first = json_object(&active[0]);
+    assert_eq!(
+        first.get("public_key"),
+        Some(&JsonValue::String(basics::base64::base64_encode(
+            public_peer.node_public().as_bytes()
+        )))
+    );
+    assert_eq!(
+        first.get("type"),
+        Some(&JsonValue::String("out".to_owned()))
+    );
+    assert_eq!(
+        first.get("version"),
+        Some(&JsonValue::String("rippled-3.5.0".to_owned()))
+    );
+    assert_eq!(
+        first.get("ip"),
+        Some(&JsonValue::String("127.0.0.1".to_owned()))
+    );
+    assert_eq!(
+        first.get("port"),
+        Some(&JsonValue::Unsigned(u64::from(
+            public_peer.remote_address().port()
+        )))
+    );
+    assert_eq!(
+        first.get("complete_ledgers"),
+        Some(&JsonValue::String("100-200".to_owned()))
+    );
+
+    let second = json_object(&active[1]);
+    assert_eq!(
+        second.get("type"),
+        Some(&JsonValue::String("in".to_owned()))
+    );
+    assert_eq!(
+        second.get("version"),
+        Some(&JsonValue::String(format!(
+            "quaxar-{}",
+            env!("CARGO_PKG_VERSION")
+        )))
+    );
+    assert!(
+        second.get("ip").is_none(),
+        "private peers hide their address"
+    );
+    assert!(second.get("complete_ledgers").is_none());
+}
+
+#[test]
+fn crawl_server_section_filters_provider_output_like_rippled() {
+    let overlay = OverlayImpl::new(crawl_setup(), Arc::new(TestHandoff)).expect("overlay");
+    overlay.set_crawl_server_info_provider(|| {
+        JsonValue::Object(BTreeMap::from([
+            (
+                "build_version".to_owned(),
+                JsonValue::String(protocol::get_version_string().to_owned()),
+            ),
+            ("hostid".to_owned(), JsonValue::String("HOST".to_owned())),
+            ("validation_quorum".to_owned(), JsonValue::Unsigned(28)),
+            ("load_factor_fee_queue".to_owned(), JsonValue::Unsigned(256)),
+            (
+                "load_factor_fee_escalation".to_owned(),
+                JsonValue::Unsigned(256),
+            ),
+            (
+                "validated_ledger".to_owned(),
+                JsonValue::Object(BTreeMap::from([
+                    ("seq".to_owned(), JsonValue::Unsigned(7)),
+                    ("base_fee".to_owned(), JsonValue::Unsigned(10)),
+                    ("reserve_base_xrp".to_owned(), JsonValue::Unsigned(1)),
+                    ("reserve_inc_xrp".to_owned(), JsonValue::Unsigned(1)),
+                ])),
+            ),
+        ]))
+    });
+
+    let server = overlay.crawl_server_info();
+    let server = json_object(&server);
+    assert_eq!(
+        server.get("build_version"),
+        Some(&JsonValue::String(env!("CARGO_PKG_VERSION").to_owned()))
+    );
+    for removed in [
+        "hostid",
+        "validation_quorum",
+        "load_factor_fee_queue",
+        "load_factor_fee_escalation",
+    ] {
+        assert!(server.get(removed).is_none(), "{removed} must be filtered");
+    }
+    let validated = json_object(server.get("validated_ledger").expect("validated"));
+    assert_eq!(validated.get("seq"), Some(&JsonValue::Unsigned(7)));
+    assert_eq!(validated.len(), 1);
+}
+
+#[test]
+fn crawl_http_reply_carries_server_header_and_json_body() {
+    let overlay = OverlayImpl::new(crawl_setup(), Arc::new(TestHandoff)).expect("overlay");
+    let request = Request::builder().uri("/crawl").body(()).expect("request");
+    let wire = overlay
+        .crawl_response_wire(&request)
+        .expect("crawl enabled");
+    let text = String::from_utf8(wire).expect("utf8");
+    let (head, body) = text.split_once("\r\n\r\n").expect("header terminator");
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert!(
+        head.lines().any(|line| line
+            .eq_ignore_ascii_case(&format!("server: quaxar-{}", env!("CARGO_PKG_VERSION")))),
+        "{head}"
+    );
+    let parsed: serde_json::Value = serde_json::from_str(body).expect("json body");
+    assert_eq!(parsed["version"], 2);
+    assert_eq!(parsed["server"]["build_version"], env!("CARGO_PKG_VERSION"));
+
+    let disabled = OverlayImpl::new(test_setup(), Arc::new(TestHandoff)).expect("overlay");
+    assert!(disabled.crawl_response_wire(&request).is_none());
+}
+
+#[test]
+fn redirect_reply_advertises_full_version_in_server_header() {
+    let overlay = OverlayImpl::new(test_setup(), Arc::new(TestHandoff)).expect("overlay");
+    let request = Request::builder().uri("/").body(()).expect("request");
+    let (response, _) = overlay
+        .make_redirect_response(
+            &request,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)), 51235),
+        )
+        .expect("redirect");
+    assert_eq!(
+        response.headers()["Server"],
+        format!("quaxar-{}", env!("CARGO_PKG_VERSION")).as_str()
+    );
+}

@@ -26,11 +26,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-pub const CRAWL_OPTION_DISABLED: u32 = 0;
-pub const CRAWL_OPTION_OVERLAY: u32 = 1 << 0;
-pub const CRAWL_OPTION_SERVER_INFO: u32 = 1 << 1;
-pub const CRAWL_OPTION_SERVER_COUNTS: u32 = 1 << 2;
-pub const CRAWL_OPTION_UNL: u32 = 1 << 3;
+pub use overlay::overlay::{
+    CRAWL_OPTION_DISABLED, CRAWL_OPTION_OVERLAY, CRAWL_OPTION_SERVER_COUNTS,
+    CRAWL_OPTION_SERVER_INFO, CRAWL_OPTION_UNL,
+};
 
 const DEFAULT_REDUCE_RELAY_WAIT: Duration = Duration::from_secs(600);
 const PEERFINDER_MAX_CONNECT_ATTEMPTS: usize = 20;

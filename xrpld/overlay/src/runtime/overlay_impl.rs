@@ -46,7 +46,10 @@ use crate::message::{
     MAXIMUM_MANIFESTS_MESSAGE_SIZE, Message, ProtocolMessage, ProtocolMessageType, ProtocolPayload,
     TmProposeSet, TmSquelch, TmTransaction, TmValidation,
 };
-use crate::overlay::{Handoff, Overlay, Setup, stats_to_json};
+use crate::overlay::{
+    CRAWL_OPTION_DISABLED, CRAWL_OPTION_OVERLAY, CRAWL_OPTION_SERVER_INFO, Handoff, Overlay, Setup,
+    stats_to_json,
+};
 use crate::peer::status_change::{build_peer_status_event, lost_sync_event};
 use crate::peer::{Peer, PeerId};
 use crate::peer_imp::PeerImp;
@@ -195,6 +198,70 @@ pub trait OverlayHandoff: Send + Sync {
 
 type PeerStatusPublisher = Arc<dyn Fn(JsonValue) + Send + Sync>;
 type ValidatedLedgerStatusProvider = Arc<dyn Fn() -> Option<(u32, Duration)> + Send + Sync>;
+/// App-owned `NetworkOPs::getServerInfo(false, false, false)` for `/crawl`.
+type CrawlServerInfoProvider = Arc<dyn Fn() -> JsonValue + Send + Sync>;
+
+/// One `overlay.active` entry, mirroring `OverlayImpl::getOverlayInfo`.
+fn crawl_peer_json(peer: &PeerImp) -> JsonValue {
+    let mut entry = BTreeMap::from([
+        (
+            "public_key".to_owned(),
+            JsonValue::String(base64_encode(peer.node_public().as_bytes())),
+        ),
+        (
+            "type".to_owned(),
+            JsonValue::String(if peer.inbound() { "in" } else { "out" }.to_owned()),
+        ),
+        (
+            "uptime".to_owned(),
+            JsonValue::Unsigned(peer.uptime().as_secs().min(u64::from(u32::MAX))),
+        ),
+    ]);
+    if peer.crawl_public() {
+        let address = peer.remote_address();
+        entry.insert("ip".to_owned(), JsonValue::String(address.ip().to_string()));
+        // rippled reports an inbound peer's listening port only when the
+        // slot learned it; Quaxar does not track it, so it is left out.
+        if !peer.inbound() {
+            entry.insert(
+                "port".to_owned(),
+                JsonValue::Unsigned(u64::from(address.port())),
+            );
+        }
+    }
+    if let Some(version) = peer.software_version() {
+        entry.insert("version".to_owned(), JsonValue::String(version));
+    }
+    let (min_seq, max_seq) = peer.ledger_range();
+    if min_seq != 0 || max_seq != 0 {
+        entry.insert(
+            "complete_ledgers".to_owned(),
+            JsonValue::String(format!("{min_seq}-{max_seq}")),
+        );
+    }
+    JsonValue::Object(entry)
+}
+
+/// The fields `OverlayImpl::getServerInfo` strips from server_info.
+fn filter_crawl_server_info(info: JsonValue) -> JsonValue {
+    let JsonValue::Object(mut info) = info else {
+        return info;
+    };
+    for key in [
+        "hostid",
+        "load_factor_fee_escalation",
+        "load_factor_fee_queue",
+        "validation_quorum",
+    ] {
+        info.remove(key);
+    }
+    if let Some(JsonValue::Object(validated)) = info.get_mut("validated_ledger") {
+        for key in ["base_fee", "reserve_base_xrp", "reserve_inc_xrp"] {
+            validated.remove(key);
+        }
+    }
+    JsonValue::Object(info)
+}
 
 fn validated_ledger_is_recent_for_peer_tracking(age: Duration) -> bool {
     age < Duration::from_secs(120)
@@ -1567,6 +1634,8 @@ pub struct OverlayImpl {
     /// App-owned current validated-ledger sequence and age, sampled only when
     /// processing TMStatusChange like rippled PeerImp::onMessage.
     validated_ledger_status_provider: Arc<RwLock<Option<ValidatedLedgerStatusProvider>>>,
+    /// App-owned server_info source for the `/crawl` `server` section.
+    crawl_server_info_provider: Arc<RwLock<Option<CrawlServerInfoProvider>>>,
     /// Hashes from the current local closed ledger and its parent, included in
     /// every outbound HTTP upgrade request like rippled's makeHandshake.
     handshake_ledgers: Arc<RwLock<Option<(Uint256, Uint256)>>>,
@@ -1689,6 +1758,7 @@ impl OverlayImpl {
             inbound_reservations: Arc::new(Mutex::new(InboundReservations::default())),
             peer_status_publisher: Arc::new(RwLock::new(None)),
             validated_ledger_status_provider: Arc::new(RwLock::new(None)),
+            crawl_server_info_provider: Arc::new(RwLock::new(None)),
             handshake_ledgers: Arc::new(RwLock::new(None)),
             manifests_message_provider: Arc::new(RwLock::new(None)),
             max_manifests_message_size: Arc::new(AtomicUsize::new(MAXIMUM_MANIFESTS_MESSAGE_SIZE)),
@@ -1813,6 +1883,88 @@ impl OverlayImpl {
             .expect("validated ledger status provider lock") = Some(Arc::new(provider));
     }
 
+    /// Install the source of the `/crawl` `server` section. rippled calls
+    /// `NetworkOPs::getServerInfo(false, false, false)` there.
+    pub fn set_crawl_server_info_provider<F>(&self, provider: F)
+    where
+        F: Fn() -> JsonValue + Send + Sync + 'static,
+    {
+        *self
+            .crawl_server_info_provider
+            .write()
+            .expect("crawl server info provider lock") = Some(Arc::new(provider));
+    }
+
+    /// Mirrors `OverlayImpl::getOverlayInfo`.
+    pub fn crawl_overlay_info(&self) -> JsonValue {
+        let active = self
+            .active_peers_snapshot()
+            .into_iter()
+            .map(|peer| crawl_peer_json(&peer))
+            .collect();
+        JsonValue::Object(BTreeMap::from([(
+            "active".to_owned(),
+            JsonValue::Array(active),
+        )]))
+    }
+
+    /// Mirrors `OverlayImpl::getServerInfo`: the app's server_info with the
+    /// same fields removed. Without an installed source the section still
+    /// carries `build_version`, so crawlers can identify the software.
+    pub fn crawl_server_info(&self) -> JsonValue {
+        let provider = self
+            .crawl_server_info_provider
+            .read()
+            .expect("crawl server info provider lock")
+            .as_ref()
+            .map(Arc::clone);
+        let info = provider.map_or_else(
+            || {
+                JsonValue::Object(BTreeMap::from([(
+                    "build_version".to_owned(),
+                    JsonValue::String(protocol::get_version_string().to_owned()),
+                )]))
+            },
+            |provider| provider(),
+        );
+        filter_crawl_server_info(info)
+    }
+
+    /// Mirrors `OverlayImpl::processCrawl`'s body. `counts` and `unl` are
+    /// not produced yet; those options are ignored.
+    pub fn crawl_json(&self) -> JsonValue {
+        let options = self.setup.crawl_options;
+        let mut body = BTreeMap::from([("version".to_owned(), JsonValue::Unsigned(2))]);
+        if options & CRAWL_OPTION_OVERLAY != 0 {
+            body.insert("overlay".to_owned(), self.crawl_overlay_info());
+        }
+        if options & CRAWL_OPTION_SERVER_INFO != 0 {
+            body.insert("server".to_owned(), self.crawl_server_info());
+        }
+        JsonValue::Object(body)
+    }
+
+    /// The full HTTP reply for `GET /crawl`, or `None` when crawling is
+    /// disabled (rippled's `processCrawl` then declines the request).
+    pub fn crawl_response_wire(&self, request: &Request<()>) -> Option<Vec<u8>> {
+        if self.setup.crawl_options == CRAWL_OPTION_DISABLED {
+            return None;
+        }
+        let body = serde_json::to_string(&self.crawl_json()).ok()?;
+        let response = Response::builder()
+            .version(request.version())
+            .status(200)
+            .header("Server", crate::handshake::software_version_header())
+            .header("Content-Type", "application/json")
+            .header("Connection", "close")
+            .header("Content-Length", body.len().to_string())
+            .body(())
+            .ok()?;
+        let mut wire = serialize_response(&response);
+        wire.extend_from_slice(body.as_bytes());
+        Some(wire)
+    }
+
     pub fn clear_peer_status_publisher(&self) {
         *self
             .peer_status_publisher
@@ -1842,7 +1994,7 @@ impl OverlayImpl {
         let response = Response::builder()
             .version(request.version())
             .status(503)
-            .header("Server", "quaxar/overlay")
+            .header("Server", crate::handshake::software_version_header())
             .header("Remote-Address", remote_address.to_string())
             .header("Content-Type", "application/json")
             .header("Connection", "close")
@@ -2103,6 +2255,21 @@ impl OverlayImpl {
 
         // HTTP API interception
         let path = request.uri().path();
+        if path == "/crawl" && self.setup.crawl_options != CRAWL_OPTION_DISABLED {
+            tracing::info!(
+                target: "overlay",
+                ip = %remote_address,
+                "Crawl request received"
+            );
+            if let Some(wire) = self.crawl_response_wire(&request) {
+                tls_stream
+                    .write_all(&wire)
+                    .await
+                    .map_err(OverlayError::Io)?;
+            }
+            shutdown_inbound_tls(&mut tls_stream, stop_requested.clone()).await;
+            return Ok(());
+        }
         if path == "/health" || path == "/crawl" || path.starts_with("/vl/") {
             tracing::info!(
                 target: "overlay",
@@ -2379,6 +2546,7 @@ impl OverlayImpl {
             inbound_reservations: Arc::clone(&self.inbound_reservations),
             peer_status_publisher: Arc::clone(&self.peer_status_publisher),
             validated_ledger_status_provider: Arc::clone(&self.validated_ledger_status_provider),
+            crawl_server_info_provider: Arc::clone(&self.crawl_server_info_provider),
             handshake_ledgers: Arc::clone(&self.handshake_ledgers),
             manifests_message_provider: Arc::clone(&self.manifests_message_provider),
             max_manifests_message_size: Arc::clone(&self.max_manifests_message_size),
@@ -3355,6 +3523,11 @@ impl OverlayImpl {
             .and_then(|value| negotiate_protocol_version(parse_protocol_versions(value)))
             .unwrap_or(ProtocolVersion::new(2, 2));
         peer.set_protocol_version(protocol);
+        peer.set_software_version(crate::handshake::peer_software_version(
+            headers,
+            peer.inbound(),
+        ));
+        peer.set_crawl_public(crate::handshake::peer_crawl_public(headers));
         // rippled PeerImp: a feature is on only when both sides enable it.
         peer.set_compression_enabled(
             self.setup.compression_enabled && is_feature_value(headers, FEATURE_COMPR, "lz4"),
