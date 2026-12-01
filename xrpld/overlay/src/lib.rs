@@ -37,7 +37,8 @@ pub use handshake::{
     HandshakePeer, HandshakeVerificationContext, feature_enabled, get_feature_value,
     is_feature_value, is_public_ip, make_features_request_header, make_features_response_header,
     make_request, make_response, make_shared_value_from_finished_messages, parse_http_request,
-    parse_http_response, serialize_request, serialize_response, verify_handshake,
+    parse_http_response, peer_crawl_public, peer_software_version, serialize_request,
+    serialize_response, software_version_header, verify_handshake,
 };
 pub use inbound::{
     OverlayInboundHandler, OverlayInboundSnapshot, PeerMessage, QueuedEndpoint, QueuedEndpoints,

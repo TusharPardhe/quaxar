@@ -10,7 +10,8 @@ use basics::time::chrono::EPOCH_OFFSET_SECONDS;
 use http::header::{CONNECTION, HeaderName, HeaderValue, SERVER, UPGRADE, USER_AGENT};
 use http::{HeaderMap, Method, Request, Response, StatusCode, Version};
 use protocol::{
-    KeyType, PublicKey, parse_base58_node_public, sha512_digest, sha512_half, verify_digest,
+    KeyType, PublicKey, get_full_version_string, parse_base58_node_public, sha512_digest,
+    sha512_half, verify_digest,
 };
 
 use crate::protocol_version::{
@@ -203,6 +204,38 @@ pub fn validate_outbound_peer_upgrade(response: &Response<()>) -> Result<Protoco
     Ok(*version)
 }
 
+/// The software identity this node advertises to peers and crawlers.
+///
+/// rippled sends `BuildInfo::getFullVersionString()` (`systemName()-version`,
+/// e.g. `rippled-3.5.0`) as `User-Agent` on peer requests, as `Server` on
+/// peer responses, and as `Server` on its overlay HTTP replies (`/crawl`,
+/// `/vl`, `/health`, redirects). Quaxar sends the same shape from the same
+/// build-info source: `quaxar-<CARGO_PKG_VERSION>`.
+pub fn software_version_header() -> HeaderValue {
+    HeaderValue::from_static(get_full_version_string())
+}
+
+/// The software string a connected peer advertised in its handshake.
+/// Mirrors `PeerImp::getVersion`: an inbound peer sent a request, so its
+/// identity is `User-Agent`; an outbound peer answered, so it is `Server`.
+pub fn peer_software_version(headers: &HeaderMap, inbound: bool) -> Option<String> {
+    let name = if inbound { USER_AGENT } else { SERVER };
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+/// Mirrors `PeerImp::crawl`: the peer allows its address to be shared when
+/// its handshake `Crawl` header equals `public`, case-insensitively.
+pub fn peer_crawl_public(headers: &HeaderMap) -> bool {
+    headers
+        .get("Crawl")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("public"))
+}
+
 pub fn make_request(
     crawl_public: bool,
     compr_enabled: bool,
@@ -214,7 +247,7 @@ pub fn make_request(
         .method(Method::GET)
         .uri("/")
         .version(Version::HTTP_11)
-        .header(USER_AGENT, HeaderValue::from_static("quaxar/overlay"))
+        .header(USER_AGENT, software_version_header())
         .header(UPGRADE, supported_protocol_versions())
         .header(CONNECTION, HeaderValue::from_static("Upgrade"))
         .header("Connect-As", HeaderValue::from_static("Peer"))
@@ -251,7 +284,7 @@ pub fn make_response(
         .header(CONNECTION, HeaderValue::from_static("Upgrade"))
         .header(UPGRADE, protocol.to_string())
         .header("Connect-As", HeaderValue::from_static("Peer"))
-        .header(SERVER, HeaderValue::from_static("quaxar/overlay"))
+        .header(SERVER, software_version_header())
         .header("Crawl", if crawl_public { "public" } else { "private" })
         .body(())
         .expect("overlay response builder");
@@ -668,6 +701,7 @@ mod tests {
 
     use basics::base_uint::Uint256;
     use basics::base64::base64_encode;
+    use http::header::{SERVER, USER_AGENT};
     use http::{HeaderMap, HeaderValue, Response, StatusCode};
     use protocol::{KeyType, SecretKey, derive_public_key, sign_digest};
 
@@ -677,8 +711,9 @@ mod tests {
         feature_enabled, get_feature_value, is_feature_value, is_public_ip,
         make_features_request_header, make_features_response_header, make_request, make_response,
         make_shared_value_from_finished_messages, negotiate_inbound_peer_upgrade,
-        parse_handshake_ledger_hash, parse_http_request, parse_http_response, serialize_request,
-        serialize_response, validate_outbound_peer_upgrade, verify_handshake,
+        parse_handshake_ledger_hash, parse_http_request, parse_http_response, peer_crawl_public,
+        peer_software_version, serialize_request, serialize_response, software_version_header,
+        validate_outbound_peer_upgrade, verify_handshake,
     };
 
     #[test]
@@ -732,6 +767,61 @@ mod tests {
         let wire = serialize_response(&response);
         let parsed = parse_http_response(&wire).expect("response should parse");
         assert_eq!(parsed.status(), StatusCode::SWITCHING_PROTOCOLS);
+    }
+
+    #[test]
+    fn handshake_advertises_name_dash_version_like_rippled() {
+        let expected = format!("quaxar-{}", env!("CARGO_PKG_VERSION"));
+        assert_eq!(protocol::get_full_version_string(), expected);
+        assert_eq!(software_version_header(), expected.as_str());
+
+        // Outbound request: User-Agent, as in rippled makeRequest.
+        let request = make_request(true, false, false, false, false);
+        let parsed = parse_http_request(&serialize_request(&request)).expect("request");
+        assert_eq!(parsed.headers()[USER_AGENT], expected.as_str());
+        assert!(parsed.headers().get(SERVER).is_none());
+
+        // Inbound response: Server, as in rippled makeResponse.
+        let context = HandshakeContext::new("n9Key".to_owned(), "sig".to_owned(), 7);
+        let response = make_response(
+            true,
+            &request,
+            &context,
+            crate::protocol_version::ProtocolVersion::new(2, 2),
+            false,
+            false,
+            false,
+            false,
+        );
+        let parsed = parse_http_response(&serialize_response(&response)).expect("response");
+        assert_eq!(parsed.headers()[SERVER], expected.as_str());
+        assert!(parsed.headers().get(USER_AGENT).is_none());
+    }
+
+    #[test]
+    fn peer_software_version_reads_user_agent_inbound_and_server_outbound() {
+        let mut headers = HeaderMap::new();
+        headers.insert(USER_AGENT, HeaderValue::from_static("rippled-3.5.0"));
+        headers.insert(SERVER, HeaderValue::from_static("xrpla-0.4.6"));
+        assert_eq!(
+            peer_software_version(&headers, true).as_deref(),
+            Some("rippled-3.5.0")
+        );
+        assert_eq!(
+            peer_software_version(&headers, false).as_deref(),
+            Some("xrpla-0.4.6")
+        );
+        assert_eq!(peer_software_version(&HeaderMap::new(), true), None);
+    }
+
+    #[test]
+    fn peer_crawl_public_is_case_insensitive() {
+        let mut headers = HeaderMap::new();
+        assert!(!peer_crawl_public(&headers));
+        headers.insert("Crawl", HeaderValue::from_static("Public"));
+        assert!(peer_crawl_public(&headers));
+        headers.insert("Crawl", HeaderValue::from_static("private"));
+        assert!(!peer_crawl_public(&headers));
     }
 
     #[test]

@@ -110,6 +110,10 @@ pub struct PeerImp {
     known_tx_sets: Mutex<VecDeque<Uint256>>,
     features: RwLock<HashSet<ProtocolFeature>>,
     protocol_version: RwLock<ProtocolVersion>,
+    /// The peer's handshake software string (`PeerImp::getVersion`).
+    software_version: RwLock<Option<String>>,
+    /// The peer's handshake `Crawl: public` opt-in (`PeerImp::crawl`).
+    crawl_public: AtomicBool,
     last_status: Mutex<Option<i32>>,
     /// `PeerImp.cpp` updates tracking and its entry time under one lock.
     /// Keeping the pair together prevents the timer from observing a new
@@ -257,6 +261,8 @@ impl PeerImp {
             known_tx_sets: Mutex::new(VecDeque::with_capacity(RECENT_PEER_KNOWLEDGE_CAPACITY)),
             features: RwLock::new(HashSet::new()),
             protocol_version: RwLock::new(ProtocolVersion::new(2, 2)),
+            software_version: RwLock::new(None),
+            crawl_public: AtomicBool::new(false),
             last_status: Mutex::new(None),
             tracking: Mutex::new(TrackingState {
                 state: Tracking::Unknown,
@@ -289,6 +295,35 @@ impl PeerImp {
 
     pub fn inbound(&self) -> bool {
         self.inbound
+    }
+
+    /// Time since this peer object was created at handshake completion.
+    pub fn uptime(&self) -> Duration {
+        self.created_at.elapsed()
+    }
+
+    /// Record the peer's handshake software string, as rippled keeps the
+    /// handshake headers and reads them back in `PeerImp::getVersion`.
+    pub fn set_software_version(&self, version: Option<String>) {
+        *self
+            .software_version
+            .write()
+            .expect("peer software version lock") = version;
+    }
+
+    pub fn software_version(&self) -> Option<String> {
+        self.software_version
+            .read()
+            .expect("peer software version lock")
+            .clone()
+    }
+
+    pub fn set_crawl_public(&self, crawl_public: bool) {
+        self.crawl_public.store(crawl_public, Ordering::Relaxed);
+    }
+
+    pub fn crawl_public(&self) -> bool {
+        self.crawl_public.load(Ordering::Relaxed)
     }
 
     /// Attach the Resource::Consumer selected by OverlayImpl for this peer.

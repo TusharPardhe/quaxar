@@ -79,6 +79,14 @@ pub struct Setup {
     pub max_unknown_time: Duration,
 }
 
+/// `[crawl]` option bits, matching rippled's `crawl_options` in
+/// `Overlay.h`.
+pub const CRAWL_OPTION_DISABLED: u32 = 0;
+pub const CRAWL_OPTION_OVERLAY: u32 = 1 << 0;
+pub const CRAWL_OPTION_SERVER_INFO: u32 = 1 << 1;
+pub const CRAWL_OPTION_SERVER_COUNTS: u32 = 1 << 2;
+pub const CRAWL_OPTION_UNL: u32 = 1 << 3;
+
 impl Default for Setup {
     fn default() -> Self {
         Self {

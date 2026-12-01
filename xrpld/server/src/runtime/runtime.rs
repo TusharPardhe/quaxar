@@ -547,6 +547,16 @@ impl ServerRuntime<BuiltinDispatcher<ApplicationServerInfo<OwnedApplicationServe
         });
         let source =
             ApplicationServerInfo::new(OwnedApplicationServerInfo::from_application_root(app));
+        if let Some(overlay_runtime) = app.overlay_runtime() {
+            // rippled OverlayImpl::getServerInfo calls
+            // NetworkOPs::getServerInfo(false, false, false) for /crawl.
+            let crawl_source = source.clone();
+            overlay_runtime
+                .overlay()
+                .set_crawl_server_info_provider(move || {
+                    rpc::ServerInfoSource::get_server_info(&crawl_source, false, false, false)
+                });
+        }
         let path_source: Arc<dyn rpc::PathFinderSource + Send + Sync> = Arc::new(source.clone());
         let dispatcher = BuiltinDispatcher::new(source, (*shared_subs).clone())
             .with_path_find(Arc::new(rpc::PathRequestManager::new()), path_source);
