@@ -3,7 +3,7 @@
 Status: implemented on branch `perf/trusted-baseline-restart` (`abd8e22c`),
 deployed to the second testnet node. Replaces the batch pruning of `02a3a515`.
 
-## 1. Problem
+## 1. Problem: deletes reset acquisition progress
 
 The pruned fjall store deletes dead nodes as the `online_delete` window
 slides. Every delete must clear the FullBelowCache, because a "subtree
@@ -11,14 +11,15 @@ complete" marker may cover a node that was just deleted. With deletes on
 every validated ledger (~4 s), any acquisition whose tree walk takes longer
 than one ledger loses its progress before it finishes. During the
 2026-10-14/15 fork at 21540882 that produced 6–26 minute stalls and RSS
-spikes to 3–3.7 GB: every restarted walk reloaded millions of tree nodes.
+spikes to 3–3.7 GB, because every restarted walk reloaded millions of tree
+nodes.
 
 `02a3a515` fixed it the rippled way, deleting in batches every
-`online_delete` ledgers. The cost is that the stored window swings between N
-and 2N ledgers. This design keeps an exact, continuously sliding window of N
-and still lets recovery converge.
+`online_delete` ledgers. The stored window then swings between N and 2N
+ledgers. This design keeps an exact window of N that slides every ledger, and
+recovery still converges.
 
-## 2. Idea
+## 2. Idea: trust the newest claimed tree
 
 ```
          FullBelowCache (notes)                 trusted baseline
@@ -51,7 +52,7 @@ fork recovery: download network ledger 101 while we hold 100
 | file | change |
 |---|---|
 | `nodestore/src/pruned/store.rs` | batch gate removed: prune on every ledger again; `fetch_unwatched`, `online_delete()` |
-| `nodestore/src/backends/restore_watch.rs` | new: watch states Watching → Restored / Deleting → Rescued; covers reads and writes |
+| `nodestore/src/backends/restore_watch.rs` | new: watch states (Watching to Restored, Deleting to Rescued); covers reads and writes |
 | `nodestore/src/backends/fjall_backend.rs` | `fetch` / `store` / `store_batch` go through the watch |
 | `nodestore/src/backends/backend.rs` | `begin_delete` / `finish_delete` on the backend trait |
 | `nodestore/src/pruned/index.rs` | prune marks candidates Deleting, deletes, writes back rescued nodes and pins them as unclaimed |
@@ -78,10 +79,10 @@ fork recovery: download network ledger 101 while we hold 100
 
 ## 5. Trade-offs
 
-- Not rippled's model: rippled rotates whole databases and has neither
-  reference counts nor a baseline. This is quaxar-specific and exists because
-  quaxar's store can delete one node at a time.
-- Consensus-neutral: only which local reads are skipped changes, never ledger
-  contents.
-- Memory: the baseline memo holds only baseline inner nodes on diverging
-  paths and is released on every roll.
+- rippled has no equivalent. It rotates whole databases and has neither
+  reference counts nor a baseline. The baseline exists because quaxar's store
+  can delete one node at a time.
+- Consensus is unaffected. The change only decides which local reads are
+  skipped, never what a ledger contains.
+- The baseline memo holds only baseline inner nodes on diverging paths, and
+  it is released on every roll.

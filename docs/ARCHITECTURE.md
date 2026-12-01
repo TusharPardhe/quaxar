@@ -56,6 +56,19 @@ state machines, backpressure and sequence diagrams.
 
 ## Threads
 
+The NetworkOps strand does all consensus work. JobQueue threads post commands
+to it through a bounded queue, and it frees large ledger graphs on a
+lower-priority thread. Pruning and acquisition run on their own threads.
+
+```mermaid
+flowchart LR
+    JQ[JobQueue-N] -->|heartbeat and accept commands| CI[ConsensusIngress<br/>queue of 1,024]
+    CI --> NS[networkops-strand<br/>nice -15]
+    NS -->|large ledger graphs<br/>queue of 64| GD[quaxar-graph-drop<br/>nice +10]
+    VL[Validated ledgers] --> PS[pruned-store<br/>nice +10]
+    AO[acquisition-owner<br/>5 ms slices] --- AP[quaxar-acq-pool-N<br/>3 threads]
+```
+
 | Thread (name) | Count | What runs there | Source |
 | --- | --- | --- | --- |
 | `networkops-strand` | 1 | All consensus work: proposals, tx-set completions, heartbeat handling, `doAccept → endConsensus → startRound`, preferred-LCL checks and mode changes. It reads a FIFO command queue (`ConsensusIngress`, a bounded `std::sync::mpsc::sync_channel` of 1,024). Trusted proposals block when the queue is full; accepts retry. | `xrpld/app/src/network/network_ops_strand.rs`, `xrpld/app/src/runtime/component_runtime.rs` |
@@ -163,8 +176,8 @@ does not restore N's support for A. Removing B's unacquired waiter does not
 remove A if A is N's last acquired support; support is withdrawn only for an
 exact hash match.
 
-The published head is a fact LedgerMaster reports, not a mode change.
-NetworkOps forwards an installed, chain-contiguous published head to the
+LedgerMaster reports the published head as a fact; it does not change the
+mode. NetworkOps forwards an installed, chain-contiguous published head to the
 coordinator even when open-ledger timing is stale. The separate `fresh` flag is
 set only on a non-divergent end-of-consensus pass with a fresh open-ledger
 parent. It can promote `tracking` to `full`. It does not gate publication
@@ -177,56 +190,69 @@ See [SYNCING.md](SYNCING.md) for the operator-visible states.
 These rules decide ledger hashes. Changing any of them can change a transaction
 result or a ledger hash even when the same offers and balances are present.
 
-**Child-ledger view.** Consensus builds a child through an apply view that reads
-state from the immutable parent tree but exposes the child's sequence, parent
-hash and close time. Account creation, expiration, offers and metadata depend on
-this; showing the parent header instead changes the ledger hash.
+### Child-ledger view
 
-**Metadata.** Transaction metadata is part of the transaction SHAMap.
-`DeliveredAmount` is written only at rippled's `ApplyContext::deliver` call
-sites: partial path payments whose output differs from `Amount`, the applicable
-CheckCash deliveries, and AccountDelete's remaining XRP. Exact path payments
-must not add it. Metadata follows the typed SLE slots: when a selected original
-slot is `NotPresent`, the node keeps an empty `PreviousFields: {}`, and dropping
-it changes the transaction-map root. Owner directories use the shared owner
+Consensus builds a child through an apply view that reads state from the
+immutable parent tree but exposes the child's sequence, parent hash and close
+time. Account creation, expiration, offers and metadata depend on this; showing
+the parent header instead changes the ledger hash.
+
+### Metadata
+
+Transaction metadata is part of the transaction SHAMap. `DeliveredAmount` is
+written only at rippled's `ApplyContext::deliver` call sites: partial path
+payments whose output differs from `Amount`, the applicable CheckCash
+deliveries, and AccountDelete's remaining XRP. Exact path payments must not add
+it. Metadata follows the typed SLE slots: when a selected original slot is
+`NotPresent`, the node keeps an empty `PreviousFields: {}`, and dropping it
+changes the transaction-map root. Owner directories use the shared owner
 describer and sorted `dirInsert` capacity rules for every transaction type, so
 `sfOwner`, ordering and `tecDIR_FULL` match rippled. Book-quality directories
 stay append-ordered.
 
-**Assets in strands.** Flow strands carry the full `Asset`. XRP, IOU and MPT
-endpoints keep their native amount type in both passes, and book steps do not
-turn MPT into XRP or IOU placeholders. MPT funding, authorization, locks,
-issuance capacity and transfer-rate rounding are checked before commit.
-`CheckCash` uses the same flow for issued assets, including the temporary
-destination limit and the actual delivered amount for `DeliverMin`.
-Fill-or-kill switches from the old input rule to the corrected output rule only
-when `fixFillOrKill` is enabled.
+### Assets in strands
 
-**AMM context.** One AMM context is shared by the whole flow, not one per
-`BookStep`, and both passes use it. It holds the transaction account, whether
-more than one strand is active, the selected strand's AMM use and iteration
-state, and the pool's initial balances in both directions. Candidate state is
-cleared before each strand and committed only for the selected one, so rejected
-candidates do not use up the multipath AMM iteration budget.
+Flow strands carry the full `Asset`. XRP, IOU and MPT endpoints keep their
+native amount type in both passes, and book steps do not turn MPT into XRP or
+IOU placeholders. MPT funding, authorization, locks, issuance capacity and
+transfer-rate rounding are checked before commit. `CheckCash` uses the same
+flow for issued assets, including the temporary destination limit and the
+actual delivered amount for `DeliverMin`. Fill-or-kill switches from the old
+input rule to the corrected output rule only when `fixFillOrKill` is enabled.
 
-**AMM before CLOB.** Within a book quality, AMM liquidity is tried before the
-order book, as in rippled. Single-path maximum offers use the pool's spot
-quality. CLOB-targeted AMM offers use their generated quality, account-aware
-auction-slot fees and the active AMM amendments. Multipath execution derives its
-Fibonacci-sized offers from the shared initial balances and iteration state.
+### AMM context
 
-**Balances.** `creditBalance` is credit from the queried account, with that
-account as issuer. `accountHolds` is the account's spendable balance, with the
-asset issuer as issuer. Payment, DirectStep, BookStep and AMM use the spendable
-form. A missing trust line returns a typed zero in the same orientation.
+One AMM context is shared by the whole flow, not one per `BookStep`, and both
+passes use it. It holds the transaction account, whether more than one strand
+is active, the selected strand's AMM use and iteration state, and the pool's
+initial balances in both directions. Candidate state is cleared before each
+strand and committed only for the selected one, so rejected candidates do not
+use up the multipath AMM iteration budget.
 
-**Self-crossing.** Direct OfferCreate crossing follows rippled's callback order
-within a book quality: check funding and same-quality eligibility, cancel an
-eligible self-cross, check authorization, then apply the quality threshold. A
-self offer is cancelled only when both strand endpoints are its owner and its
-quality meets the taker's limit; a worse self offer stays on the book. The
-cancellation is recorded outside speculative strand state, so it survives a
-later dry strand.
+### AMM before CLOB
+
+Within a book quality, AMM liquidity is tried before the order book, as in
+rippled. Single-path maximum offers use the pool's spot quality. CLOB-targeted
+AMM offers use their generated quality, account-aware auction-slot fees and the
+active AMM amendments. Multipath execution derives its Fibonacci-sized offers
+from the shared initial balances and iteration state.
+
+### Balances
+
+`creditBalance` is credit from the queried account, with that account as
+issuer. `accountHolds` is the account's spendable balance, with the asset
+issuer as issuer. Payment, DirectStep, BookStep and AMM use the spendable form.
+A missing trust line returns a typed zero in the same orientation.
+
+### Self-crossing
+
+Direct OfferCreate crossing follows rippled's callback order within a book
+quality: check funding and same-quality eligibility, cancel an eligible
+self-cross, check authorization, then apply the quality threshold. A self offer
+is cancelled only when both strand endpoints are its owner and its quality
+meets the taker's limit; a worse self offer stays on the book. The cancellation
+is recorded outside speculative strand state, so it survives a later dry
+strand.
 
 ## Storage and caches
 

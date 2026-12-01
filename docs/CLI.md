@@ -1,4 +1,4 @@
-# CLI Reference
+# CLI reference
 
 The `quaxar` binary is both the server and the operator CLI. It is built from
 the `quaxar-main` package (`xrpld/main`); the commands live in the

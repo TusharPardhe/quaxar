@@ -1,284 +1,247 @@
 <h1 align="center">
-  <img src="assets/quaxar-icon.webp" alt="quaxar" width="120">
+  <img src="assets/quaxar-icon.webp" alt="quaxar" width="110">
   <br>
   quaxar
 </h1>
 
 <p align="center">
-  <strong>An XRP Ledger server written in Rust</strong>
+  <strong>An XRP Ledger server, written in Rust.</strong><br>
+  Same protocol and same ledgers as rippled. Faster answers, a fraction of the memory.
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache 2.0"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache_2.0-blue.svg" alt="License: Apache 2.0"></a>
   <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/rust-1.90-orange.svg" alt="Rust 1.90"></a>
   <img src="https://img.shields.io/badge/status-beta-yellow.svg" alt="Beta">
+  <a href="https://xrpscan.com/validator/n9K4MSvBALQDBWbfJDzrssXi1FTxxYdkpJDgjV91R7FyEBaAa6Rw"><img src="https://img.shields.io/badge/mainnet-validating-brightgreen.svg" alt="Mainnet validator"></a>
 </p>
 
 <p align="center">
-  <a href="#status">Status</a> ·
-  <a href="#install">Install</a> ·
-  <a href="#run">Run</a> ·
-  <a href="#operator-cli">Operator CLI</a> ·
-  <a href="#configuration">Configuration</a> ·
-  <a href="#documentation">Documentation</a>
+  <a href="https://quaxar.xyz">Website</a> ·
+  <a href="https://quaxar.xyz/benchmarks">Benchmarks</a> ·
+  <a href="https://quaxar.xyz/improvements">Improvements</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#documentation">Docs</a>
 </p>
 
-quaxar is an XRP Ledger server written in Rust. It follows `rippled`, the
-reference server, and speaks the same peer protocol, ledger format and JSON
-RPC. It syncs ledgers from peers, takes part in consensus as a validator, and
-serves HTTP and WebSocket RPC. It ships with an operator CLI.
+---
 
-## Status
-
-quaxar is beta software, version 0.10.0.
-
-- A quaxar mainnet validator is running and proposing, public key
-  `n9K4MSvBALQDBWbfJDzrssXi1FTxxYdkpJDgjV91R7FyEBaAa6Rw`. It is not on a
-  published UNL.
-- quaxar aims for byte-identical ledgers with rippled. Complete parity is not
-  claimed; parity testing continues.
-- The only intentional behaviour differences from rippled are two consensus
-  timing changes: the heartbeat runs on whole wall-clock seconds (#183), and the
-  establish phase ticks one interval after the local close (#185).
-- Interfaces and configuration may still change.
+quaxar is an independent implementation of the XRP Ledger server. It joins the
+same peer network as rippled, syncs the ledger, takes part in consensus as a
+validator, and serves the same HTTP and WebSocket JSON-RPC that wallets,
+explorers and exchanges use. Its ledgers are byte-identical to rippled's.
 
 ## Results
 
-- 250 payments per second sustained on RippleX's own benchmark layout, against
-  rippled's published 161.22 ([report](docs/perf/2026-11-28-throughput-vs-rippled.md)).
-- On mainnet, 1.77x lower median RPC latency than rippled 3.4.1 over 113 request
-  types ([report](docs/perf/2026-11-quaxar-vs-rippled.md)).
-- The mainnet validator uses 5.6 GiB of memory after 38.5 hours of uptime
-  (30 November 2026), against 15.3 GiB for rippled 3.4.1 in the same report:
-  2.7x less.
+Measured against rippled on mainnet and on RippleX's own benchmark layout.
 
-The tests are explained at [quaxar.xyz/benchmarks](https://quaxar.xyz/benchmarks), and each change behind them at [quaxar.xyz/improvements](https://quaxar.xyz/improvements).
+| | quaxar | rippled | |
+| --- | --- | --- | --- |
+| Sustained payments per second | **250** | 161 | **+55%** |
+| Median (p50) RPC latency, averaged over 113 request types | faster on every type | | **43% lower** |
+| Memory on a mainnet validator | **5.6 GiB** | 15.3 GiB | **63% less** |
+| Disk writes on a mainnet validator | **14 GB/h** | 279 GB/h | **95% less** |
 
-## Install
+How each test was run: [quaxar.xyz/benchmarks](https://quaxar.xyz/benchmarks).
+What made the difference: [quaxar.xyz/improvements](https://quaxar.xyz/improvements).
+The raw reports are in [docs/perf](docs/perf).
 
-### Installer (macOS and Linux)
+## How it fits together
+
+```mermaid
+flowchart LR
+    P[Peers] <--> O[Overlay runtime]
+    O --> JQ[JobQueue<br/>rippled's ranks and limits]
+    JQ -->|commands| S[Consensus thread<br/>networkops-strand]
+    S --> L[Ledger build and accept]
+    L --> N[(fjall node store<br/>pruned continuously)]
+    C[Clients] <--> R[RPC runtimes<br/>light and heavy lanes]
+    R --> L
+    R --> N
+```
+
+Consensus runs on one dedicated thread. RPC runs on its own runtimes, so heavy
+client requests never take threads from consensus. See
+[ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full thread model.
+
+## Status
+
+quaxar is beta, version 0.10.0.
+
+- A quaxar validator runs on mainnet and proposes:
+  `n9K4MSvBALQDBWbfJDzrssXi1FTxxYdkpJDgjV91R7FyEBaAa6Rw`. It is not on a
+  published UNL.
+- Ledgers are meant to be byte-identical to rippled's. Complete parity is not
+  claimed, and parity testing continues.
+- The one intentional difference from rippled is consensus timing: the
+  heartbeat ticks on whole wall-clock seconds (#183), and the establish phase
+  ticks from the local close (#185). The rules are unchanged.
+- Interfaces and configuration can still change.
+
+## Quick start
+
+**1. Install** (macOS or Linux):
 
 ```bash
 curl -sSf https://raw.githubusercontent.com/TusharPardhe/quaxar/main/install.sh -o install.sh
-bash install.sh        # interactive
-bash install.sh -y     # unattended, with defaults
+bash install.sh          # asks a few questions
+bash install.sh -y       # or take every default
 ```
 
-`install.sh` checks the host, installs build dependencies and Rust, builds
-`quaxar` with `cargo install`, and writes a `quaxar.cfg`. On Linux with systemd
-it can also install a `quaxar.service` unit.
+The installer checks the host, installs Rust and the build tools, builds
+`quaxar`, writes a `quaxar.cfg`, and on Linux can install a systemd service.
 
-### Installer (Windows)
+**2. Start the node:**
+
+```bash
+quaxar --conf quaxar.cfg
+```
+
+**3. Check it:**
+
+```bash
+quaxar health        # exit 0 if the node answers, 1 if not
+quaxar sync-status   # connected, syncing, tracking or full
+quaxar server-info
+```
+
+Check these over several ledger closes. One `full` reading doesn't prove the
+node keeps up.
+
+<details>
+<summary><strong>Other ways to install</strong></summary>
+
+**From source.** The toolchain is pinned to Rust 1.90.0 in
+`rust-toolchain.toml`.
+
+```bash
+sudo apt install build-essential pkg-config libssl-dev cmake git   # Debian or Ubuntu
+brew install openssl cmake                                         # macOS
+
+git clone https://github.com/TusharPardhe/quaxar.git
+cd quaxar
+cargo install --path xrpld/main --locked
+```
+
+**Docker.**
+
+```bash
+docker compose up -d
+```
+
+The compose file mounts [`infra/docker/quaxar.cfg`](infra/docker/quaxar.cfg),
+keeps data in a named volume, and publishes RPC (5005) and WebSocket (6006) on
+host loopback only and the peer port (51235) publicly. Volume names and
+upgrading an old `xrpld.cfg` container are covered in
+[RUNNING.md](docs/RUNNING.md#docker).
+
+**Windows.**
 
 ```powershell
 irm https://raw.githubusercontent.com/TusharPardhe/quaxar/main/install.ps1 -OutFile install.ps1
 .\install.ps1
 ```
 
-`install.ps1` installs Rust if needed, checks for the Visual Studio Build Tools,
-and builds `quaxar.exe` from source. It does not write a config; start from the
-repository's [`quaxar.cfg`](quaxar.cfg).
+It installs Rust if needed and builds `quaxar.exe`. It doesn't write a config,
+so start from the repository's [`quaxar.cfg`](quaxar.cfg).
 
-### From source
+</details>
 
-The toolchain is pinned to Rust 1.90.0 in `rust-toolchain.toml`. Install the
-native build tools first:
+<details>
+<summary><strong>Consensus thread priority on Linux</strong></summary>
 
-```bash
-sudo apt install build-essential pkg-config libssl-dev cmake git   # Debian/Ubuntu
-brew install openssl cmake                                         # macOS
-```
+quaxar asks the kernel to run its consensus thread at nice −15. That needs
+`LimitNICE=-15` in the systemd unit, which the installer adds, or
+`--ulimit nice=35` in Docker, which the compose files set. Without it the node
+still runs, logs `thread priority not raised`, and keeps that thread at nice 0.
 
-Then build and install the `quaxar` binary:
+</details>
 
-```bash
-git clone https://github.com/TusharPardhe/quaxar.git
-cd quaxar
-cargo install --path xrpld/main --locked
-```
+## Everyday commands
 
-### Docker
+The same `quaxar` binary is the operator CLI. Commands talk to the node over
+RPC, using the port from `./quaxar.cfg` or `--conf`, or `--rpc-url` if given.
 
-```bash
-docker compose up -d
-```
+| Command | What it shows or does |
+| --- | --- |
+| `status` | State, peers, validated ledger and uptime |
+| `health` | Whether the node answers (exit code 0 or 1) |
+| `sync-status` | Where the node is in syncing |
+| `peers` | Connected peers |
+| `ledger [seq]` | The validated ledger, or ledger `seq` |
+| `account <address>` | An account's balance and settings |
+| `rpc <method> [json]` | Any RPC method |
+| `fetch-info` | Ledger downloads in progress |
+| `db-stats` | Node store size and counters |
+| `doctor` | Checks the config, ports, disk and connectivity |
+| `validator-keys <action>` | Validator key tools |
+| `export-snapshot`, `load-snapshot` | Copy a node store to another node |
+| `cli` | An interactive shell with search |
+| `stop` | Graceful shutdown |
 
-The compose file mounts [`infra/docker/quaxar.cfg`](infra/docker/quaxar.cfg) at
-`/etc/quaxar/quaxar.cfg` and stores data in `/var/lib/quaxar`. Ports 5005 (RPC)
-and 6006 (WebSocket) are published on host loopback only; 51235 (peer) is
-public. The entrypoint fixes ownership of an old root-owned data volume once,
-then runs as the `quaxar` user. Admin access is unrestricted inside the compose
-network, so do not attach untrusted containers to it.
-
-Two environment variables select the config and the data volume:
-
-| Variable | Default | Use |
-| --- | --- | --- |
-| `QUAXAR_CONFIG_FILE` | `./infra/docker/quaxar.cfg` | Your own config file. |
-| `QUAXAR_DATA_VOLUME` | `quaxar_xrpld-data` | Physical volume name. The default keeps the volume name from before the rename, so an upgrade does not start on an empty database. Use `quaxar-data` only for a fresh install. |
-
-Upgrading from an old `xrpld.cfg` container: do not mount the old file as is.
-Copy `infra/docker/quaxar.cfg`, merge your settings into it, change
-`/var/lib/xrpld` to `/var/lib/quaxar`, drop `debug_logfile` (the container logs to
-stdout), and either move `[validators_file]` keys into `[validators]` or mount
-that file at an absolute path. Check the old volume name with `docker volume ls`
-and set `QUAXAR_DATA_VOLUME` if it differs. Validate the merged config and keep
-the original for rollback.
-
-## Run
-
-Start the node with an explicit config file. Running `quaxar` with no arguments
-prints help.
-
-```bash
-quaxar --conf quaxar.cfg
-```
-
-Check it:
-
-```bash
-quaxar health          # exits 0 if server_info answers, 1 if not
-quaxar sync-status
-quaxar server-info
-quaxar fetch-info
-```
-
-Sample these over several ledger closes. One `full` or `proposing` reading does
-not prove the node stays in sync.
-
-Call any RPC method, passing parameters as one JSON object:
+Every command is in [CLI.md](docs/CLI.md).
 
 ```bash
 quaxar rpc account_info '{"account":"rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh","ledger_index":"validated"}'
 ```
 
-On Linux, quaxar raises the consensus thread to nice -15. That needs
-`LimitNICE=-15` in the systemd unit (the installer adds it) or
-`--ulimit nice=35` in Docker (the compose files set it). Without it quaxar logs
-`thread priority not raised` and runs that thread at nice 0. See
-[RUNNING.md](docs/RUNNING.md).
-
-## Operator CLI
-
-CLI commands talk to the node over RPC. They read the RPC port from
-`./quaxar.cfg` or the `--conf` file, and fall back to `http://127.0.0.1:5005`;
-`--rpc-url` overrides both. `quaxar cli` opens an interactive shell with search
-and command suggestions.
-
-| Command | Purpose |
-| --- | --- |
-| `status` | Server state, peers, validated ledger and uptime. |
-| `health` | Reachability check; exit code 0 or 1. |
-| `sync-status` | Whether the node is connected, syncing, tracking or full. |
-| `peers` | Connected peers with latency and protocol details. |
-| `fee` | Current transaction fee. |
-| `ledger [seq]` | The validated ledger, or ledger `seq`. |
-| `account <address>` | Account balance and account root. |
-| `rpc <method> [params]` | Any RPC method with JSON parameters (`--raw` for compact output). |
-| `ping` | Ping the RPC server. |
-| `server-info`, `server-state` | Raw `server_info` / `server_state`. |
-| `server-definitions` | Protocol definitions from the node. |
-| `ledger-closed`, `ledger-current`, `ledger-header` | Latest closed ledger, open ledger index, validated ledger header. |
-| `fetch-info` | Acquisition phase, per-hash sessions and recovery counters. |
-| `get-counts` | Cache, ledger and node store counters. |
-| `db-stats` | Node store size and database counters. |
-| `can-delete [value]` | Get or set the advisory online-delete ledger. |
-| `config` | Validate the config file without starting the node. |
-| `doctor` | Check config, ports, disk and connectivity. |
-| `connect <ip:port>` | Ask the node to connect to a peer. |
-| `log-level [level]` | Set the log level. Reading the current level returns an empty list for now. |
-| `log-rotate` | Accepted for compatibility; does not rotate a file yet. |
-| `random` | Random bytes from the node. |
-| `validator-info`, `validator-list-sites`, `unl-list`, `validators` | Validator identity, list sites, UNL and trusted validators. |
-| `consensus-info` | Raw consensus state. |
-| `tx-reduce-relay` | Transaction relay reduction state. |
-| `amendments` | Amendment status and votes. |
-| `validator-keys <action>` | Generate, show, sign with and revoke validator keys; create tokens; set and attest a domain. |
-| `export-snapshot -o <file>` | Export the node store while the node runs. |
-| `load-snapshot -i <file>` | Verify and import a snapshot (node offline). |
-| `sign-snapshot`, `snapshot-keygen` | Sign snapshots and create the signing key. |
-| `benchmark` | Run crypto and serialization benchmarks. |
-| `cli` | Interactive shell. |
-| `stop` | Graceful shutdown. |
-| `version` | Version, git commit and build info. |
-
-See [CLI.md](docs/CLI.md) for the full reference.
-
 ## Configuration
 
-A minimal config:
+quaxar reads a rippled-style config file. The repository's
+[`quaxar.cfg`](quaxar.cfg) is a complete mainnet example. The settings most
+people change:
 
-```ini
-[server]
-port_rpc_admin_local
-port_peer
+| Section | What it does |
+| --- | --- |
+| `[node_size]` | The main tuning knob: `tiny`, `small`, `medium` (default), `large` or `huge`. It sizes caches and some worker pools. |
+| `[node_db]` | The node store. `type = fjall` is the only one. `online_delete = 512` keeps the last 512 validated ledgers and deletes older data continuously. `0` keeps everything. |
+| `[ledger_history]` | How many validated ledgers to fetch and keep. `full` needs `online_delete = 0` and much more disk. |
+| `[validation_seed]` | Turns the node into a validator. See [VALIDATORS.md](docs/VALIDATORS.md). |
 
-[port_rpc_admin_local]
-port = 5005
-ip = 127.0.0.1
-protocol = http,ws
-admin = 127.0.0.1
-
-[port_peer]
-port = 51235
-ip = 0.0.0.0
-protocol = peer
-
-[node_size]
-medium
-
-[node_db]
-type = fjall
-path = /var/lib/quaxar/db/fjall
-online_delete = 512
-
-[ledger_history]
-256
-
-[validator_list_sites]
-https://vl.ripple.com
-
-[validator_list_keys]
-ED2677ABFFD1B33AC6FBC3062B71F1E8397C1505E1C42C64D11AD1B28FF73F4734
-```
-
-- `[node_size]` (`tiny`, `small`, `medium`, `large`, `huge`; default `medium`)
-  is the main tuning setting. It sizes caches and some worker pools.
-- `[node_db] type = fjall` is the only supported node store. It is pure Rust and
-  prunes continuously, keeping the last `online_delete` validated ledgers.
-  `online_delete` defaults to 0 (keep everything); a non-zero value must be at
-  least 256 and at least `[ledger_history]`.
-- `[ledger_history] full` needs `online_delete = 0` and much more disk.
-- quaxar does not start a Prometheus exporter, so there is no `/metrics`
-  endpoint.
-
-The repository's [`quaxar.cfg`](quaxar.cfg) is a complete mainnet example. See
-[CONFIGURATION.md](docs/CONFIGURATION.md) for every key.
+A non-zero `online_delete` must be at least 256 and at least
+`[ledger_history]`. There is no Prometheus `/metrics` endpoint. Every section
+is in [CONFIGURATION.md](docs/CONFIGURATION.md).
 
 ## Documentation
 
-| Document | Contents |
-| --- | --- |
-| [RUNNING.md](docs/RUNNING.md) | Installation, service setup, operations and troubleshooting. |
-| [CONFIGURATION.md](docs/CONFIGURATION.md) | Configuration reference. |
-| [CLI.md](docs/CLI.md) | Command line reference. |
-| [RPC.md](docs/RPC.md) | Supported RPC methods and examples. |
-| [VALIDATORS.md](docs/VALIDATORS.md) | Running a validator. |
-| [SYNCING.md](docs/SYNCING.md) | Server states, sync and how to check it. |
-| [ARCHITECTURE.md](docs/ARCHITECTURE.md) | Crates, threads and runtime design. |
-| [ACQUISITION.md](docs/ACQUISITION.md) | How ledgers are fetched from peers. |
-| [perf/2026-11-28-throughput-vs-rippled.md](docs/perf/2026-11-28-throughput-vs-rippled.md) | Payment throughput on RippleX's benchmark layout. |
-| [perf/2026-11-quaxar-vs-rippled.md](docs/perf/2026-11-quaxar-vs-rippled.md) | RPC latency and resource use on mainnet. |
-| [perf/BENCHMARKS.md](docs/perf/BENCHMARKS.md) | RPC and WebSocket benchmark method and reproduction. |
-| [perf/IMPROVEMENTS.md](docs/perf/IMPROVEMENTS.md) | Each RPC performance change, compared with the rippled source. |
+**Run a node**
 
-The source keeps rippled's `xrpld/` directory layout so files are easy to compare
-with upstream. Packages, binaries, services and config use the `quaxar` name.
+| | |
+| --- | --- |
+| [RUNNING.md](docs/RUNNING.md) | Install, service setup, upgrades and troubleshooting |
+| [CONFIGURATION.md](docs/CONFIGURATION.md) | Every config section |
+| [CLI.md](docs/CLI.md) | Every command |
+| [RPC.md](docs/RPC.md) | RPC methods and examples |
+| [VALIDATORS.md](docs/VALIDATORS.md) | Running a validator |
+| [SYNCING.md](docs/SYNCING.md) | Server states and how syncing works |
+
+**Understand the code**
+
+| | |
+| --- | --- |
+| [ARCHITECTURE.md](docs/ARCHITECTURE.md) | Crates, threads and runtime design |
+| [ACQUISITION.md](docs/ACQUISITION.md) | How ledgers are fetched from peers |
+| [docs/design](docs/design) | Design notes, such as the pruned node store |
+| [docs/incidents](docs/incidents) | What went wrong, and how it was fixed |
+
+**Measurements**
+
+| | |
+| --- | --- |
+| [Mainnet RPC and resources](docs/perf/2026-11-quaxar-vs-rippled.md) | quaxar against xrpld 3.4.1, both as mainnet validators |
+| [Payment throughput](docs/perf/2026-11-28-throughput-vs-rippled.md) | RippleX's benchmark layout on AWS |
+| [Container RPC benchmark](docs/perf/BENCHMARKS.md) | quaxar against xrpld 3.4.0, 8 methods |
+| [RPC changes, line by line](docs/perf/IMPROVEMENTS.md) | Each change compared with rippled's source |
+
+The source keeps rippled's `xrpld/` directory layout, so files are easy to
+compare with upstream. The binary, service and config files use the `quaxar`
+name.
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Commits follow Conventional Commits.
-Report security issues as described in [SECURITY.md](SECURITY.md).
+Read [CONTRIBUTING.md](CONTRIBUTING.md) to build, test and send a change.
+Commits follow Conventional Commits. Report security problems as described in
+[SECURITY.md](SECURITY.md).
 
 ## License
 

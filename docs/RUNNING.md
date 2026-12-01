@@ -144,13 +144,13 @@ The installer writes the same unit, but runs it as the user who ran the
 installer and points `ExecStart` at that user's `quaxar` binary.
 
 `LimitNICE=-15` lets the consensus thread raise itself to nice −15 without
-root, so it keeps getting CPU time when RPC load spikes. The pruned-store and graph-dropper
-threads lower themselves to nice +10, which needs no permission. Without the
-limit the node still runs, but logs `thread priority not raised` and keeps the
-consensus thread at nice 0. To add it to an existing unit, run
+root, so it keeps getting CPU time when RPC load spikes. The pruned-store and
+graph-dropper threads lower themselves to nice +10, which needs no permission.
+Without the limit the node still runs, but logs `thread priority not raised`
+and keeps the consensus thread at nice 0. To add it to an existing unit, run
 `sudo systemctl edit quaxar`, add `LimitNICE=-15` under `[Service]`, and
-restart. Docker needs `--ulimit nice=35` instead (the bundled compose files set
-it). To check, run `ps -L -o ni,comm -p "$(pgrep -x quaxar)"`: the
+restart. Docker needs `--ulimit nice=35` instead (the bundled compose files
+set it). To check, run `ps -L -o ni,comm -p "$(pgrep -x quaxar)"`: the
 `networkops-stra` thread should show `-15`.
 
 ## Docker
@@ -171,8 +171,25 @@ docker compose up -d
 The entrypoint fixes ownership of an existing root-owned data volume once,
 then runs quaxar as the `quaxar` user. `docker-compose-testnet.yml` is the
 testnet equivalent; it mounts `infra/docker/quaxar-testnet.cfg` (or
-`$QUAXAR_TESTNET_CONFIG_FILE`). The [README](../README.md#docker) covers the
-data-volume name (`QUAXAR_DATA_VOLUME`) and migrating an old `xrpld.cfg`.
+`$QUAXAR_TESTNET_CONFIG_FILE`). Admin access is unrestricted inside the
+compose network, so don't attach untrusted containers to it.
+
+Two environment variables pick the config file and the data volume:
+
+| Variable | Default | Use |
+| --- | --- | --- |
+| `QUAXAR_CONFIG_FILE` | `./infra/docker/quaxar.cfg` | Your own config file. |
+| `QUAXAR_DATA_VOLUME` | `quaxar_xrpld-data` | The volume name. The default keeps the name from before the rename, so an upgrade doesn't start on an empty database. Use `quaxar-data` only for a fresh install. |
+
+### Upgrading an old `xrpld.cfg` container
+
+Don't mount the old file as it is. Copy `infra/docker/quaxar.cfg` and merge
+your settings into it. Change `/var/lib/xrpld` to `/var/lib/quaxar`, and drop
+`debug_logfile`, because the container logs to stdout. Either move the
+`[validators_file]` keys into `[validators]` or mount that file at an absolute
+path. Check the old volume name with `docker volume ls`, and set
+`QUAXAR_DATA_VOLUME` if it differs. Validate the merged config and keep the
+original for rollback.
 
 ## Upgrading
 
@@ -395,12 +412,12 @@ By default the node logs to stdout for systemd or Docker to collect. With
 old files (see [CONFIGURATION.md](CONFIGURATION.md#debug_logfile)).
 `quaxar log-rotate` does nothing.
 
-## Rebuilding the NodeStore with Current Options
+## Rebuilding the NodeStore with current options
 
-**IMPORTANT:** fjall saves each keyspace's options when the keyspace is
-created and reuses them on every open. A change to the node keyspace options,
-such as partitioned indexes (#135) or `compaction_base_mb`, applies only to
-stores created after it.
+A change to the node keyspace options, such as partitioned indexes (#135) or
+`compaction_base_mb`, applies only to stores created after it. fjall saves
+each keyspace's options when the keyspace is created and reuses them on every
+open.
 
 `tools/fjall-rebuild` copies a stopped store into a new one with the current
 options. It keeps all data and pruning bookkeeping, so nothing is downloaded
@@ -472,7 +489,7 @@ verifying, with 6.1 GB peak memory. The walk is limited by random reads, about
 48k nodes/s with 16 threads (`FJALL_REBUILD_THREADS`). The node was proposing
 3 minutes after it started.
 
-## Priming the NodeStore from a Snapshot
+## Priming the NodeStore from a snapshot
 
 A snapshot copies node objects from an existing node. Loading one reduces
 later network fetches, but the node still syncs normally: the snapshot does

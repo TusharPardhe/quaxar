@@ -1,8 +1,8 @@
 # Bounding memory during sync and in steady state
 
-Branch `perf/trusted-baseline-restart` (not merged). This follows the trusted
-baseline restart work (`2026-10-11-trusted-baseline-restart.md`) and covers two
-more strategies:
+Branch `perf/trusted-baseline-restart` (not merged). This follows the
+[trusted baseline restart](2026-10-11-trusted-baseline-restart.md) work and
+covers two more strategies:
 
 - A. Children-first release during sync, which bounds the cold-sync spike.
 - B. Cache sizing from a measured miss-ratio curve, which bounds the caches
@@ -11,12 +11,12 @@ more strategies:
 All measurements are from the testnet node (3.9.172.38, `node_size = medium`,
 fjall store, `online_delete = 512`), taken on 2026-10-11.
 
-## 1. Problem
+## 1. Problem: two memory peaks
 
 | Situation | Before |
 | --- | --- |
 | Cold sync from an empty store | 13.3 GiB peak RSS; 8.3M inner and 21.4M leaf nodes resident |
-| Steady state after `full` | RSS 0.77 → 1.91 GiB over the first 25 min and still rising |
+| Steady state after `full` | RSS rose from 0.77 to 1.91 GiB over the first 25 min and was still rising |
 
 ## 2. A: children-first release during sync
 
@@ -69,7 +69,7 @@ Same host and network for both runs, one after the other.
 | | Control `b9507931` | A `ad362fb5` |
 | --- | --- | --- |
 | Time to `full` | 1527 s | 1538 s |
-| Peak RSS | 13.3 GiB | **6.5 GiB** |
+| Peak RSS | 13.3 GiB | 6.5 GiB |
 | Peak jemalloc allocated | 13.4 GiB | 6.2 GiB |
 | Peak inner / leaf nodes | 8.27M / 21.4M | 4.73M / 5.81M |
 | Peak structural bytes | 6.1 GiB | 2.4 GiB |
@@ -161,7 +161,7 @@ point of NodeObject hit ratio.
 | --- | --- | --- | --- |
 | 5 min RSS | 768 MB | 654 MB | 642 MB |
 | 15 min RSS | 1129 MB | 1042 MB | 899 MB |
-| 25 min RSS | 1911 MB | 1739 MB | **1078 MB** |
+| 25 min RSS | 1911 MB | 1739 MB | 1078 MB |
 | 25 min NodeObject cache | 646 MB | 443 MB | 63 MB |
 | NodeObject hit ratio | | 0.07 | 0.11–0.15 |
 
@@ -188,7 +188,7 @@ back to full size over the following hours: at 8 h, RSS had reached 3.2 GiB,
 the NodeObject cache was back to 1.3 GB and the TreeNodeCache target to its
 configured 2,097,152.
 
-Root cause was the knee rule, not the resident tree. The original rule picked
+The cause was the knee rule. The original rule picked
 the smallest size whose miss ratio was within `tolerance` of the best
 (largest-size) miss ratio. A miss-ratio curve is convex and non-increasing. In
 the first half hour the sampled curve was flat (little reuse seen yet), so the
@@ -205,11 +205,11 @@ size, because the best is only reached near the maximum. So both caches grew
 back.
 
 The fix replaces the rule with a diminishing-returns criterion. Sizes double
-at each step, so the target is the top of the last doubling that still cuts the
-miss ratio by at least a fixed tolerance (0.03: a
-doubling of cache memory must buy at least 3 points of hit ratio). A flat head
-before a steep region is skipped; a shallow tail past the last paying doubling
-is not bought. `knee_of_curve` has unit tests for the measured production
+at each step, so the target is the top of the last doubling that still cuts
+the miss ratio by at least a fixed tolerance of 0.03. In other words, a
+doubling of cache memory must buy at least 3 points of hit ratio. A flat head
+before a steep region is skipped, and a shallow tail past the last doubling
+that pays is not bought. `knee_of_curve` has unit tests for the measured production
 curves plus flat, step, and always-paying shapes.
 
 With the fix, at 36 min uptime and 13k samples the curves had flattened past
@@ -225,8 +225,8 @@ rather than drifting up again.
 ### Note on the resident ledger tree
 
 An earlier draft attributed the long-run growth to the resident ledger tree
-(inner nodes rising from 502k to 752k). That rise is real but secondary: the
-dominant cause of the 8 h growth was the knee regression above. With the caches
+(inner nodes rising from 502k to 752k). That rise is real but secondary. Most
+of the 8 h growth came from the knee regression above. With the caches
 held at their floors, the resident tree (about 150 MB of structural plus item
 bytes at 320k nodes) is the next thing to watch, trimmed every 64 ledgers
 (`trim_resident_ledger_tree`).
@@ -240,9 +240,9 @@ bytes at 320k nodes) is the next thing to watch, trimmed every 64 ledgers
 3. If RSS still creeps with the caches pinned, measure which retained ledgers
    pin the resident tree and compare with rippled's `LedgerHistory` retention.
 
-## 5. Snapshot bootstrap (sidesteps the sync peak entirely)
+## 5. Snapshot bootstrap avoids the sync peak
 
-The cold-sync peak (section on A) is a one-time cost of downloading state from
+The cold-sync peak (section 2) is a one-time cost of downloading state from
 peers. A node can instead be bootstrapped from a snapshot of an existing full
 node, which skips the network state download and therefore the in-memory
 frontier that drives the peak. This is the assumeutxo model (Bitcoin Core,
@@ -255,8 +255,8 @@ Measured on testnet (medium node, 4 vCPU, 30.6M nodes, 4.6–5.2 GB file):
 
 | Step | Network cold sync | Snapshot bootstrap |
 | --- | --- | --- |
-| export (node stays online) | — | 58 s |
-| load into fresh store (offline) | — | 2m 9s (parallel verify) |
+| export (node stays online) | n/a | 58 s |
+| load into fresh store (offline) | n/a | 2m 9s (parallel verify) |
 | start to `full` | ~1527 s | ~15–20 s |
 | peak RSS | 13.3 GiB | under 0.7 GiB |
 
@@ -264,18 +264,17 @@ Correctness on the bootstrapped node: `full` with one transition (no
 oscillation), hash and account_hash parity on every sampled ledger,
 `pruned_verify_last_ok = true`.
 
-Operational note: the snapshot file is written by the node's service user
-(`rippled`), not the invoking shell, so the output directory must be writable
-by that user.
+The node's service user (`rippled`) writes the snapshot file, not the
+invoking shell, so that user must be able to write to the output directory.
 
 ### Parallelizing the load verification
 
 `load-snapshot` runs in two phases: a sequential bulk write of all nodes, then
 a verification that walks the entire reachable SHAMap graph (one random
 NodeStore read plus a SHA recomputation per node). On a fresh store the verify
-walk is the dominant cost. A SHAMap is a radix tree, so the root's 16 top
+walk takes most of the time. A SHAMap is a radix tree, so the root's 16 top
 subtrees are disjoint and can be verified independently. Fanning them out with
-rayon (fork-join parallel tree traversal) gives, on 4 cores, measured on the
+rayon (fork-join parallel tree traversal) gave these times on 4 cores, on the
 same snapshot:
 
 | Phase | Serial (`RAYON_NUM_THREADS=1`) | Parallel (4 cores) |
@@ -289,12 +288,12 @@ random LSM reads, which do not scale linearly with threads. The load phase is
 sequential bulk writes (fjall's strong suit) and is unchanged. Verification
 semantics are identical; the 19 snapshot tests pass on the parallel path.
 
-## 6. Snapshot export/load profiling (what is and is not the bottleneck)
+## 6. Where snapshot export and load spend their time
 
 Full flow, measured on testnet (4 vCPU with SHA-NI + AVX2, 31M nodes, 4.9 GB
-file). The CPU has hardware SHA-256, so SHA-256 is already fast; the levers are
-I/O structure and the storage write path, not the hash or compression
-algorithm.
+file). The CPU has hardware SHA-256, so hashing is already fast. The time goes
+to I/O structure and the storage write path; changing the hash or compression
+algorithm would not help.
 
 ### Export (~43 s)
 
@@ -303,11 +302,12 @@ algorithm.
 | node iteration (LSM scan + encode + compress + hash) | 34.3 s | serial LSM scan of 31M nodes |
 | pass-2 copy (temp file to final file + whole-file SHA-256) | 8.5 s | 4.9 GB reread/rewrite |
 
-A parallel per-chunk compress+hash stage (pigz model, pigz(1): independent
-blocks compressed in parallel) was implemented and measured: **no change**
-(42 s serial vs 43 s with 4 threads). Compression is not the bottleneck; the
-export is bound by the single-cursor LSM scan. The change was reverted to keep
-the code simple. Real export levers, not yet done:
+I implemented and measured a parallel per-chunk compress and hash stage (the
+pigz model: independent blocks compressed in parallel). It made no difference:
+42 s serial against 43 s with 4 threads. The export is bound by the
+single-cursor LSM scan, not by compression, so I reverted the change to keep
+the code simple. Two changes would help and are not yet done:
+
 - Partitioned parallel range scan: split the 256-bit key space into N ranges,
   scan each concurrently (`Keyspace::range`), emit per-range chunk streams
   (chunk order does not matter: the loader stores all nodes and verifies from
@@ -316,30 +316,30 @@ the code simple. Real export levers, not yet done:
   (so chunk data streams straight to the final file after a fixed header).
   Removes the 8.5 s recopy but changes the file layout (needs a version bump).
 
-### Load (~2 m 25 s = ~46 s load + ~76 s verify)
+### Load (~2 m 25 s, of which ~46 s load and ~76 s verify)
 
 | Phase | Serial | Parallel (4 cores) | Bound by |
 | --- | --- | --- | --- |
 | load (verify chunk hash, decompress, decode, store) | 50.1 s | 46.5 s | serial fjall batch commits |
 | verify (walk the SHAMap graph) | 210.5 s | 75.6 s (2.8x) | random reads + SHA recompute |
 
-Only the verify parallelism (section 5) is a real win. A parallel per-chunk
-decode stage was implemented and measured: **negligible** (50 s to 46 s),
-because the load phase is bound by the single-writer fjall commit, not by
-decompression. Reverted with the export change.
+Only the verify parallelism (section 5) helped much. A parallel per-chunk
+decode stage gained little (50 s to 46 s), because the load phase is bound by
+the single-writer fjall commit, not by decompression. I reverted it with the
+export change.
 
-The real load lever is the storage write path. fjall 3.1 exposes a bulk
-ingestion API (`Keyspace::start_ingestion` to `write` to `finish`) that builds
-SSTables directly, bypassing the memtable and per-batch journal commit — the
-standard fast bulk-load technique (cf. RocksDB `IngestExternalFile`). Its
-precondition is that keys are written in strictly ascending order. The export
+What does help the load is a different storage write path. fjall 3.1 has a
+bulk ingestion API (`Keyspace::start_ingestion`, then `write`, then `finish`)
+that builds SSTables directly and skips the memtable and the per-batch journal
+commit. This is the standard bulk-load technique (compare RocksDB
+`IngestExternalFile`). Keys must be written in strictly ascending order. The export
 iterates the fjall `nodes` keyspace, which yields keys in sorted order, and
 that order is preserved through the chunk stream.
 
-This is now implemented. `Backend::bulk_ingest_sorted` (default: fall back to
-`store_batch_result`) is overridden by the fjall backend to drive one
-ingestion across the whole load; the loader feeds it a pull-based, in-order
-chunk stream. The fjall path enforces ascending order and returns a clean
+This is now implemented. `Backend::bulk_ingest_sorted` falls back to
+`store_batch_result` by default. The fjall backend overrides it to run one
+ingestion across the whole load, and the loader feeds it a pull-based,
+in-order chunk stream. The fjall path enforces ascending order and returns a clean
 error (never panics) on a violation, since snapshot input is untrusted.
 
 Measured on the same hardware/snapshot, load phase only (verify unchanged at
@@ -350,13 +350,13 @@ Measured on the same hardware/snapshot, load phase only (verify unchanged at
 | per-chunk batch commit (memtable + journal) | 50.1 s |
 | bulk ingestion (direct SSTable build) | 37.2 s |
 
-A 26% cut on the load phase. Correctness on the ingestion-loaded store: `full`
+That is 26% off the load phase. Correctness on the ingestion-loaded store: `full`
 with one transition, 13/13 ledger parity, `pruned_verify_last_ok = true`. The
 on-disk bytes and SHAMap verification are unchanged.
 
-Remaining: the export is still bound by the serial LSM scan (34 s) and the
-pass-2 copy (8.5 s); those levers (partitioned parallel scan, chunk-table at
-file end) are described above and not yet done.
+The export is still bound by the serial LSM scan (34 s) and the pass-2 copy
+(8.5 s). The two fixes for those (partitioned parallel scan, chunk table at
+the end of the file) are described above and not yet done.
 
 ## 7. Snapshot format v2: leaves only, rebuilt on load
 
@@ -384,6 +384,7 @@ Testnet, same ledger size (22.1M state leaves, 30.6M nodes rebuilt), 4 vCPU:
 | start to `full` | ~15 s | ~20 s |
 
 What made the v2 load fast, from a perf profile of the first cut (142 s):
+
 - Nodes are hashed directly (SHA-512-half over the stored prefix bytes)
   instead of building `SHAMapTreeNode` objects, and each chunk's leaves are
   hashed in parallel.
@@ -395,11 +396,11 @@ A writer-thread pipeline was tried and reverted: it hung in fjall's
 `local_backpressure` (4+ sealed memtables, all fjall workers idle, no flush
 queued). Writes run inline from the rebuild loop.
 
-Export is slower than v1 (112 s vs 43 s) because it walks the tree with one
-random store lookup per node rather than scanning the store sequentially; it
-is parallelized over the state map's depth-2 subtrees. Export runs in the
-background on a node that is already serving, so it is off the bootstrap
-critical path; download size and load time are on it, and both improved.
+Export is slower than v1 (112 s against 43 s) because it walks the tree with
+one random store lookup per node instead of scanning the store sequentially.
+It runs in parallel over the state map's depth-2 subtrees. Export runs in the
+background on a node that is already serving, so it does not delay a
+bootstrap. Download size and load time do, and both improved.
 
 Correctness on a v2-bootstrapped node: `full` with one transition, ledger and
 account hash parity on every sampled ledger, `pruned_verify_last_ok = true`.
@@ -453,6 +454,7 @@ on the C++ class:
 | VaultDeposit/Withdraw/Clawback | overflow_error: tecPATH_DRY | `catch_vault_overflow`, plus the missing `debitIsNonZeroDust` |
 
 Not ported:
+
 - `validFwd` FlowException catches: rippled has no production callers.
 - The AMM synthetic-offer consumption inside forEachOffer's try block.
 - XChainBridge attestation parsing `catch (...)`.

@@ -9,15 +9,29 @@ How sessions, workers, backpressure, cache lookups and durability work is in
 
 ## Server states
 
-```text
-disconnected -> connected -> syncing -> tracking -> full
-                              ^                 |     |
-                              +-----------------+     +-> proposing (validator gates satisfied)
+```mermaid
+stateDiagram-v2
+    disconnected --> connected: peer count reaches network_quorum
+    connected --> syncing: preferred ledger must be fetched
+    connected --> tracking: compatible local ledger installed
+    syncing --> tracking: preferred ledger installed
+    tracking --> full: on the network chain, timing fresh
+    full --> syncing: preferred ledger changes
+    tracking --> syncing: preferred ledger changes
+    full --> connected: readiness lost, no new target
+    tracking --> connected: readiness lost, no new target
+    note right of full
+        A validator that passes its checks
+        reports proposing instead of full.
+    end note
 ```
+
+Any state drops to `disconnected` when the peer count falls below
+`[network_quorum]`.
 
 | State | Meaning |
 | --- | --- |
-| `disconnected` | Fewer peers than the consensus threshold. Existing peer sessions and acquisitions may continue; this state is about consensus, not transport. |
+| `disconnected` | Fewer peers than the consensus threshold. Existing peer sessions and acquisitions may continue; the state reflects the consensus threshold only. |
 | `connected` | Enough peers to observe the network, but no suitable current ledger installed. |
 | `syncing` | Fetching or reconciling the preferred validated ledger. |
 | `tracking` | Following closes on a recent validated chain, with some readiness check still open. |
@@ -124,8 +138,8 @@ quaxar server-info
 
 Take repeated samples and compare: the closed ledger, the open-ledger index,
 the validated and published heads, acquisition completion counters, worker
-pressure and mode transitions. One `full` or `proposing` reading proves
-nothing.
+pressure and mode transitions. A single `full` or `proposing` reading is not
+enough.
 
 Memory is not a correctness signal. It depends on `[node_size]`, cache
 occupancy, the allocator, history and network activity. Rising memory and

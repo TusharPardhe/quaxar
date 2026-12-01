@@ -1,9 +1,8 @@
 # Acquisition architecture
 
-This document describes how quaxar fetches a complete XRP Ledger from peers,
-how per-hash sessions are scheduled, and how the `xrpld/acquisition`
-coordinator owns their lifecycle. The production runtime is in
-`xrpld/app/src/ledger/inbound_ledgers/` and keeps rippled's
+quaxar fetches a complete XRP Ledger from peers through per-hash sessions,
+and the `xrpld/acquisition` coordinator owns their lifecycle. The production
+runtime is in `xrpld/app/src/ledger/inbound_ledgers/` and keeps rippled's
 `InboundLedger`/`JtLedgerData` boundary.
 
 For operator-visible states, see [SYNCING.md](SYNCING.md). For the wider
@@ -11,7 +10,7 @@ process, see [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Ownership and the coordinator
 
-Fetching a ledger involves many moving parts:
+Fetching a ledger involves:
 
 - a preferred-ledger policy that can change;
 - one session per ledger hash, shared by every caller;

@@ -1,26 +1,30 @@
 # Canonical OfferCreate FOK evidence
 
-This directory preserves byte-for-byte raw JSON-RPC request and response bodies
-captured from `https://s1.ripple.com:51234/` for the fee-claiming FOK incident.
-It is evidence only, not a replay fixture: no complete parent NodeStore snapshot
-was downloaded, so these files must not be treated as an executable ledger test.
+Raw JSON-RPC request and response bodies, kept byte for byte, captured from
+`https://s1.ripple.com:51234/` for the fee-claiming FOK incident. This is
+evidence only, not a replay fixture. No complete parent NodeStore snapshot was
+downloaded, so these files cannot be run as a ledger test.
 
-Each `*.tx.response.json` contains the canonical transaction and metadata. Each
-`*.parent-ledger.response.json` pins the validated parent ledger header. The
-owner and issuer `account_info` responses preserve the TickSize and reserve
-context; `account_lines` records the queried owner/issuer relationship.
+| File | Contents |
+|---|---|
+| `*.tx.response.json` | The canonical transaction and its metadata |
+| `*.parent-ledger.response.json` | The validated parent ledger header |
+| `*-owner-*.account-info.response.json`, `*-issuer-*.account-info.response.json` | Owner and issuer `account_info`, with the TickSize and reserve context |
+| `*.account-lines.response.json` | `account_lines` for the owner/issuer relationship |
 
 | Transaction | Child ledger | Parent ledger / hash | Flags | Canonical result |
 | --- | ---: | --- | ---: | --- |
 | `04A3DA3B3691EB7C0563788C3EEDE97094BAECFC5B5DB9B97E42443F18E82F57` | 106131663 | 106131662 / `E5052C9FE1097DE127AD2013462A1FD3FD65EAA6D28EEC2DEF0EA2FA0A09FA8A` | `0x00040000` (`tfFillOrKill`) | `tecKILLED` |
 | `03BC7564835D60F48003E4EF09F516DAF4CF1FD1B8561C0544500818B809BC7E` | 106131673 | 106131672 / `78E53C5E55CAFB0ADD2934C63655070F77CEAA89BA300755FD211EAB9697DADB` | `0x00040000` (`tfFillOrKill`) | `tecKILLED` |
 
-The metadata for both transactions records fee and Ticket consumption only;
-there is no created Offer node. The issuing AccountRoot reports `TickSize = 6`
-for STX (`04A3…`) and `TickSize = 5` for CTF (`03BC…`), so both transactions
-exercise OfferCreate tick-size rounding before the FOK outcome.
+The metadata for both transactions records only fee and Ticket consumption;
+no Offer node is created. The issuing AccountRoot reports `TickSize = 6` for
+STX (`04A3…`) and `TickSize = 5` for CTF (`03BC…`), so both transactions go
+through OfferCreate tick-size rounding before the FOK outcome.
 
-## Response integrity
+## Response checksums
+
+SHA-256 of each response file:
 
 ```text
 483525c924bd5b35599d3c8c5ab43e7e8399e3e0211e77ff82a032105d0829ea  03BC7564835D60F48003E4EF09F516DAF4CF1FD1B8561C0544500818B809BC7E.tx.response.json
@@ -35,9 +39,14 @@ d22ff676cc369b0a81e1af7cd2150c350b00dce1268450100df58bc89e47b76b  03BC-owner-par
 7ec9682371f602691bd83507f4c274b0ba9c7c1cc65be89d27fa2ca305a5e69a  04A3-owner-issuer-parent-106131662.account-lines.response.json
 ```
 
-Upstream comparison: `rippled/src/libxrpl/tx/transactors/dex/OfferCreate.cpp`
-uses `Quality{saTakerGets, saTakerPays}.round(uTickSize).rate()` before
-crossing, returns `tecKILLED` for a residual FOK at lines 807–813, and returns
-`tecKILLED` for an IOC that transferred no funds at lines 815–827.
-`rippled/src/libxrpl/tx/Transactor.cpp` resets fee-claiming `tecKILLED`
-transactions and retains only unfunded-offer cleanup at lines 1253–1337.
+## Upstream comparison
+
+Line numbers are from the rippled checkout used when the evidence was
+captured.
+
+- `rippled/src/libxrpl/tx/transactors/dex/OfferCreate.cpp` uses
+  `Quality{saTakerGets, saTakerPays}.round(uTickSize).rate()` before crossing.
+  It returns `tecKILLED` for a residual FOK at lines 807-813, and for an IOC
+  that transferred no funds at lines 815-827.
+- `rippled/src/libxrpl/tx/Transactor.cpp` resets fee-claiming `tecKILLED`
+  transactions and keeps only the unfunded-offer cleanup, at lines 1253-1337.

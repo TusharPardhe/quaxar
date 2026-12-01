@@ -1,8 +1,16 @@
 # Throughput test data, 28 November 2026
 
-Per-run tables behind [the throughput report](2026-11-28-throughput-vs-rippled.md). "quaxar (rippled ticks)" is the same code with the tick-timing changes #183 and #185 removed. Times are UTC.
+Per-run tables behind [the throughput report](2026-11-28-throughput-vs-rippled.md). Times are UTC. "quaxar (rippled ticks)" is the same code with the tick-timing changes #183 and #185 removed.
 
-Each block lists, for each step: ledger statistics (including the largest ledger within 5 s and overall); for every server, host CPU, quaxar CPU in cores, memory, disk writes and load average; load-generator results, latency and fees; payments by type; and the results of sampled validated payments.
+Each run has the same tables:
+
+| Table | Contents |
+|---|---|
+| Ledgers | Ledger interval statistics for each step, and the largest ledger within 5 s and overall |
+| Hosts | For every server in each step: host CPU, quaxar CPU in cores, memory, disk writes and load average |
+| Load generators | Submit results, latency and fees for each step |
+| Payments sent, by type | Payments of each type over the whole run |
+| Validated transaction results | Results of payments in sampled validated ledgers |
 
 ## 1. Hold 250 TPS × 3,000 s, quaxar, 14:08:25
 

@@ -6,11 +6,11 @@ November 2026 · quaxar `0.10.0` (`d769bdb7` for latency, `d5a22b7a` for resourc
 
 quaxar is a Rust implementation of the XRP Ledger server. We compared it with
 rippled 3.4.1 on XRPL mainnet, each running as a validator. Over 113 RPC
-request types, quaxar's latency is **1.77x lower at p50** and **1.84x lower
-at p90** (geometric mean), and it is faster at p50 and p90 for every type. It
-uses **3.2x less memory** and writes **20x less** to disk. Its median node
-store size equals rippled's, not counting quaxar's 1 GB reserve file, and its
-peak is **34% smaller**. quaxar reads more from disk than rippled, and its p99
+request types, quaxar's latency is 1.77x lower at p50 and 1.84x lower at p90
+(geometric mean), and it is faster at p50 and p90 for every type. It uses
+3.2x less memory and writes 20x less to disk. Its median node store size
+equals rippled's, not counting quaxar's 1 GB reserve file, and its peak is
+34% smaller. quaxar reads more from disk than rippled, and its p99
 is higher for 11 small request types; both are open work. quaxar ran on a
 host with half the CPU cores and a quarter of the memory.
 
@@ -31,7 +31,9 @@ quaxar has run as a mainnet validator since at least 1 October 2026. The
 rippled host ran only for this comparison and was shut down on 25 November at
 04:51 UTC.
 
-**Latency method.** Each server was benchmarked from its own host over
+### Latency method
+
+Each server was benchmarked from its own host over
 `127.0.0.1`, so no network time is included. Each request set was generated
 from that server's recent ledgers and pinned to a validated ledger 10 below
 the tip.
@@ -43,18 +45,18 @@ the tip.
 | Average rate | 14 requests/s (850/min) | 15 requests/s (910/min) |
 | Samples per request type | 120 | 120 |
 
-- **Load.** Requests went one at a time over one keep-alive HTTP connection,
+- Requests went one at a time over one keep-alive HTTP connection,
   with a 50 ms pause after each (200 ms after heavy ones). Most of each run's
   duration is these pauses. This measures single-request latency on a
   validator doing its normal work, not maximum throughput.
-- **Rounds.** Each run made 4 rounds. In each round every request type was
+- Each run made 4 rounds. In each round every request type was
   called 30 times in a row, and the order of the types was shuffled. That
   gives 120 samples per type. `ledger_entry_offer` appears twice in the
   request set and so has 240.
-- **Statistics.** Percentiles are nearest-rank over the 120 samples of a
+- Percentiles are nearest-rank over the 120 samples of a
   type, pooled across the 4 rounds. Each server's figures come from one run;
   ratios are not averaged across runs.
-- **Runs.** quaxar was benchmarked 7 times between 24 and 25 November, 5 of
+- quaxar was benchmarked 7 times between 24 and 25 November, 5 of
   them side by side with rippled. The earlier runs were used to find and fix
   differences. The headline ratios are rippled's run 5 against quaxar's run 7.
   quaxar's own p50 changed by 1.4% between runs 5 and 7 (geometric mean over
@@ -71,7 +73,9 @@ figures from run 7 (25 November, 21:41 UTC). In run 5, which ran both servers
 side by side, quaxar measured 1.79x / 1.85x / 2.27x at p50 / p90 / p99, in
 line with run 7.
 
-**Resource method.** [`resource_sampler.sh`](../../infra/bench/rpc-latency/resource_sampler.sh)
+### Resource method
+
+[`resource_sampler.sh`](../../infra/bench/rpc-latency/resource_sampler.sh)
 read `/proc` and `du -sb` of the store directory every 30 s.
 
 - rippled: 3 hours (25 November, 01:27–04:27 UTC). The window included five
@@ -94,9 +98,9 @@ above 1 mean quaxar is faster.
 
 | | geometric mean | median | types where quaxar is slower |
 |---|---|---|---|
-| p50 | **1.77x** | **1.51x** | 0 of 113 |
-| p90 | **1.84x** | **1.47x** | 0 of 113 |
-| p99 | **2.32x** | **1.80x** | 11 of 113 |
+| p50 | 1.77x | 1.51x | 0 of 113 |
+| p90 | 1.84x | 1.47x | 0 of 113 |
+| p99 | 2.32x | 1.80x | 11 of 113 |
 
 For the median request type, p50 latency is 0.370 ms on quaxar and 0.541 ms on
 rippled, and p90 is 0.456 ms and 0.701 ms.
@@ -131,19 +135,19 @@ median and the maximum of the 30 s samples.
 
 | | quaxar | rippled | quaxar vs rippled |
 |---|---|---|---|
-| Memory (process RSS) | 4.8 GiB at 9 h uptime | 15.3 GiB at 4–7 h uptime | **3.2x less** |
-| CPU | 0.31 cores of 4 | 0.86 cores of 8 | **2.8x less** |
-| Disk writes | 14 GB/h | 279 GB/h | **20x less** |
+| Memory (process RSS) | 4.8 GiB at 9 h uptime | 15.3 GiB at 4–7 h uptime | 3.2x less |
+| CPU | 0.31 cores of 4 | 0.86 cores of 8 | 2.8x less |
+| Disk writes | 14 GB/h | 279 GB/h | 20x less |
 | Disk reads | 4.5 MiB/s | 0.7 MiB/s | 6.1x more |
 | Disk busy time | 4.2% mean, 7.4% p90 | 10.6% mean, 43% p90 | less |
 | I/O pressure (PSI some) | 1.9% mean | 1.6% mean | about the same |
 
-- **Memory.** quaxar's RSS grows as its caches fill after a restart: 4.0–4.3 GiB
+- quaxar's RSS grows as its caches fill after a restart: 4.0–4.3 GiB
   at 3–3.6 h, 4.8 GiB at 9 h, and 5.5 GiB at 18.7 h (an October build). The
   table uses the 9 h reading, which is later in uptime than rippled's.
-- **Disk writes.** rippled rewrites its whole store at every rotation, every
+- rippled rewrites its whole store at every rotation, every
   ~34 minutes. quaxar deletes old nodes continuously.
-- **Disk reads.** quaxar's working set does not fit in 8 GB of RAM with a 1 GB
+- quaxar's working set does not fit in 8 GB of RAM with a 1 GB
   block cache, so it reads from disk. rippled has 32 GB of RAM and about 15 GB
   of caches.
 
@@ -209,23 +213,22 @@ Most of the 415 misses in the last 24 hours fall in two planned store rebuilds
 
 ## 3. Limitations
 
-- **Different hardware.** quaxar ran with half the cores, a quarter of the
+- quaxar ran with half the cores, a quarter of the
   memory and a different CPU architecture. This favours rippled in the latency
   results, and the memory and disk-read results partly reflect each host.
-- **Different times.** rippled and quaxar were measured 17 hours apart, each
+- rippled and quaxar were measured 17 hours apart, each
   against its own recent ledger. In the side-by-side run 5 quaxar measured
   1.79x at p50, matching run 7's 1.77x.
-- **Sample size.** With 120 samples per type, p99 is about the second-slowest
+- With 120 samples per type, p99 is about the second-slowest
   sample. In the 11 types where quaxar's p99 is higher, all values are under
   2 ms and p50 and p90 are 1.1x–1.5x faster. In a separate run of 5.1 million
   requests every request over 5 ms arrived within about 1 s of a ledger close.
-- **Short resource window for quaxar.** The 45-minute sample does not
-  include a merge of quaxar's second-to-last store level into its last level.
+- quaxar's 45-minute resource sample does not include a merge of quaxar's second-to-last store level into its last level.
   That merge rewrites the last level (about 6 GB) and temporarily raises the
   peak. It is expected to be rare. A sample over several days is planned.
-- **Not covered.** Path finding (disabled on validators), `submit` and `sign`
-  (they need secrets), WebSocket subscriptions, and behaviour under many
-  concurrent clients.
+- The comparison does not cover path finding (disabled on validators),
+  `submit` and `sign` (they need secrets), WebSocket subscriptions, or
+  behaviour under many concurrent clients.
 
 ## 4. Next steps
 

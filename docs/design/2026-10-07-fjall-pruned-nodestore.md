@@ -1,12 +1,21 @@
 # Fjall pruned node store: design and staged implementation plan
 
-Status: proposed · Branch: `feat/fjall-pruned-nodestore` · Base: `sync/rippled-aug-sept-2026` (`b8d3e196`)
+Status: written as a proposal. Branch: `feat/fjall-pruned-nodestore`. Base:
+`sync/rippled-aug-sept-2026` (`b8d3e196`).
+
+Summary: this replaces NuDB rotation with one fjall store that deletes dead
+SHAMap nodes every ledger, tracked by a stale-node notebook and reference
+counts. Stages 0-4 and 7 are complete and the Stage 6 migration path is in
+place, so NuDB, RocksDB and the rotation code are gone (see "Implementation
+status" in section 7). The Stage 5 benchmark
+gates, a startup reconciler for sync leftovers and a per-ledger tree verify
+remain. Section 10 records a 2026-11-01 correction to compaction sizing.
 
 ## 1. Goal
 
 Replace the NuDB two-generation rotation (`online_delete` via `DatabaseRotating`)
-with a single **fjall** LSM database that prunes old SHAMap nodes continuously,
-using a **stale-node index plus reference counts** (Jellyfish Merkle Tree /
+with a single fjall LSM database that prunes old SHAMap nodes continuously,
+using a stale-node index plus reference counts (the Jellyfish Merkle Tree and
 Aptos `StaleNodeIndex` technique). When the migration is complete, NuDB,
 RocksDB, the rotation machinery and the RocksDB native build chain
 (`librocksdb-sys`, `bindgen`, `clang-sys`, libclang, `librocksdb-dev`) are removed.
@@ -58,8 +67,8 @@ One fjall `Database` at `[node_db] path`, with four keyspaces:
 | `counts` | node hash | `u32 LE` | Absent means 1. Stored only when count ≠ 1 |
 | `meta` | ascii name | value | `schema`, `claimed_seq`, `claimed_state_root`, `pruned_to`, `anchor_seq`, `mode` |
 
-Counter semantics: `count(h)` = multiplicity of `h` in the latest **claimed**
-(validated) **state** tree.
+Counter semantics: `count(h)` is the number of times `h` appears in the latest
+claimed (validated) state tree.
 
 ```
  count = 1  → no row       (≈ every live state node, zero bookkeeping)
@@ -177,7 +186,7 @@ close attempts, wrong-ledger builds (for example the 2026-10-07 fork at
 | R2 | Prune never deletes `h ∈ UNCLAIMED` | Deleting a node that a not-yet-claimed ledger has just re-stored |
 | R3 | Claim writes bytes for any `h ∈ NEW` not in `UNCLAIMED` (idempotent overwrite) | A claimed ledger referencing a node deleted before the claim, or lost on restart |
 
-Rule of thumb: when unsure of a death seq, pick the **later** one. A later seq
+Rule of thumb: when unsure of a death seq, pick the later one. A later seq
 only leaks space for a while; an earlier one deletes live data.
 
 Two more rules govern the in-memory caches above the store: R4 (remove a
@@ -191,9 +200,9 @@ The race these rules close:
 
  WITHOUT R1–R3                         WITH R1–R3
  t1 builder store(A100)                t1 store(A100) → UNCLAIMED ∋ A100
- t2 prune(50): count 0 → DELETE  ✗     t2 prune(50): A100 ∈ UNCLAIMED → keep ✅
- t3 claim(60): bytes "present" skip    t3 claim(60): count 0→1, row removed ✅
- ⇒ L60 missing a node ❌               later NOTEBOOK(50,A100): count=1 → keep ✅
+ t2 prune(50): count 0 → DELETE (bad)  t2 prune(50): A100 ∈ UNCLAIMED → keep
+ t3 claim(60): bytes "present" skip    t3 claim(60): count 0→1, row removed
+ ⇒ L60 missing a node                  later NOTEBOOK(50,A100): count=1 → keep
 ```
 
 ## 6. Cases the node must handle
@@ -207,8 +216,8 @@ used in the stage plans in §7).
  L1: Alice=100 → node A100      count 1 (no row)
  L2: Alice= 90 → A100 dies      count 0  notebook (2, A100, STATE)
  L3: Alice=100 → A100 again     count 1  ← DIFF sees A100 as NEW → count +1, row removed
- prune reaches (2, A100): count = 1 → SKIP ✅ (still needed), row dropped
- L7: A100 dies again → count 0, notebook (7, A100) → deleted when K ≥ 7 ✅
+ prune reaches (2, A100): count = 1 → SKIP (still needed), row dropped
+ L7: A100 dies again → count 0, notebook (7, A100) → deleted when K ≥ 7
 ```
 
 Tests: `T-RES-1` exact sequence above; `T-RES-2` resurrection *after* the node
@@ -234,13 +243,13 @@ inside the window still resolves, outside it returns the same not-found as rippl
 
 ```
  crash during CLAIM → batch never committed (journal atomic) → as if L2 never claimed
-                      on restart: meta.claimed_seq = L1 → re-diff L1 → L2, write again ✅
+                      on restart: meta.claimed_seq = L1 → re-diff L1 → L2, write again
  crash during PRUNE → some chunks done, the rest not
-                      on restart: resume from meta.pruned_to; re-deleting = no-op ✅
+                      on restart: resume from meta.pruned_to; re-deleting = no-op
  crash during STORE → bytes not persisted → node refetched from peers (as today);
-                      UNCLAIMED is empty after restart → R3 rewrites bytes at claim ✅
+                      UNCLAIMED is empty after restart → R3 rewrites bytes at claim
  crash after STORE, before CLAIM, ledger never validated → orphan leaks until the
-                      reconciler runs (space only, never correctness) ✅
+                      reconciler runs (space only, never correctness)
 ```
 
 Tests: `T-CRASH-1..4` use a fault-injecting backend that fails or aborts at
@@ -254,7 +263,7 @@ every batch boundary and every Nth operation, followed by reopen and verify;
  → claim(L150) diffs against meta.claimed_state_root (= L100) directly
    NEW  = nodes in L150 not in L100
    DEAD = nodes in L100 not in L150 → notebook rows (150, …, STATE)
- ✅ still correct; one larger batch. Death seqs are later than the truth → safe.
+ still correct; one larger batch. Death seqs are later than the truth → safe.
 ```
 
 A large batch (thousands of ledgers missed) is split: NEW and DEAD are
@@ -353,7 +362,8 @@ message (§8). Tests: `T-CFG-4`, `T-CFG-5`.
 ### Case 16: FullBelowCache must never vouch for a deletable subtree
 
 FullBelowCache (FBC) records "every node below hash H is present" so sync can
-skip a subtree (`xrpl/shamap/src/owners/sync.rs`, `touch_if_exists` → `duplicate`).
+skip a subtree (`xrpl/shamap/src/owners/sync.rs`: `touch_if_exists` returns
+`duplicate`).
 The claim is keyed by hash, not by the stored nodes. Today that is safe for two
 reasons: NuDB never deletes single keys, and rotation wipes the whole FBC
 (`clear_full_below_cache()` in `shamap_store_app_runtime.rs:431`). Per-ledger
@@ -367,18 +377,18 @@ The failure without a fix:
  prune deletes J's children (c1 …)      → FBC[J] still "full"  (stale)
  L25: an inbound ledger contains J again (resurrection / backfill)
       sync sees FBC[J] → "duplicate, skip" → c1 never fetched
- read Carol → c1 missing → SHAMapMissingNode 💥
+ read Carol → c1 missing → SHAMapMissingNode
 ```
 
 The rules:
 
-- **R4: remove FBC entries at death, not at deletion.** When claim moves a
+- R4: remove FBC entries at death, not at deletion. When claim moves a
   hash to count 0 (the DEAD set), it also removes that hash from FBC, through a
   callback from the writer to `NodeFamily` so that nodestore stays below SHAMap.
   FBC can then only describe live subtrees (count ≥ 1). Every descendant of a
   live node is live, so it is never pruned. Cost: one hash-map remove per dead
   node (~300–650 per ledger).
-- **R5: reuse pins dead nodes.** When acquisition or sync reuses a node that is
+- R5: reuse pins dead nodes. When acquisition or sync reuses a node that is
   already on disk and that node is dead-pending (count 0, not yet pruned), it is
   added to UNCLAIMED, so R2 protects it until the next claim or the orphan
   sweep. The writer mirrors the count-0 rows in an in-memory `DEAD_PENDING` set
@@ -499,13 +509,13 @@ As built on branch `feat/fjall-pruned-nodestore`:
   (disk-full `reserve_mb` ballast), Case 7 (snapshot load adopts the anchor and
   reconciles leftovers; export streams the retained `nodes` set), Case 18
   (`complete_ledgers` lowered to the retained floor in lockstep with the prune
-  cursor via `PrunedDriver::on_floor_advanced` -> `clear_prior_ledgers`), and
+  cursor: `PrunedDriver::on_floor_advanced` calls `clear_prior_ledgers`), and
   Case 19 (prune runs unconditionally, no operating-mode gate). The pruned
   metrics are exposed through RPC `get_counts`, and `verify_interval` drives a
   time-gated sampled verify of the latest ledger's reachable nodes
   (`verify_last_ok` records the result).
-- Stage 0 harness: a replay-determinism test (one trace -> identical final node
-  set on independent replays, matching the ModelStore oracle) plus the
+- Stage 0 harness: a replay-determinism test (one trace gives an identical
+  final node set on independent replays, matching the ModelStore oracle) plus the
   crash-resume tests (`restart_resumes_from_meta_cursors`,
   `crash_during_claim/prune`).
 - Stage 6 migration: an end-to-end test exports a snapshot, loads it into a
@@ -526,29 +536,29 @@ As built on branch `feat/fjall-pruned-nodestore`:
   (still reachable via `rotation_decision`, the operating-mode health types,
   and saved-state paths) and compile with no dead-code warnings.
 - Production hardening after the first testnet deploy:
-  - **Worker thread.** `on_ledger_closed` only hands the newest validated
+  - Worker thread: `on_ledger_closed` only hands the newest validated
     ledger to a dedicated `pruned-store` thread (nice 10); diffing, claiming,
     pruning and verifying never run on the publish path. Skipped intermediate
     ledgers are safe: the next claim diffs across the gap.
-  - **Anchor without a tree walk.** The first validated ledger on an empty
+  - Anchor without a tree walk: the first validated ledger on an empty
     store is anchored directly (`claim(A)` with `P = {}` writes no count rows),
     instead of walking a multi-million-node state tree.
-  - **Complete, fail-closed claims.** The claim diff reads non-resident
+  - Complete, fail-closed claims: the claim diff reads non-resident
     (released, backed) subtrees from the store and returns an error rather
     than a partial delta. After a restart it diffs against the persisted
     claimed root.
-  - **Death records are self-validating.** A count-0 row stores the seq of
+  - Self-validating death records: a count-0 row stores the seq of
     the death that created it, and a State notebook row deletes its node only
     if that seq still matches. A stale record left by a resurrection (whose
     in-memory erase was lost on restart) can no longer delete a live node.
-  - **Re-store protection (R3/R5).** Writes reach the backend directly, so the
+  - Re-store protection (R3/R5): writes reach the backend directly, so the
     backend watches dead-pending and owned hashes and prune keeps any that are
     written again. The claim also writes back any node the ledger reuses that
     is missing from the store.
-  - **Fail-safe verify.** The periodic verify is incremental (nodes the claim
+  - Fail-safe verify: the periodic verify is incremental (nodes the claim
     added plus the window-wide count check). A miss halts pruning; claims
     continue.
-  - **Live `can_delete`, floor from the cursor.** Advisory updates reach the
+  - Live `can_delete`, floor from the cursor: advisory updates reach the
     prune target immediately, and `retained_floor` follows the durable
     `pruned_to`, so a dry-run or halted pass never shrinks the advertised
     range. The floor callback also clears relational history below the floor.
@@ -564,7 +574,8 @@ Deliverables:
 - Baseline numbers on the 4-vCPU testnet host for NuDB rotation: disk over 48 h, bytes written per ledger, p50/p99 fetch, RSS, CPU, rotation stall time.
 - A reference model, `ModelStore`: an in-memory mark-sweep oracle that computes exactly which nodes the retained window needs. Used by property tests in later stages.
 
-Tests: replay determinism (same trace → same final node set), and model unit tests.
+Tests: replay determinism (the same trace gives the same final node set), and
+model unit tests.
 Exit: the baseline report is committed under `docs/design/benchmarks/`.
 
 ### Stage 1: storage abstraction v2
@@ -589,8 +600,8 @@ Deliverables:
 - `[node_db] type = fjall` accepted by the config, `config_check` and the factory. NuDB stays default in this stage.
 - `export-snapshot` / `load-snapshot` and `db-stats` work on fjall.
 
-Tests: conformance suite on fjall (tempdir); snapshot round-trip NuDB → snapshot →
-fjall → identical node set; full app suite run with the test default switched to
+Tests: conformance suite on fjall (tempdir); a snapshot round-trip from NuDB
+through a snapshot into fjall gives an identical node set; full app suite run with the test default switched to
 fjall via a feature/env flag; one testnet node syncs to full on fjall without
 pruning (sanity soak, 12 h).
 Exit: full gate green on both engines; the testnet sanity soak reaches full
@@ -624,7 +635,7 @@ Deliverables:
 - Observability: `get_counts` / `fetch-info` / `server_info` fields `claimed_seq`, `pruned_to`, `unclaimed`, `notebook_rows`, `count_rows`, `prune_lag`, `verify_last_ok`. CLI `db-stats` shows fjall keyspace sizes.
 - `can_delete` RPC semantics preserved.
 - FBC callback wired to `NodeFamily` (R4); acquisition reuse hook (R5).
-- `TreeNodeCodec` app-level helper; `serve_get_object_by_hash_request`, fetch packs and `TMGetLedger` node lookups use memory → header → nodestore (Case 17).
+- `TreeNodeCodec` app-level helper; `serve_get_object_by_hash_request`, fetch packs and `TMGetLedger` node lookups try memory, then headers, then the nodestore (Case 17).
 - `complete_ledgers` lowered with `pruned_to` (Case 18); prune not gated on operating mode (Case 19).
 - Lock-fairness audit of the read path (`nodes.get`, NodeObject cache, TreeNodeCache): no writer-preferring lock may block peer or consensus reads for longer than one prune batch (lesson L4).
 
@@ -664,8 +675,9 @@ Deliverables:
 - Installer: new installs default to `type = fjall`; existing configs with `type = NuDB` get a guided message.
 - Docs: `RUNNING.md`, `CONFIGURATION.md`, `SYNCING.md`, `README.md` updated.
 
-Tests: end-to-end migration test (NuDB fixture → snapshot → fjall → node starts,
-claims, prunes); installer dry-run tests.
+Tests: an end-to-end migration test (a NuDB fixture is exported to a snapshot
+and loaded into fjall, then the node starts, claims and prunes); installer
+dry-run tests.
 Exit: the testnet node is migrated via snapshot and stays in sync for 24 h.
 
 ### Stage 7: removal of NuDB, RocksDB and the rotation machinery
@@ -700,12 +712,14 @@ type = fjall
 path = /var/lib/quaxar/db/fjall
 online_delete = 512       # keep at least this many ledgers
 advisory_delete = 0       # can_delete caps K when 1
-prune_mode = on           # on | dry_run
-prune_batch = 10000       # notebook rows per prune batch
-verify_interval = 3600    # seconds between sampled verifies
 reserve_mb = 1024         # disk ballast for Case 10
-compaction_base_mb = 4096 # first compaction level of `nodes`: ≈ live ÷ 2 (§10); 256 for full history
+compaction_base_mb = 2048 # first compaction level of `nodes`: ≈ live ÷ 4 (§10); 256 for full history
 ```
+
+The plan also had `prune_mode`, `prune_batch` and `verify_interval`. They
+became fixed internals, and `config_check` now warns that they are ignored.
+The current keys and defaults are in
+[CONFIGURATION.md](../CONFIGURATION.md#sizing-compaction_base_mb).
 
 ## 9. Removal inventory (Stage 7)
 
@@ -725,12 +739,12 @@ Measured on `b8d3e196`.
 
 Native toolchain after removal (verified with `cargo tree -i` on `b8d3e196`):
 
-- **Removed:** `bindgen` and `clang-sys` (pulled only by `librocksdb-sys`), the C++ RocksDB build and the `librocksdb-dev` package. libclang is no longer required.
-- **Still needed:**
+- Removed: `bindgen` and `clang-sys` (pulled only by `librocksdb-sys`), the C++ RocksDB build and the `librocksdb-dev` package. libclang is no longer required.
+- Still needed:
   - A plain C compiler (`cc`, gcc or clang) for `secp256k1-sys`, `libsqlite3-sys`, `tikv-jemalloc-sys` and `openssl-sys`.
   - `cmake`, for `aws-lc-sys` (via rustls).
   - Removing those is out of scope.
-- **Dockerfile:** uses clang only as the mold linker driver (`RUSTFLAGS -C linker=clang`). Stage 7 switches it to `cc`, or keeps clang deliberately as a linker choice, not a build requirement.
+- The Dockerfile uses clang only as the mold linker driver (`RUSTFLAGS -C linker=clang`). Stage 7 switches it to `cc`, or keeps clang deliberately as a linker choice, not a build requirement.
 
 ## 10. Sizing (testnet, measured 2026-10-07)
 
@@ -743,8 +757,8 @@ Native toolchain after removal (verified with `cargo tree -i` on `b8d3e196`):
 | Expected disk | ≈ 4.3 GB + LSM slack (10–20%) ≈ 5 GB, flat |
 | Current NuDB (rotation stalled since Oct 2) | 26.5 GB and growing ~3.6 GB/day |
 
-LSM write amplification (typically 10–20× for leveled compaction) has **not
-been measured** for random 32-byte keys on our host; Stage 0/5 measure it.
+LSM write amplification (typically 10–20× for leveled compaction) has not
+been measured for random 32-byte keys on our host. Stages 0 and 5 measure it.
 
 ### Compaction level sizing
 
@@ -767,18 +781,18 @@ With fjall's default `B = 256 MiB` the targets are 0.26 / 2.6 / 26 GB. A
 testnet store (`D ≈ 4.6 GB`) sits just above the 2.6 GB boundary: peak 1.56×
 (measured 1.54×, tables 7.1 GiB, falling to 5.9 GiB after a merge). With
 `B = 64 MiB` (targets 0.64 / 6.4 / 64 GB) the same store peaks at ≈ 1.14×
-(~5.2 GB), for one extra level of write amplification (~10× → ~13×, well
-under 1 MB/s). A mainnet-sized store (`D ≈ 15–25 GB`) is best at the
+(~5.2 GB), for one extra level of write amplification (from ~10× to ~13×,
+well under 1 MB/s). A mainnet-sized store (`D ≈ 15–25 GB`) is best at the
 default (1.10–1.17×); 64 would give 1.26–1.43×.
 
 Rejected alternatives:
 
-- **KV separation.** Blob files are reclaimed only when every table that
+- KV separation. Blob files are reclaimed only when every table that
   references them is compacted together; with uniformly random keys each
   blob file is referenced across the whole key range, so space would almost
   never be reclaimed. Values (~505 B) are also below the 1 KiB separation
   threshold.
-- **Larger level ratio.** Lowers average amplification but makes each merge
+- A larger level ratio. It lowers average amplification but makes each merge
   into the last level rewrite ~50× its input.
 
 Bloom filters, 4 KiB blocks, LZ4 on deep levels and the 64 MiB memtable stay at
@@ -818,8 +832,8 @@ boundary:
 
 | base ÷ live | Disk over time | Worst L0 | Writes |
 |---|---|---|---|
-| 1/125 | — | 30 | halted |
-| 1/31 | grows (833 → 1,159 MB) | 26 | near throttle |
+| 1/125 | n/a | 30 | halted |
+| 1/31 | grows (833 to 1,159 MB) | 26 | near throttle |
 | 1/4 | flat (265–456 MB) | 7 | fine |
 | ≈ 1 | flat (315–488 MB) | 5 | fine |
 
@@ -838,10 +852,10 @@ only from canonical level 3, but the levelled strategy wrote these tables at
 canonical L1–L2. Each table therefore had one unpinned 11–20 MB index and a
 2–6 MB filter, about 230 MB in all against a 256 MB block cache. Profiled on
 the validator: the claim thread spent 85% of its time in `load_block`
-(`volatile::Iter` → `pread`), the claim cursor stalled for 90 minutes, and
+(`volatile::Iter` calling `pread`), the claim cursor stalled for 90 minutes, and
 the host ran at 4% idle. The node dropped from `full` about once a minute.
-Raising `cache_mb` to 1024 made the claim catch up (108052192 → 108053487
-within five minutes of the restart), and the host returned to about 90%
+Raising `cache_mb` to 1024 made the claim catch up (from 108052192 to
+108053487 within five minutes of the restart), and the host returned to about 90%
 idle. After that, every ledger was signed with no demotions. The node
 keyspace now partitions index and filter blocks at every level and pins only
 their top-level blocks (RocksDB's partitioned index/filters with
@@ -853,6 +867,12 @@ A level-sizing patch (targets derived from the bottom level, as in RocksDB's
 base by hand. It was not adopted because lsm-tree's `CompactionStrategy`
 takes types it does not export, so it needs a fork of lsm-tree.
 
+Later change (2026-11-26, #174, `d5a22b7a`): node deletes became weak
+tombstones and nodes became write-once. The default base dropped from 4096 to
+2048 and the rule became `compaction_base_mb ≈ live ÷ 4`, rounded up to a
+power of two. [CONFIGURATION.md](../CONFIGURATION.md#sizing-compaction_base_mb)
+has the current guidance.
+
 ## 11. Lessons from Xahau PR #728
 
 Source: <https://github.com/Xahau/xahaud/pull/728> (open), the discussion
@@ -860,7 +880,7 @@ between shortthefomo and sublimator, sublimator's design gist
 (<https://gist.github.com/sublimator/6da8c771c99e1a2446bb6b70aab571c2>), and the
 rippled port XRPLF/rippled #6549 (open). Xahau's `RWDB` is an in-memory
 `std::map` backend, not an LSM tree. PR #728 runs it as a null node store, in
-which the in-memory `Ledger → SHAMap → node` pointer graph is the store and
+which the in-memory pointer graph (Ledger to SHAMap to node) is the store and
 `shared_ptr` refcounts do the garbage collection.
 
 | # | Their finding | What we adopt |
@@ -890,67 +910,63 @@ Case 17 and the FBC rules unchanged.
 
 ### Improvements
 
-- **Disk stays flat at one window.** Only nodes some retained ledger needs are
+- Disk stays flat at one window. Only nodes some retained ledger needs are
   kept, and dead nodes are deleted continuously in bounded batches. There is
   no second generation and no growth between rotations, so the store holds
   `online_delete` ledgers rather than one to two intervals of them.
-- **No full-state copy.** Pruning never copies the live state tree. Work per
-  ledger is proportional to what the ledger changed (hundreds of nodes), not
-  to the size of the state.
-- **No stall-prone maintenance step.** There is no rotation that must wait for
-  a health gate, so pruning cannot fall indefinitely behind during catch-up
-  (Case 19). Pruning runs on its own low-priority thread and never blocks the
-  ledger publish path.
-- **Exact advertised history.** `complete_ledgers` and the relational
-  history are lowered in the same step that advances the prune cursor, so the
-  node never advertises a ledger whose nodes may be gone (Case 18).
-- **Peers served from memory first.** Node requests are answered from the
-  TreeNodeCache before the store, so hot requests skip disk and a node stays
-  servable while any live ledger holds it (Case 17).
-- **Self-checking.** A periodic verify confirms recently added nodes and every
-  shared-state node are present; a miss halts pruning and is visible in
-  `server_info` and `get_counts`.
-- **Crash safe by construction.** Every claim is one atomic batch followed by
-  a durable flush, prune resumes from `meta.pruned_to`, and restart replay of
-  an already-claimed ledger is a no-op.
-- **Pure Rust build.** No C/C++ storage dependency: no `librocksdb-sys`,
-  `bindgen`, `clang-sys` or clang toolchain, and the workspace builds with
-  `CC=cc CXX=c++`.
-- **Operable.** Pruned metrics in `server_info`/`get_counts`, `db-stats` for
+- Pruning never copies the live state tree. Work per ledger is proportional to
+  what the ledger changed (hundreds of nodes), not to the size of the state.
+- There is no rotation that must wait for a health gate, so pruning cannot
+  fall indefinitely behind during catch-up (Case 19). Pruning runs on its own
+  low-priority thread and never blocks the ledger publish path.
+- `complete_ledgers` and the relational history are lowered in the same step
+  that advances the prune cursor, so the node never advertises a ledger whose
+  nodes may be gone (Case 18).
+- Node requests are answered from the TreeNodeCache before the store, so hot
+  requests skip disk and a node stays servable while any live ledger holds it
+  (Case 17).
+- A periodic verify confirms recently added nodes and every shared-state node
+  are present; a miss halts pruning and is visible in `server_info` and
+  `get_counts`.
+- Every claim is one atomic batch followed by a durable flush, prune resumes
+  from `meta.pruned_to`, and restart replay of an already-claimed ledger is a
+  no-op.
+- The build is pure Rust, with no C/C++ storage dependency: no
+  `librocksdb-sys`, `bindgen`, `clang-sys` or clang toolchain, and the
+  workspace builds with `CC=cc CXX=c++`.
+- Operators get pruned metrics in `server_info`/`get_counts`, `db-stats` for
   the store size, a `dry_run` prune mode, a disk-full ballast (`reserve_mb`),
   and snapshot export/load with anchor adoption.
 
 ### Trade-offs and drawbacks
 
-- **LSM cost.** fjall is an LSM engine: writes go through a journal and
-  background compaction, so write amplification is higher than an
-  append-only hash store, and per-key deletes leave tombstones until
-  compaction removes them. Disk needs headroom for compaction (the ballast
-  exists for this) and the deleted space is reclaimed with a delay: the store
-  saw-tooths by up to one penultimate level. Tombstones drain only if
-  `compaction_base_mb` is sized from the live data (§10 correction); an
-  undersized base lets them accumulate until compaction stalls writes.
-- **Index overhead.** The notebook and counts keyspaces add a small amount of
-  disk and a few reads and writes per changed node on every claim.
-- **More moving parts.** Correctness depends on an exact claim delta and on
-  the rules in section 5. These are covered by the property test against
-  `ModelStore`, crash tests, restart/resurrection regressions and the
-  runtime verify, but the design is more involved than dropping a whole
-  database generation.
-- **Sync leftovers are not yet reclaimed.** Nodes stored during the initial
-  sync that are not in the anchor ledger's tree, and the anchor ledger's own
+- fjall is an LSM engine: writes go through a journal and background
+  compaction, so write amplification is higher than an append-only hash store,
+  and per-key deletes leave tombstones until compaction removes them. Disk
+  needs headroom for compaction (the ballast exists for this) and the deleted
+  space is reclaimed with a delay: the store saw-tooths by up to one
+  penultimate level. Tombstones drain only if `compaction_base_mb` is sized
+  from the live data (§10 correction); an undersized base lets them accumulate
+  until compaction stalls writes.
+- The notebook and counts keyspaces add a small amount of disk and a few reads
+  and writes per changed node on every claim.
+- Correctness depends on an exact claim delta and on the rules in section 5.
+  These are covered by the property test against `ModelStore`, crash tests,
+  restart/resurrection regressions and the runtime verify, but the design is
+  more involved than dropping a whole database generation.
+- Sync leftovers are not yet reclaimed. Nodes stored during the initial sync
+  that are not in the anchor ledger's tree, and the anchor ledger's own
   transaction-tree nodes, are never claimed and so are never pruned. The
-  amount is bounded by one sync, but a one-time reconciler at startup is
-  still needed.
-- **Verify is sampled.** The periodic verify checks the nodes each claim adds
-  and every node with a count row, not every node of every retained ledger.
-  It catches the failure modes seen so far but is not a full proof.
-- **Halt is manual to clear.** After a verify failure pruning stays halted
-  until the node is restarted, so disk grows until an operator investigates.
-- **Format and engine.** The on-disk format is fjall-specific and not
-  interchangeable with other node stores; moving a node between formats needs
-  a resync or a snapshot export and load. fjall is younger and less
-  battle-tested than long-standing storage engines.
-- **Snapshot load needs an empty store.** Loading a snapshot into a store that
-  already has claimed history is refused rather than merged.
-
+  amount is bounded by one sync, but a one-time reconciler at startup is still
+  needed.
+- The periodic verify checks the nodes each claim adds and every node with a
+  count row, not every node of every retained ledger. It catches the failure
+  modes seen so far but is not a full proof.
+- After a verify failure pruning stays halted until the node is restarted, so
+  disk grows until an operator investigates.
+- The on-disk format is fjall-specific and not interchangeable with other node
+  stores; moving a node between formats needs a resync or a snapshot export
+  and load. fjall is younger and less battle-tested than long-standing storage
+  engines.
+- Loading a snapshot into a store that already has claimed history is refused
+  rather than merged.

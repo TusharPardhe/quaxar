@@ -11,5 +11,5 @@
 - [ ] CI correctness lint passes
 - [ ] Manual testing done (if applicable)
 
-## Related Issues
+## Related issues
 Closes #

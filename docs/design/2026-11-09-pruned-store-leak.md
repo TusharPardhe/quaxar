@@ -7,7 +7,9 @@ store grew by about 1.4 GB a day while the retained window stayed at 512
 ledgers. The Nov 6 store rebuild did not stop it, because it copied every
 key.
 
-## Measurements (read-only census of a hard-linked snapshot, 2026-11-09 05:00 UTC)
+## Measurements
+
+I ran a read-only census of a hard-linked snapshot at 2026-11-09 05:00 UTC.
 
 | | Entries |
 |---|---|
@@ -15,8 +17,8 @@ key.
 | Current claimed state tree (full walk) | 28.7M (8.46M inner, 20.26M leaves), 0 missing |
 | Dead-pending in the window (count-0 rows) | 1.40M |
 | Owned (transaction-tree) records of window ledgers | 0.12M |
-| **Expected** | **≈ 30.3M** |
-| **Unreachable and untracked** | **≈ 44M (59%)** |
+| Expected | ≈ 30.3M |
+| Unreachable and untracked | ≈ 44M (59%) |
 
 - Window bookkeeping: only 444 of the 513 window sequences had owned records,
   so 69 validated ledgers (13%) were never claimed, in 57 gaps of 1-4.
@@ -48,9 +50,9 @@ databases on `online_delete`.
 
 ## Fix
 
-- **Claim every validated ledger in order.** `PendingClaims` is a FIFO of up
+- Claim every validated ledger in order. `PendingClaims` is a FIFO of up
   to 32 ledgers (about two minutes). Only a full queue drops the oldest.
-- **Track fresh writes.** Once the store is anchored, the fjall backend
+- Track fresh writes. Once the store is anchored, the fjall backend
   records each node that `store` / `store_batch_result` inserts while it is
   absent (`contains_key` before the insert). At each claim, under the writer
   lock and before the claim, `PrunedStore::claim` notes these as unclaimed
@@ -58,7 +60,8 @@ databases on `online_delete`.
   `owned`). The orphan sweep retires the rest after `online_delete` ledgers,
   and prune deletes them `online_delete` ledgers later.
 
-**IMPORTANT, safety:** marking a live node unclaimed would get it deleted.
+Safety: marking a live node unclaimed would get it deleted. These cases keep
+that from happening.
 
 | Case | Why it is safe |
 |---|---|
@@ -78,20 +81,20 @@ Each restart leaked the ~100k-170k nodes on the in-memory unclaimed list
 (about 50 MB). The list is now also kept in an `unclaimed` keyspace
 (`hash -> first_seen_seq`, `u32` LE):
 
-- **Memory stays the working copy.** Claims, the orphan sweep and prune read
+- Memory stays the working copy. Claims, the orphan sweep and prune read
   only the in-memory map. The keyspace is read once, in `IndexWriter::open`,
   before anything can claim, sweep or prune.
-- **Changes land in the batch that causes them.** Every change goes through
+- Changes land in the batch that causes them. Every change goes through
   `pin_unclaimed` / `unpin_unclaimed`, which mark the hash dirty. The claim,
   orphan-sweep, prune and anchor batches write the dirty hashes whose wanted
   state differs from the last written state. A node pinned and adopted
   between two batches writes nothing, so a claim writes only the nodes it
   leaves unclaimed. A failed batch keeps the hashes dirty for the next one.
-- **Cap.** Fresh-write tracking stops adding entries at 2M (mainnet runs at
+- Fresh-write tracking stops adding entries at 2M (mainnet runs at
   100k-170k). Pins of dead nodes that an in-flight ledger needs are never
   capped.
 
-**IMPORTANT, safety:** a wrongly loaded row makes the orphan sweep retire a
+Safety: a wrongly loaded row makes the orphan sweep retire a
 live node. Counts cannot tell "claimed once" from "never claimed" (both have
 no row), so a row is trusted only when nothing can have adopted its node
 behind the keyspace's back:
@@ -136,7 +139,8 @@ fails without the `unclaimed_seq` check. Also
 The ~44M nodes already leaked are not tracked and stay in the store. Removing
 them needs an offline copy of only the window's reachable nodes, or a resync.
 
-**Done 2026-11-25** with `fjall-rebuild --reachable` (docs/RUNNING.md): 45.8M
+Done on 2026-11-25 with `fjall-rebuild --reachable`
+([RUNNING.md](../RUNNING.md#dropping-untracked-nodes---reachable)): 45.8M
 untracked nodes (26.0 GB) dropped, 30.4M kept; `fjall_live_mb` went from
 21,130 to 6,105. The walk found every state and transaction tree of the 513
 retained ledgers complete, but 168 of them had no ledger header object in the

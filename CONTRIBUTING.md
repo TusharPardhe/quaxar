@@ -54,10 +54,13 @@ Lint locally with:
 just clippy                # cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-CI is less strict: it runs `cargo check --workspace`, `cargo fmt --all -- --check`,
-`cargo clippy --workspace --lib --bins -- -D clippy::correctness`, and tests for
-`protocol`, `consensus`, `quaxar-main`, `nodestore`, `shamap`, `ledger` and
-`overlay` (`.github/workflows/ci.yml`).
+CI is less strict (`.github/workflows/ci.yml`). It runs:
+
+- `cargo check --workspace`
+- `cargo fmt --all -- --check`
+- `cargo clippy --workspace --lib --bins -- -D clippy::correctness -A clippy::all`
+- tests for `protocol`, `consensus`, `quaxar-main`, `nodestore`, `shamap`,
+  `ledger` and `overlay`
 
 ## Commit messages
 

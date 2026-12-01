@@ -3,7 +3,7 @@
 Status: implemented on branch `perf/trusted-baseline-restart` (not merged).
 Results: see section 9.
 
-## 1. Problem
+## 1. Problem: a hot restart re-walks the whole state tree
 
 On a hot restart (existing fjall store) quaxar walks the whole testnet state
 tree before it can reach `full`. Measured on testnet (2026-10-10/11, six
@@ -19,9 +19,9 @@ restarts, `~/hot-restart/probe-*.jsonl` on the server):
 
 The work is redundant. The pruned store already guarantees that the last
 claimed ledger's tree is complete on disk, but acquisition cannot use that
-fact: "hash present in the store" does not imply "subtree complete" (nodes
-from interrupted acquisitions and consensus builds are written top-down and
-may be orphans with missing children), so every restart re-proves the tree
+fact. A hash present in the store does not mean its subtree is complete:
+interrupted acquisitions and consensus builds write nodes top-down, so some
+are orphans with missing children. Every restart therefore re-proves the tree
 node by node and keeps it resident while it does.
 
 ## 2. Research basis
@@ -49,8 +49,8 @@ snapshot (1, 2) and reconcile the network's ledgers against it (3).
 
 From `xrpld/nodestore/src/pruned` and `xrpld/app/src/shamap/pruned_driver.rs`:
 
-- `claim(L)` diffs L against the previous claimed root, **restores every node
-  of L missing from the store** (`restore_missing`, design rule R3), applies
+- `claim(L)` diffs L against the previous claimed root, restores every node
+  of L missing from the store (`restore_missing`, design rule R3), applies
   counts and records `claimed_seq`/`claimed_state_root` in one batch, and
   persists with `SyncAll`. The anchor (first claim on a fresh store) is the
   first validated ledger of a completed sync.
@@ -60,7 +60,7 @@ From `xrpld/nodestore/src/pruned` and `xrpld/app/src/shamap/pruned_driver.rs`:
 - A node's ancestors change whenever it changes, so `died(ancestor) ≤
   died(descendant)`; a present live node therefore has a present subtree.
 
-**Invariant B.** At process start, every node reachable from
+Invariant B: at process start, every node reachable from
 `claimed_state_root` is in the store. Nodes of that tree die only when newer
 ledgers are claimed and are deleted no earlier than `online_delete` (512)
 ledgers after that.
@@ -120,21 +120,22 @@ startup ── read claimed (seq, root) ── install TrustedBaseline
  retire when: node is Full, or validated > baseline_seq + 256
 ```
 
-- **Position-aligned comparison.** Equal hash ⇒ identical content-addressed
-  subtree. Comparing at the same position needs only the baseline nodes on
+- Comparison is position-aligned. An equal hash means an identical
+  content-addressed subtree. Comparing at the same position needs only the baseline nodes on
   paths where T diverges, which is the Dynamo cost bound. Baseline inner
   nodes are loaded synchronously from the store and memoized by position;
   the memo is bounded and released at retirement.
-- **Safety margin.** Retirement at `baseline_seq + 256` keeps all use inside
+- Retirement at `baseline_seq + 256` keeps all use inside
   half of the 512-ledger prune window, so no baseline node can be deleted
   while trusted (invariant B). Startup briefly reports `tracking` from the
   stub ledger, so only `full` (not `tracking`) retires on catch-up.
-- **Scope.** State tree only; transaction trees are per-ledger and share
-  nothing with the baseline. Consensus-neutral: only which local reads are
-  skipped changes, never ledger contents or hashes.
-- **Effect on RAM.** Skipped subtrees are never loaded, so the ≈30 M-node
-  resident tree during catch-up is replaced by the diverging paths only.
-- **Kill switch.** `QUAXAR_TRUSTED_RESTART=0` disables installation.
+- The baseline covers the state tree only. Transaction trees are per-ledger
+  and share nothing with the baseline.
+- Consensus is unaffected. The change only decides which local reads are
+  skipped, never ledger contents or hashes.
+- Skipped subtrees are never loaded, so during catch-up only the diverging
+  paths are resident instead of the ≈30 M-node tree.
+- `QUAXAR_TRUSTED_RESTART=0` disables installation.
 
 ### Code changes
 
@@ -180,11 +181,11 @@ Probe every 5 s; raw data in `~/hot-restart/` on the server.
 
 | run | outage | time to `full` | NodeStore reads | NodeStore writes | peak jemalloc resident | peak tracked tree nodes |
 |---|---|---|---|---|---|---|
-| control, main `d223b8f9` | ~10 s | **504 s** | 26.2 M (to full) | 4.3 M | **13.9 GiB** | ≈ 30 M |
+| control, main `d223b8f9` | ~10 s | 504 s | 26.2 M (to full) | 4.3 M | 13.9 GiB | ≈ 30 M |
 | v1 `488909b0`, retire at Full | ~14 s | 15 s | 0.73 M (at 30 s) | – | 1.39 GiB | 0.86 M |
 | v1 `488909b0`, retire at Full | 5 min | 10 s | 8.8 M (backfill, 150 s) | 1.4 M | 5.9 GiB | 9.7 M |
-| v2 `b9507931`, retire by age | 5 min | **15 s** | 36 k (240 s) | 0.21 M | **0.67 GiB** | 73 k |
-| v2 `b9507931`, retire by age | ~10 s | **10 s** | 33 k (180 s) | 0.06 M | **0.62 GiB** | 45 k |
+| v2 `b9507931`, retire by age | 5 min | 15 s | 36 k (240 s) | 0.21 M | 0.67 GiB | 73 k |
+| v2 `b9507931`, retire by age | ~10 s | 10 s | 33 k (180 s) | 0.06 M | 0.62 GiB | 45 k |
 
 Baseline counters (v1, 5-minute outage, first 9 s): 410,790 subtrees skipped
 for 3,596 baseline node loads, no load misses.
@@ -192,8 +193,8 @@ for 3,596 baseline node loads, no load misses.
 Takeaways:
 
 - Restart time drops from ~8.5 min to 10–15 s (≈ 35–50×), and NodeStore
-  reads by ~3 orders of magnitude, matching the Dynamo bound: cost follows
-  the change since the baseline, not the state size.
+  reads drop by ~3 orders of magnitude. This matches the Dynamo bound: cost
+  follows the change since the baseline, not the state size.
 - Peak resident memory during catch-up drops from 13.9 GiB to < 0.7 GiB.
 - v1 showed that history backfill of the restart gap also needs the baseline:
   retiring at Full let backfill rebuild 9.7 M resident nodes. v2 keeps it
@@ -218,8 +219,9 @@ from the node store). Tracked separately.
 
 ## 10. Next steps
 
-1. Done: children-first release during acquisition (cold sync peak 13.3 →
-   6.5 GiB) and cache sizing from a measured miss-ratio curve (RSS at 25 min
-   1.91 → 1.08 GiB). See `2026-10-11-sync-and-cache-memory.md`.
+1. Done: children-first release during acquisition (cold sync peak from 13.3
+   to 6.5 GiB) and cache sizing from a measured miss-ratio curve (RSS at
+   25 min from 1.91 to 1.08 GiB). See
+   [2026-10-11-sync-and-cache-memory.md](2026-10-11-sync-and-cache-memory.md).
 2. Node-store fallback for `get_ledger_by_hash` / `by_seq` (section 9 gap).
 3. Resident-tree creep after `full`, then a 24 h soak.

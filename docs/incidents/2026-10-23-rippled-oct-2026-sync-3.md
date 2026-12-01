@@ -1,9 +1,10 @@
-# rippled develop sync — October 2026 (part 3)
+# rippled develop sync, October 2026 (part 3)
 
-**Date:** 2026-10-23
-**Branch:** `sync/rippled-oct-2026-part3`
-**Upstream range:** `XRPLF/rippled` `develop` `4087861411..1f46f75318` (19 commits after
-part 2), plus an audit of 2026-10-01..10-16 for items earlier syncs missed.
+- Date: 2026-10-23
+- Branch: `sync/rippled-oct-2026-part3`
+- Upstream range: `XRPLF/rippled` `develop` `4087861411..1f46f75318` (19 commits after
+  [part 2](2026-10-16-rippled-oct-2026-sync-2.md)), plus an audit of 2026-10-01..10-16
+  for items earlier syncs missed
 
 ## Ported
 
@@ -13,7 +14,7 @@ part 2), plus an audit of 2026-10-01..10-16 for items earlier syncs missed.
 | #8527 `4c39b05f94` | Reject vault and lending amounts out of range for the asset | fixCleanup3_5_0 | Missed by part 2. Adds `Asset::is_representable` / `Asset::round_trips`. VaultCreate preflight `temMALFORMED`, VaultSet preclaim `tecPRECISION_LOSS`, LoanBrokerSet and LoanSet preclaim `tecPRECISION_LOSS`; out of range before the fix throws (`tefEXCEPTION`), as in rippled. |
 | (pre-existing gap) | LoanSet preclaim value-field check | ungated | quaxar's LoanSet preclaim had no `STAmount{asset, v} != v` loop over PrincipalRequested, LoanOriginationFee, LoanServiceFee, LatePaymentFee, ClosePaymentFee. Added with #8527. |
 | #8475 `dc64a8daac` | IOU rounding in the Clawback invariant | MPTokensV2 (rejects only) | Compares `after` with the rounded `before - claw`. |
-| #8215 `bfbb440fc2` (TER part) | `temTEMP_DISABLED` → `tefTEMP_DISABLED`, new `tefEXCEEDS_LIMIT` | catalog | Appended at the end of their enums, so no existing code shifts. The SmartEscrow transactor work is not ported (`Supported::No`). |
+| #8215 `bfbb440fc2` (TER part) | `temTEMP_DISABLED` renamed to `tefTEMP_DISABLED`, new `tefEXCEEDS_LIMIT` | catalog | Appended at the end of their enums, so no existing code shifts. The SmartEscrow transactor work is not ported (`Supported::No`). |
 | #8478 `12cb3932f3` | Vault share freeze at MPT strand endpoints | MPT strands (MPTokensV2) | `is_vault_pseudo_account_frozen` now matches rippled: gated on SingleAssetVault (quaxar used fixCleanup3_2_0) and with the issuer `sfVaultID` fallback for shares without `sfReferenceHolding` (missing before). |
 | #8468 `7354816f65` | Assorted MPT/DEX offer fixes 1 | MPTokensV2 | Issuer-first MPT book records the MPT as a seen direct asset; overflow while consuming an offer is `tecINTERNAL` (tryConsumeOffer). |
 | #7366 `025aa71930` | Retire fixFillOrKill | retired | Flow and OfferCreate FillOrKill checks are unconditional. Enabled on both networks. |

@@ -1,9 +1,9 @@
-# rippled develop sync — October 2026 (part 2)
+# rippled develop sync, October 2026 (part 2)
 
-**Date:** 2026-10-16
-**Branch:** `fix/app-integration-tests`
-**Upstream range:** `XRPLF/rippled` `develop` `ede8af8191..4087861411` (35 commits after the
-previous sync, `2026-10-09-rippled-oct-2026-sync.md`).
+- Date: 2026-10-16
+- Branch: `fix/app-integration-tests`
+- Upstream range: `XRPLF/rippled` `develop` `ede8af8191..4087861411` (35 commits after the
+  previous sync, [2026-10-09-rippled-oct-2026-sync.md](2026-10-09-rippled-oct-2026-sync.md))
 
 ## Ported
 
