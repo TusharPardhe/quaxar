@@ -2813,3 +2813,83 @@ fn redirect_reply_advertises_full_version_in_server_header() {
         format!("quaxar-{}", env!("CARGO_PKG_VERSION")).as_str()
     );
 }
+
+/// rippled signs the handshake with `Application::nodeIdentity`; a configured
+/// identity must be the key this overlay advertises.
+#[test]
+fn configured_node_identity_is_the_handshake_key() {
+    let secret = SecretKey::from_bytes([7u8; 32]);
+    let public = derive_public_key(KeyType::Secp256k1, &secret).expect("public key");
+    let overlay = OverlayImpl::new(
+        Setup {
+            node_identity: Some((public, secret)),
+            ..test_setup()
+        },
+        Arc::new(TestHandoff),
+    )
+    .expect("overlay");
+    assert_eq!(overlay.identity.public_key(), public);
+}
+
+#[test]
+fn cluster_report_times_use_rippled_net_clock() {
+    let net = 800_000_000_u32;
+    assert_eq!(
+        super::net_clock_seconds(super::cluster_report_time(net)),
+        net
+    );
+    assert_eq!(
+        super::cluster_report_time(0),
+        SystemTime::UNIX_EPOCH + Duration::from_secs(946_684_800),
+        "NetClock's epoch is 2000-01-01"
+    );
+}
+
+/// rippled `NetworkOPsImp::processClusterTimer`.
+#[test]
+fn cluster_timer_records_own_report_like_rippled() {
+    let overlay = OverlayImpl::new(test_setup(), Arc::new(TestHandoff)).expect("overlay");
+    assert!(!overlay.process_cluster_timer(), "no cluster configured");
+
+    let member = derive_public_key(KeyType::Secp256k1, &SecretKey::from_bytes([9u8; 32]))
+        .expect("public key");
+    overlay
+        .cluster()
+        .update(member, "peer", 0, SystemTime::UNIX_EPOCH);
+    overlay.set_local_load_fee_provider(|| 512);
+    overlay.set_validated_ledger_status_provider(|| Some((100, Duration::from_secs(10))));
+
+    assert!(overlay.process_cluster_timer());
+    let own = overlay.identity.public_key();
+    let mut own_fee = None;
+    overlay.cluster().for_each(|node| {
+        if node.identity() == own {
+            own_fee = Some(node.load_fee());
+        }
+    });
+    assert_eq!(
+        own_fee,
+        Some(512),
+        "local fee while the validated ledger is fresh"
+    );
+
+    let stale = OverlayImpl::new(test_setup(), Arc::new(TestHandoff)).expect("overlay");
+    stale
+        .cluster()
+        .update(member, "peer", 0, SystemTime::UNIX_EPOCH);
+    stale.set_local_load_fee_provider(|| 512);
+    stale.set_validated_ledger_status_provider(|| Some((100, Duration::from_secs(5 * 60))));
+    assert!(stale.process_cluster_timer());
+    let own = stale.identity.public_key();
+    let mut own_fee = None;
+    stale.cluster().for_each(|node| {
+        if node.identity() == own {
+            own_fee = Some(node.load_fee());
+        }
+    });
+    assert_eq!(
+        own_fee,
+        Some(0),
+        "0 once the validated ledger is over 4 minutes old"
+    );
+}

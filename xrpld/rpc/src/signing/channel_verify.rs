@@ -90,6 +90,9 @@ pub fn do_channel_verify(params: &JsonValue) -> JsonValue {
             return missing_field_error(field);
         }
     }
+    // rippled `doChannelVerify`: `context.loadType = kFeeHeavyBurdenRpc`
+    // once the required fields are present.
+    crate::state::request_load::set_load_type(crate::state::context::RpcLoadType::HeavyBurden);
 
     let public_key_text = match parse_required_field(params, "public_key") {
         Ok(text) => text,

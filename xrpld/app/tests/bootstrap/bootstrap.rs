@@ -1919,3 +1919,38 @@ protocol = http
     .expect_err("multi-line validation seed must not be silently ignored");
     assert!(error.contains("[validation_seed]"));
 }
+
+/// rippled `Application::setup` calls `NetworkOPs::setStandAlone`, which sets
+/// the operating mode to FULL. `build_bootstrap_root` (the path `main` uses)
+/// left a standalone node "disconnected".
+#[test]
+fn standalone_bootstrap_root_starts_in_full_mode() {
+    let temp = TempDir::new().expect("temp dir");
+    let database_path = temp.path().join("db");
+    fs::create_dir_all(&database_path).expect("database dir");
+    let config_path = temp.path().join("quaxar.cfg");
+    fs::write(
+        &config_path,
+        format!(
+            "[database_path]\n{}\n\n[node_db]\ntype = Memory\npath = {}\n",
+            database_path.display(),
+            database_path.join("nodes").display(),
+        ),
+    )
+    .expect("config file");
+    let config = load_basic_config_file(&config_path).expect("config should parse");
+    let bootstrap = build_bootstrap_root(
+        &config,
+        &AppBootstrapOptions {
+            config_path,
+            standalone: true,
+            start_type: StartUpType::Fresh,
+            ..AppBootstrapOptions::default()
+        },
+    )
+    .expect("bootstrap root should build");
+    assert_eq!(
+        bootstrap.root.network_ops_operating_mode(),
+        app::NetworkOpsOperatingMode::Full
+    );
+}

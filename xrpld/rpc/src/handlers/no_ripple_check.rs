@@ -518,6 +518,9 @@ pub fn do_no_ripple_check<S: NoRippleCheckSource>(
         },
     );
 
+    // rippled `doNoRippleCheck`: `context.loadType = kFeeMediumBurdenRpc` on
+    // success.
+    crate::state::request_load::set_load_type(crate::state::context::RpcLoadType::MediumBurden);
     // rippled NoRippleCheck.cpp adds `problems` and, when requested,
     // `transactions` to the lookupLedger result; there is no top-level
     // `account`.

@@ -28,6 +28,8 @@ use crate::status::{ServerStatusSource, invalid_protocol_response, status_page_r
 use crate::subscriptions::SubscriptionManager;
 use crate::transport::{RpcDispatcher, RpcReply, RpcRequest};
 use rpc::RpcRole;
+use rpc::resource::{Consumer, ResourceManager};
+use rpc::{RpcLaneWaitGuard, RpcLoadType, with_load_type_scope};
 
 /// Concurrent ledger-reading RPC handlers per listener (blocking pool).
 ///
@@ -80,6 +82,10 @@ const INLINE_METHODS: &[&str] = &["ping", "random"];
 /// (`BaseWSPeer::send`) instead of silently losing messages. This is the
 /// default; each port uses its configured `send_queue_limit`.
 pub const WS_SEND_QUEUE_LIMIT: usize = 100;
+
+/// rippled `rpc::tuning::kMaxRequestSize`: largest HTTP body or WebSocket
+/// message that is parsed.
+const MAX_REQUEST_SIZE: usize = rpc::state::tuning::Tuning::MAX_REQUEST_SIZE as usize;
 
 /// Upper bound on frames written per flush by the WebSocket writer.
 const WS_MAX_FRAMES_PER_FLUSH: usize = 64;
@@ -282,6 +288,22 @@ pub struct RpcServer<D> {
     auth: ServerAuth,
     config: RpcServerConfig,
     state: Arc<RpcServerState>,
+    /// rippled `ServerHandler::resourceManager_`, the application's
+    /// `resource::Manager` that every RPC request is charged to.
+    resource_manager: Arc<ResourceManager>,
+}
+
+/// Manager used by servers that are not given the application's manager
+/// (tests and the standalone listener binary). One per process, like the
+/// application-wide manager in rippled.
+fn default_resource_manager() -> Arc<ResourceManager> {
+    static DEFAULT: std::sync::LazyLock<Arc<ResourceManager>> = std::sync::LazyLock::new(|| {
+        Arc::new(rpc::resource::make_manager(
+            Arc::new(rpc::resource::NullCollector),
+            Arc::new(rpc::resource::NullJournal),
+        ))
+    });
+    Arc::clone(&DEFAULT)
 }
 
 pub struct RpcServerState {
@@ -318,6 +340,7 @@ where
             auth: ServerAuth::default(),
             config: RpcServerConfig::default(),
             state: Arc::new(RpcServerState::default()),
+            resource_manager: default_resource_manager(),
         }
     }
 
@@ -328,6 +351,7 @@ where
             auth,
             config: RpcServerConfig::default(),
             state: Arc::new(RpcServerState::default()),
+            resource_manager: default_resource_manager(),
         }
     }
 
@@ -338,6 +362,7 @@ where
             auth: ServerAuth::default(),
             config: RpcServerConfig::default(),
             state: Arc::new(RpcServerState::default()),
+            resource_manager: default_resource_manager(),
         }
     }
 
@@ -352,6 +377,7 @@ where
             auth,
             config: RpcServerConfig::default(),
             state: Arc::new(RpcServerState::default()),
+            resource_manager: default_resource_manager(),
         }
     }
 
@@ -385,6 +411,7 @@ where
                 ..RpcServerConfig::default()
             },
             state: Arc::new(RpcServerState::default()),
+            resource_manager: default_resource_manager(),
         }
     }
 
@@ -423,12 +450,27 @@ where
         self.subscriptions.clone()
     }
 
+    /// Charge requests to `manager`. The application passes its own manager
+    /// (rippled `app_.getResourceManager()`) so RPC and peer charges share
+    /// one table.
+    pub fn with_resource_manager(mut self, manager: Arc<ResourceManager>) -> Self {
+        self.resource_manager = manager;
+        self
+    }
+
+    pub fn resource_manager(&self) -> &Arc<ResourceManager> {
+        &self.resource_manager
+    }
+
+    /// Run one request on its handler lane. Returns the reply, the request
+    /// parameters and the load type the handler left (rippled
+    /// `context.loadType`), which the caller charges to the client.
     async fn dispatch_async(
         &self,
         method: String,
         params: JsonValue,
         metadata: RequestMetadata,
-    ) -> (RpcReply, JsonValue) {
+    ) -> (RpcReply, JsonValue, RpcLoadType) {
         // Do not share replies between identical requests. Some RPCs are
         // intentionally non-deterministic (for example, parameterless
         // wallet_propose), and others mutate server state. rippled dispatches
@@ -436,61 +478,49 @@ where
         // Request coalescing here replayed the first wallet response to every
         // concurrent caller and therefore produced duplicate account seeds.
 
-        // rippled: ALL requests are rejected with tooBusy when the server is
-        // overloaded AND the client is not unlimited (admin). This prevents
-        // DDoS from starving consensus. rippled checks:
-        // 1. consumer.disconnect() — per-IP budget exceeded → drop connection
-        // 2. getFeeTrack().isLoadedLocal() — global server load too high
-        // 3. isUnlimited(role) — admin/unlimited clients bypass
-        //
-        // We check: semaphore pool exhausted + server health failing.
-        // Admin requests still go through (matching rippled's isUnlimited).
-        if metadata.role != crate::RpcRole::Admin {
-            let saturated = self.state.p1_pool.available_permits() == 0
-                || self.state.p2_pool.available_permits() == 0;
-            if saturated
-                && let Some(status) = &self.config.status_source
-                && status.server_okay().is_err()
-            {
-                let reply = RpcReply::error(
-                    rpc::RpcErrorCode::TooBusy,
-                    "Server is too busy. Try again later.",
-                );
-                return (reply, params);
-            }
-        }
-
-        let permit = match method.as_str() {
-            "submit" | "fee" => self.state.p0_pool.acquire().await.unwrap(),
-            method if HEAVY_METHODS.contains(&method) => {
-                self.state.p2_pool.acquire().await.unwrap()
-            }
-            _ => self.state.p1_pool.acquire().await.unwrap(),
+        // There is no lane-saturation tooBusy gate here: rippled
+        // `ServerHandler` has none. Overload is answered by `fill_handler`
+        // (rpcTOO_BUSY when more than 500 `JtClient` jobs, including the
+        // requests counted below, are waiting) and by the client's resource
+        // consumer.
+        let lane = match method.as_str() {
+            "submit" | "fee" => &self.state.p0_pool,
+            method if HEAVY_METHODS.contains(&method) => &self.state.p2_pool,
+            _ => &self.state.p1_pool,
         };
+        // Counted as a waiting `JtClient` job until the lane is free; the
+        // guard is dropped with the future if the client goes away.
+        let waiting = RpcLaneWaitGuard::new();
+        let permit = lane.acquire().await.unwrap();
+        drop(waiting);
 
         // Constant-time handlers with no ledger, NodeStore, or lock-heavy
         // work run inline: the blocking-pool hand-off (two thread wake-ups)
         // would otherwise dominate their latency.
         if INLINE_METHODS.contains(&method.as_str()) {
-            let reply = self.dispatcher.dispatch(RpcRequest {
-                method: &method,
-                params: &params,
-                metadata: &metadata,
-                session: None,
+            let (reply, load_type) = with_load_type_scope(|| {
+                self.dispatcher.dispatch(RpcRequest {
+                    method: &method,
+                    params: &params,
+                    metadata: &metadata,
+                    session: None,
+                })
             });
             drop(permit);
-            return (reply, params);
+            return (reply, params, load_type);
         }
 
         let dispatcher = self.dispatcher.clone();
         let result = tokio::task::spawn_blocking(move || {
-            let reply = dispatcher.dispatch(RpcRequest {
-                method: &method,
-                params: &params,
-                metadata: &metadata,
-                session: None,
+            let (reply, load_type) = with_load_type_scope(|| {
+                dispatcher.dispatch(RpcRequest {
+                    method: &method,
+                    params: &params,
+                    metadata: &metadata,
+                    session: None,
+                })
             });
-            (reply, params)
+            (reply, params, load_type)
         })
         .await
         .expect("dispatcher::dispatch panicked");
@@ -498,6 +528,47 @@ where
         drop(permit);
 
         result
+    }
+
+    /// rippled `requestInboundEndpoint` (src/xrpld/rpc/detail/Role.cpp):
+    /// unlimited roles get `newUnlimitedEndpoint(remote)`, others
+    /// `newInboundEndpoint(remote, role == PROXY, forwardedFor)`.
+    fn request_consumer(&self, metadata: &RequestMetadata) -> Consumer {
+        if rpc::is_unlimited(metadata.role) {
+            self.resource_manager
+                .new_unlimited_endpoint(metadata.remote_addr)
+        } else {
+            self.resource_manager.new_inbound_endpoint_with_proxy(
+                metadata.remote_addr,
+                metadata.role == RpcRole::Proxy,
+                &metadata.forwarded_for,
+            )
+        }
+    }
+
+    /// rippled `ServerHandler::processRequest`: the consumer for one
+    /// request, or `None` when an inbound consumer is over the drop
+    /// threshold (`usage.disconnect(journal_)`, answered "Server is
+    /// overloaded"). Unlimited consumers are never disconnected.
+    fn admit(&self, metadata: &RequestMetadata) -> Option<Consumer> {
+        let consumer = self.request_consumer(metadata);
+        if !rpc::is_unlimited(metadata.role) && consumer.disconnect_with_manager_journal() {
+            tracing::debug!(target: "server", client_ip = %metadata.remote_addr.ip(), "RPC client over the resource drop threshold");
+            return None;
+        }
+        Some(consumer)
+    }
+
+    /// The role of a request whose method or parameters could not be read:
+    /// rippled `requestRole(Role::FORBID, port, Object, remote, user)`.
+    fn unparsed_request_role(&self, metadata: &RequestMetadata) -> RpcRole {
+        request_role(
+            RpcRole::Forbid,
+            &self.auth,
+            metadata,
+            &JsonValue::Object(BTreeMap::new()),
+            &metadata.user,
+        )
     }
 
     pub fn router(self) -> Router {
@@ -534,6 +605,11 @@ where
         // parsed once, straight into the protocol representation (SIMD
         // parser, no intermediate serde_json tree). Object key order is not
         // observable downstream: both representations are sorted maps.
+        // rippled `processRequest`: a body over `tuning::kMaxRequestSize`
+        // is answered 400 like an unparsable one.
+        if body.len() > MAX_REQUEST_SIZE {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
         let payload = match RawRequest::parse(&body) {
             Ok(v) => v,
             Err(_) => return StatusCode::BAD_REQUEST.into_response(),
@@ -571,7 +647,18 @@ where
             .to_owned();
         let mut rpc_request = match JsonRpcEnvelope::try_from(payload) {
             Ok(value) => value,
-            Err(response) => return response.into_response(),
+            Err(response) => {
+                // rippled `processRequest`: a request without a string
+                // `method` is charged `kFeeMalformedRpc` once the client is
+                // admitted.
+                let mut metadata = request_metadata;
+                metadata.role = server.unparsed_request_role(&metadata);
+                let Some(consumer) = server.admit(&metadata) else {
+                    return server_overloaded_http_reply();
+                };
+                consumer.charge(rpc::resource::FEE_MALFORMED_RPC.clone());
+                return response.into_response();
+            }
         };
 
         let params = normalize_rpc_params(
@@ -585,8 +672,14 @@ where
         if metadata.api_version == protocol::API_INVALID_VERSION {
             return invalid_api_version_http_reply();
         }
+        // rippled `requestRole(roleRequired(apiVersion, betaRpcApi, method),
+        // ...)`: an admin-only method from a non-admin client is FORBID.
         metadata.role = request_role(
-            RpcRole::User,
+            rpc::role_required(
+                metadata.api_version,
+                protocol::beta_rpc_api(),
+                &rpc_request.method,
+            ),
             &server.auth,
             &metadata,
             &params,
@@ -597,6 +690,18 @@ where
             metadata.forwarded_for.clear();
         }
         metadata.unlimited = matches!(metadata.role, RpcRole::Admin | RpcRole::Identified);
+
+        let Some(consumer) = server.admit(&metadata) else {
+            return server_overloaded_http_reply();
+        };
+        if metadata.role == RpcRole::Forbid {
+            consumer.charge(rpc::resource::FEE_MALFORMED_RPC.clone());
+            return http_text_reply(StatusCode::FORBIDDEN, "Forbidden");
+        }
+        if rpc_request.method.is_empty() {
+            consumer.charge(rpc::resource::FEE_MALFORMED_RPC.clone());
+            return http_text_reply(StatusCode::BAD_REQUEST, "method is empty");
+        }
 
         // Apply ETag/304 only for requests targeting the validated ledger.
         // If ledger_index is absent or "validated", the response is cacheable.
@@ -622,14 +727,25 @@ where
                 if let Some(if_none_match) = headers.get(axum::http::header::IF_NONE_MATCH)
                     && if_none_match.as_bytes() == etag.as_bytes()
                 {
+                    // The 304 shortcut is quaxar's; it is charged like a
+                    // served request (rippled kFeeReferenceRpc minimum) so
+                    // conditional requests are not free.
+                    consumer.charge(rpc::resource::FEE_REFERENCE_RPC.clone());
                     return StatusCode::NOT_MODIFIED.into_response();
                 }
             }
         }
 
-        let (reply, params) = server
+        let (reply, params, load_type) = server
             .dispatch_async(rpc_request.method.clone(), params, metadata)
             .await;
+        // rippled: `usage.charge(loadType); if (usage.warn())
+        // result[jss::warning] = jss::load;`
+        let reply = if charge_request(&consumer, load_type) {
+            with_load_warning(reply)
+        } else {
+            reply
+        };
         let body = match reply {
             RpcReply::PreRendered(bytes) => {
                 let mut prefix = Vec::new();
@@ -751,26 +867,6 @@ where
             .and_then(|s| s.validated_ledger_hash())
             .map(|h| format!("\"{}\"", h));
         let etag_val = validated_etag.clone();
-        if let Some(ref etag) = validated_etag
-            && let Some(if_none_match) = headers.get(axum::http::header::IF_NONE_MATCH)
-            && if_none_match.as_bytes() == etag.as_bytes()
-        {
-            return StatusCode::NOT_MODIFIED.into_response();
-        }
-
-        let requests: Vec<Value> = match sonic_rs::from_slice(&body) {
-            Ok(v) => v,
-            Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-        };
-
-        if requests.is_empty() {
-            return (
-                StatusCode::OK,
-                [(axum::http::header::CONTENT_TYPE, "application/json")],
-                b"[]".to_vec(),
-            )
-                .into_response();
-        }
 
         let mut metadata = RequestMetadata::from_headers(remote_addr, &headers);
         metadata.local_addr = server
@@ -785,13 +881,70 @@ where
             .unwrap_or_default()
             .to_owned();
 
+        if let Some(ref etag) = validated_etag
+            && let Some(if_none_match) = headers.get(axum::http::header::IF_NONE_MATCH)
+            && if_none_match.as_bytes() == etag.as_bytes()
+        {
+            // quaxar's 304 shortcut is charged like a served request
+            // (rippled kFeeReferenceRpc minimum).
+            let mut unparsed = metadata.clone();
+            unparsed.role = server.unparsed_request_role(&unparsed);
+            let Some(consumer) = server.admit(&unparsed) else {
+                return server_overloaded_http_reply();
+            };
+            consumer.charge(rpc::resource::FEE_REFERENCE_RPC.clone());
+            return StatusCode::NOT_MODIFIED.into_response();
+        }
+
+        if body.len() > MAX_REQUEST_SIZE {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        let requests: Vec<Value> = match sonic_rs::from_slice(&body) {
+            Ok(v) => v,
+            Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+        };
+
+        if requests.is_empty() {
+            return (
+                StatusCode::OK,
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                b"[]".to_vec(),
+            )
+                .into_response();
+        }
+
         let mut responses = Vec::with_capacity(requests.len());
         for payload in requests {
             let payload_echo = payload.clone();
             let mut rpc_request = match JsonRpcEnvelope::try_from(RawRequest::from_value(payload)) {
                 Ok(value) => value,
                 Err(_) => {
-                    responses.push(Value::Null);
+                    // rippled batch: a non-object entry is "Method not
+                    // found" (not charged); an object without a string
+                    // `method` is "Null method", charged kFeeMalformedRpc.
+                    if !payload_echo.is_object() {
+                        responses.push(serde_json::json!({
+                            "request": payload_echo,
+                            "error": json_rpc_error_object(BATCH_METHOD_NOT_FOUND, "Method not found"),
+                        }));
+                        continue;
+                    }
+                    let mut unparsed = metadata.clone();
+                    unparsed.role = server.unparsed_request_role(&unparsed);
+                    let Some(consumer) = server.admit(&unparsed) else {
+                        responses.push(batch_error_entry(
+                            payload_echo,
+                            BATCH_SERVER_OVERLOADED,
+                            "Server is overloaded",
+                        ));
+                        continue;
+                    };
+                    consumer.charge(rpc::resource::FEE_MALFORMED_RPC.clone());
+                    responses.push(batch_error_entry(
+                        payload_echo,
+                        BATCH_METHOD_NOT_FOUND,
+                        "Null method",
+                    ));
                     continue;
                 }
             };
@@ -809,7 +962,11 @@ where
                 continue;
             }
             req_metadata.role = request_role(
-                RpcRole::User,
+                rpc::role_required(
+                    req_metadata.api_version,
+                    protocol::beta_rpc_api(),
+                    &rpc_request.method,
+                ),
                 &server.auth,
                 &req_metadata,
                 &params,
@@ -821,10 +978,43 @@ where
             }
             req_metadata.unlimited =
                 matches!(req_metadata.role, RpcRole::Admin | RpcRole::Identified);
+            // rippled batch: one consumer per entry; an overloaded client
+            // gets `kServerOverloaded` for the entry.
+            let Some(consumer) = server.admit(&req_metadata) else {
+                responses.push(batch_error_entry(
+                    payload_echo,
+                    BATCH_SERVER_OVERLOADED,
+                    "Server is overloaded",
+                ));
+                continue;
+            };
+            if req_metadata.role == RpcRole::Forbid {
+                consumer.charge(rpc::resource::FEE_MALFORMED_RPC.clone());
+                responses.push(batch_error_entry(
+                    payload_echo,
+                    BATCH_FORBIDDEN,
+                    "Forbidden",
+                ));
+                continue;
+            }
+            if rpc_request.method.is_empty() {
+                consumer.charge(rpc::resource::FEE_MALFORMED_RPC.clone());
+                responses.push(batch_error_entry(
+                    payload_echo,
+                    BATCH_METHOD_NOT_FOUND,
+                    "method is empty",
+                ));
+                continue;
+            }
             let method_owned = rpc_request.method.clone();
-            let (reply, _params) = server
+            let (reply, _params, load_type) = server
                 .dispatch_async(method_owned, params, req_metadata)
                 .await;
+            let reply = if charge_request(&consumer, load_type) {
+                with_load_warning(reply)
+            } else {
+                reply
+            };
             responses.push(json_rpc_response(
                 rpc_request.id,
                 rpc_request.jsonrpc.as_deref(),
@@ -910,8 +1100,23 @@ where
             .unwrap_or_default()
             .to_owned();
         metadata.is_websocket = true;
+        // rippled `ServerHandler::onHandoff`: the session's consumer is
+        // `requestInboundEndpoint(remote, requestRole(GUEST, port, {}, remote,
+        // user), user, forwardedFor)` and every message is charged to it.
+        let consumer = {
+            let mut upgrade = metadata.clone();
+            upgrade.role = request_role(
+                RpcRole::Guest,
+                &self.auth,
+                &upgrade,
+                &JsonValue::Object(BTreeMap::new()),
+                &upgrade.user,
+            );
+            self.request_consumer(&upgrade)
+        };
         let session = WSSession::new(1, metadata.clone(), sender, self.subscriptions.clone());
         let too_slow = session.too_slow_token();
+        let mut close_sent = false;
 
         // Single writer per connection. Frames already queued are written
         // back-to-back and flushed once (tungstenite `send` = write + flush,
@@ -976,8 +1181,15 @@ where
             match message {
                 Message::Text(text) => {
                     // Single-pass SIMD parse straight into the protocol
-                    // representation (see RawRequest).
-                    let parsed = match RawRequest::parse(text.as_bytes()) {
+                    // representation (see RawRequest). rippled `onWSMessage`
+                    // rejects a message over `tuning::kMaxRequestSize` like
+                    // an unparsable one.
+                    let parsed = if text.len() > MAX_REQUEST_SIZE {
+                        Err(())
+                    } else {
+                        RawRequest::parse(text.as_bytes()).map_err(|_| ())
+                    };
+                    let parsed = match parsed {
                         Ok(v) => v,
                         Err(_) => {
                             let response = websocket_error_response(
@@ -994,7 +1206,29 @@ where
                         }
                     };
 
+                    // rippled `processSession`: a consumer over the drop
+                    // threshold closes the session with policy_error
+                    // "threshold exceeded" (the rpcSLOW_DOWN reply is never
+                    // delivered).
+                    if consumer.disconnect_with_manager_journal() {
+                        tracing::info!(target: "server", client_ip = %remote_addr.ip(), "WebSocket client over the resource drop threshold; disconnecting");
+                        close_sent = session
+                            .close_with(axum::extract::ws::close_code::POLICY, "threshold exceeded")
+                            .await
+                            .is_ok();
+                        break;
+                    }
+
                     let Ok(mut envelope) = JsonRpcEnvelope::try_from(parsed) else {
+                        // rippled `processSession`: no string `command` or
+                        // `method` is `missingCommand`, charged
+                        // kFeeMalformedRpc.
+                        consumer.charge(rpc::resource::FEE_MALFORMED_RPC.clone());
+                        let request = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
+                        let response = malformed_ws_reply(&request, "missingCommand");
+                        let _ = session
+                            .send_reply(sonic_rs::to_string(&response).unwrap_or_default())
+                            .await;
                         continue;
                     };
 
@@ -1013,6 +1247,8 @@ where
                     let mut metadata = metadata.clone();
                     metadata.api_version = Self::api_version_from_params(&params);
                     if metadata.api_version == protocol::API_INVALID_VERSION {
+                        // rippled `processSession` charges kFeeMalformedRpc.
+                        consumer.charge(rpc::resource::FEE_MALFORMED_RPC.clone());
                         let request = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
                         let response = invalid_api_version_ws_reply(&request);
                         let _ = session
@@ -1021,7 +1257,11 @@ where
                         continue;
                     }
                     metadata.role = request_role(
-                        RpcRole::User,
+                        rpc::role_required(
+                            metadata.api_version,
+                            protocol::beta_rpc_api(),
+                            &envelope.method,
+                        ),
                         &self.auth,
                         &metadata,
                         &params,
@@ -1037,21 +1277,39 @@ where
                     let is_subscription =
                         envelope.method == "subscribe" || envelope.method == "unsubscribe";
 
-                    let (reply, params) = if is_subscription {
-                        let reply = self.dispatcher.dispatch(RpcRequest {
-                            method: &envelope.method,
-                            params: &params,
-                            metadata: &metadata,
-                            session: Some(&session),
+                    let (reply, params, load_type) = if metadata.role == RpcRole::Forbid {
+                        // rippled `processSession`: `loadType =
+                        // kFeeMalformedRpc; jr[result] = rpcError(rpcFORBIDDEN)`.
+                        (RpcReply::result(forbidden_result()), params, None)
+                    } else if is_subscription {
+                        let (reply, load_type) = with_load_type_scope(|| {
+                            self.dispatcher.dispatch(RpcRequest {
+                                method: &envelope.method,
+                                params: &params,
+                                metadata: &metadata,
+                                session: Some(&session),
+                            })
                         });
-                        (reply, params)
+                        (reply, params, Some(load_type))
                     } else {
                         // WSSession is not passed into spawn_blocking; subscription
                         // side-effects that need the session run synchronously in
                         // the branch above.
-                        self.dispatch_async(envelope.method.clone(), params, metadata)
-                            .await
+                        let (reply, params, load_type) = self
+                            .dispatch_async(envelope.method.clone(), params, metadata)
+                            .await;
+                        (reply, params, Some(load_type))
                     };
+                    // rippled: `getConsumer().charge(loadType); if (warn())
+                    // jr[jss::warning] = jss::load;` The warning sits on the
+                    // response object and is dropped for error replies, which
+                    // are rebuilt from `jr[result]`.
+                    let charge = load_type.map_or_else(
+                        || rpc::resource::FEE_MALFORMED_RPC.clone(),
+                        RpcLoadType::charge,
+                    );
+                    consumer.charge(charge);
+                    let load_warning = consumer.warn();
                     let explicit_api_version = has_explicit_api_version(&params);
                     let reply_msg = match reply {
                         RpcReply::PreRendered(bytes) => {
@@ -1059,6 +1317,9 @@ where
                             prefix.extend_from_slice(b"{");
                             prefix.extend_from_slice(b"\"type\":\"response\",");
                             prefix.extend_from_slice(b"\"status\":\"success\",");
+                            if load_warning {
+                                prefix.extend_from_slice(b"\"warning\":\"load\",");
+                            }
                             if let Some(ver) = envelope.jsonrpc.as_deref() {
                                 prefix.extend_from_slice(b"\"jsonrpc\":\"");
                                 prefix.extend_from_slice(ver.as_bytes());
@@ -1101,6 +1362,7 @@ where
                                 reply,
                                 api_version,
                                 explicit_api_version,
+                                load_warning,
                             )
                         }
                     };
@@ -1113,7 +1375,18 @@ where
 
         session.complete();
         tracing::debug!(target: "server", client_ip = %remote_addr.ip(), "WebSocket disconnected");
-        writer.abort();
+        if close_sent {
+            // Let the writer deliver the queued close frame.
+            let mut writer = writer;
+            if tokio::time::timeout(std::time::Duration::from_secs(1), &mut writer)
+                .await
+                .is_err()
+            {
+                writer.abort();
+            }
+        } else {
+            writer.abort();
+        }
     }
 }
 
@@ -1220,18 +1493,95 @@ fn result_with_default_status(mut value: Value) -> Value {
     value
 }
 
-/// rippled `ServerHandler::processRequest`: `httpReply(400,
-/// "invalid_API_version")` (body plus CRLF, JSON content type).
-fn invalid_api_version_http_reply() -> Response {
+/// rippled `httpReply(status, content)` (src/libxrpl/server/JSONRPCUtil.cpp):
+/// the content plus CRLF with a JSON content type.
+fn http_text_reply(status: StatusCode, content: &str) -> Response {
     (
-        StatusCode::BAD_REQUEST,
+        status,
         [(
             axum::http::header::CONTENT_TYPE,
             "application/json; charset=UTF-8",
         )],
-        "invalid_API_version\r\n",
+        format!("{content}\r\n"),
     )
         .into_response()
+}
+
+/// rippled `ServerHandler::processRequest`: `httpReply(400,
+/// "invalid_API_version")` (body plus CRLF, JSON content type).
+fn invalid_api_version_http_reply() -> Response {
+    http_text_reply(StatusCode::BAD_REQUEST, "invalid_API_version")
+}
+
+/// rippled `ServerHandler::processRequest`: `httpReply(503, "Server is
+/// overloaded")` when the client's consumer is over the drop threshold.
+fn server_overloaded_http_reply() -> Response {
+    http_text_reply(StatusCode::SERVICE_UNAVAILABLE, "Server is overloaded")
+}
+
+/// rippled `ServerHandler.cpp` JSON-RPC batch error codes.
+const BATCH_METHOD_NOT_FOUND: i64 = -32601;
+const BATCH_SERVER_OVERLOADED: i64 = -32604;
+const BATCH_FORBIDDEN: i64 = -32605;
+
+/// rippled `makeJsonError(code, message)` without the outer wrapper.
+fn json_rpc_error_object(code: i64, message: &str) -> Value {
+    serde_json::json!({"code": code, "message": message})
+}
+
+/// rippled batch entry error: `json::Value r = jsonRPC; r[jss::error] =
+/// makeJsonError(code, message)` (the request with an `error` member).
+fn batch_error_entry(request: Value, code: i64, message: &str) -> Value {
+    let mut entry = match request {
+        Value::Object(object) => object,
+        _ => serde_json::Map::new(),
+    };
+    entry.insert("error".to_owned(), json_rpc_error_object(code, message));
+    Value::Object(entry)
+}
+
+/// rippled `rpcError(rpcFORBIDDEN)`: `forbidden`, code 3, "Bad credentials."
+fn forbidden_result() -> JsonValue {
+    JsonValue::Object(BTreeMap::from([
+        (
+            "error".to_owned(),
+            JsonValue::String("forbidden".to_owned()),
+        ),
+        ("error_code".to_owned(), JsonValue::Signed(3)),
+        (
+            "error_message".to_owned(),
+            JsonValue::String("Bad credentials.".to_owned()),
+        ),
+    ]))
+}
+
+/// rippled `ServerHandler::processRequest` / `processSession` after the
+/// command: `usage.charge(loadType)` and then `usage.warn()`. Returns true when
+/// the reply must carry `"warning": "load"`.
+fn charge_request(consumer: &Consumer, load_type: RpcLoadType) -> bool {
+    consumer.charge(load_type.charge());
+    consumer.warn()
+}
+
+/// rippled HTTP `result[jss::warning] = jss::load`.
+fn with_load_warning(reply: RpcReply) -> RpcReply {
+    match reply {
+        RpcReply::Result(JsonValue::Object(mut object)) => {
+            object.insert("warning".to_owned(), JsonValue::String("load".to_owned()));
+            RpcReply::Result(JsonValue::Object(object))
+        }
+        RpcReply::PreRendered(bytes) if bytes.first() == Some(&b'{') => {
+            let rest = &bytes[1..];
+            let mut out = Vec::with_capacity(bytes.len() + 18);
+            out.extend_from_slice(b"{\"warning\":\"load\"");
+            if rest.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'}') {
+                out.push(b',');
+            }
+            out.extend_from_slice(rest);
+            RpcReply::PreRendered(out.into())
+        }
+        other => other,
+    }
 }
 
 /// rippled batch item: `{request, error: makeJsonError(-32606,
@@ -1246,16 +1596,20 @@ fn invalid_api_version_batch_item(request: &Value) -> Value {
 /// rippled `ServerHandler::processSession` WebSocket error for an invalid
 /// `api_version`.
 fn invalid_api_version_ws_reply(request: &Value) -> Value {
+    malformed_ws_reply(request, "invalid_API_version")
+}
+
+/// rippled `ServerHandler::processSession` reply to a malformed message:
+/// `invalid_API_version` or `missingCommand`, with the request and its
+/// `id`, `jsonrpc`, `ripplerpc` and `api_version` echoed.
+fn malformed_ws_reply(request: &Value, error: &str) -> Value {
     let mut response = serde_json::Map::new();
     response.insert("type".to_owned(), Value::String("response".to_owned()));
     response.insert("status".to_owned(), Value::String("error".to_owned()));
-    response.insert(
-        "error".to_owned(),
-        Value::String("invalid_API_version".to_owned()),
-    );
+    response.insert("error".to_owned(), Value::String(error.to_owned()));
     response.insert("request".to_owned(), request.clone());
     if let Value::Object(object) = request {
-        for key in ["id", "jsonrpc", "ripplerpc"] {
+        for key in ["id", "jsonrpc", "ripplerpc", "api_version"] {
             if let Some(value) = object.get(key) {
                 response.insert(key.to_owned(), value.clone());
             }
@@ -1350,11 +1704,15 @@ fn websocket_response_text(
     reply: RpcReply,
     api_version: u32,
     explicit_api_version: bool,
+    load_warning: bool,
 ) -> String {
     if let RpcReply::Result(result) = &reply
         && !protocol_has_error(result)
     {
-        let mut response = Envelope::with_capacity(6);
+        let mut response = Envelope::with_capacity(7);
+        if load_warning {
+            response.insert("warning", EnvelopeField::Str("load"));
+        }
         response
             .insert("type", EnvelopeField::Str("response"))
             .insert("status", EnvelopeField::Str("success"))
@@ -1522,6 +1880,111 @@ mod tests {
         assert_eq!(values, (0..32).collect::<Vec<_>>());
     }
 
+    struct FailingStatus;
+
+    impl crate::status::ServerStatusSource for FailingStatus {
+        fn validated_ledger_hash(&self) -> Option<String> {
+            None
+        }
+
+        fn server_okay(&self) -> Result<(), String> {
+            Err("not synced".to_owned())
+        }
+    }
+
+    /// The waiting counter is process-wide; tests that read it run one at a
+    /// time.
+    static WAITING_COUNTER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A request waiting for a handler lane counts towards the `JtClient`
+    /// busy count read by `fill_handler` (rippled counts waiting `JtClient`
+    /// coroutine jobs); the count drops when the request gets its lane or its
+    /// future is dropped.
+    #[tokio::test]
+    async fn requests_waiting_for_a_lane_are_counted_until_they_run_or_are_dropped() {
+        let _lock = WAITING_COUNTER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let server = Arc::new(RpcServer::new(NoopDispatcher));
+        let lane_width = server.state.p1_pool.available_permits() as u32;
+        let held = server
+            .state
+            .p1_pool
+            .acquire_many(lane_width)
+            .await
+            .expect("lane permits");
+        let before = rpc::waiting_rpc_requests();
+
+        let waiting = {
+            let server = Arc::clone(&server);
+            tokio::spawn(async move {
+                server
+                    .dispatch_async(
+                        "server_info".to_owned(),
+                        JsonValue::Object(BTreeMap::new()),
+                        test_metadata(),
+                    )
+                    .await
+                    .0
+            })
+        };
+        let cancelled = {
+            let server = Arc::clone(&server);
+            tokio::spawn(async move {
+                server
+                    .dispatch_async(
+                        "server_info".to_owned(),
+                        JsonValue::Object(BTreeMap::new()),
+                        test_metadata(),
+                    )
+                    .await
+            })
+        };
+        for _ in 0..100 {
+            if rpc::waiting_rpc_requests() == before + 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(rpc::waiting_rpc_requests(), before + 2);
+
+        cancelled.abort();
+        let _ = cancelled.await;
+        assert_eq!(rpc::waiting_rpc_requests(), before + 1);
+
+        drop(held);
+        let reply = waiting.await.expect("dispatch task");
+        assert!(matches!(reply, RpcReply::Result(_)), "{reply:?}");
+        assert_eq!(rpc::waiting_rpc_requests(), before);
+    }
+
+    /// rippled has no lane-saturation gate in `ServerHandler`; overload is
+    /// answered by `fillHandler` (tooBusy over 500 waiting `JtClient` jobs)
+    /// and the client's resource consumer. A full heavy lane on an unhealthy
+    /// server must not turn a point request into tooBusy.
+    #[tokio::test]
+    async fn saturated_lanes_do_not_answer_too_busy_before_the_handler_runs() {
+        let mut server = RpcServer::new(NoopDispatcher);
+        server.config.status_source = Some(Arc::new(FailingStatus));
+        let lane_width = server.state.p2_pool.available_permits() as u32;
+        let _held = server
+            .state
+            .p2_pool
+            .acquire_many(lane_width)
+            .await
+            .expect("lane permits");
+
+        let reply = server
+            .dispatch_async(
+                "server_info".to_owned(),
+                JsonValue::Object(BTreeMap::new()),
+                test_metadata(),
+            )
+            .await
+            .0;
+        assert_eq!(reply, RpcReply::result(JsonValue::Object(BTreeMap::new())));
+    }
+
     /// rippled `getAPIVersionNumber`: unspecified is 1; 0, negative,
     /// non-integer and above the maximum are invalid (3 needs beta_rpc_api).
     #[test]
@@ -1553,7 +2016,8 @@ mod tests {
         assert_eq!(
             super::invalid_api_version_ws_reply(&json!({"command": "ping", "id": 7, "api_version": 9})),
             json!({"type": "response", "status": "error", "error": "invalid_API_version",
-                   "id": 7, "request": {"command": "ping", "id": 7, "api_version": 9}})
+                   "id": 7, "api_version": 9,
+                   "request": {"command": "ping", "id": 7, "api_version": 9}})
         );
     }
 
@@ -1717,6 +2181,7 @@ mod tests {
                 RpcReply::result(result.clone()),
                 2,
                 explicit,
+                false,
             );
             assert_eq!(actual, expected);
         }

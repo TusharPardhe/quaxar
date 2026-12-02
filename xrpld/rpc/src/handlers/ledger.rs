@@ -189,6 +189,14 @@ fn render_selected<S: LedgerSource>(
         if source.fee_track_loaded_local() && !is_unlimited(role) {
             return Err(RpcStatus::new(RpcErrorCode::TooBusy));
         }
+
+        // rippled `LedgerHandler::process`: `context.loadType = input.binary
+        // ? kFeeMediumBurdenRpc : kFeeHeavyBurdenRpc` for full or accounts.
+        crate::state::request_load::set_load_type(if options.contains(LedgerFillOptions::BINARY) {
+            crate::state::context::RpcLoadType::MediumBurden
+        } else {
+            crate::state::context::RpcLoadType::HeavyBurden
+        });
     }
 
     if options.contains(LedgerFillOptions::DUMP_QUEUE) && !ledger.open {

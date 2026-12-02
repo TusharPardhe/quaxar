@@ -224,22 +224,17 @@ fn server_info_reads_application_owner_state_boundary() {
         last_close.get("converge_time_s"),
         Some(&JsonValue::Raw(protocol::RawJson::from_trusted("1.5")))
     );
+    // The fee levels come from the live TxQ (rippled `getServerInfo` reads
+    // `TxQ::getMetrics(*openLedger().current())`), not the injected
+    // close-time report: the queue is empty, so the server load factor is
+    // the whole load factor and no escalation or queue factor is shown.
     assert_eq!(
         info.get("load_factor"),
-        Some(&JsonValue::Raw(protocol::RawJson::from_trusted("3")))
-    );
-    assert_eq!(
-        info.get("load_factor_server"),
         Some(&JsonValue::Raw(protocol::RawJson::from_trusted("2.5")))
     );
-    assert_eq!(
-        info.get("load_factor_fee_escalation"),
-        Some(&JsonValue::Raw(protocol::RawJson::from_trusted("3")))
-    );
-    assert_eq!(
-        info.get("load_factor_fee_queue"),
-        Some(&JsonValue::Raw(protocol::RawJson::from_trusted("2")))
-    );
+    assert_eq!(info.get("load_factor_server"), None);
+    assert_eq!(info.get("load_factor_fee_escalation"), None);
+    assert_eq!(info.get("load_factor_fee_queue"), None);
     assert_eq!(
         info.get("load_factor_local"),
         Some(&JsonValue::Raw(protocol::RawJson::from_trusted("2.5")))

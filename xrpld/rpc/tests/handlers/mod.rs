@@ -35,6 +35,7 @@ mod mpt_issuance_id;
 mod no_ripple_check;
 mod owner_info;
 mod path_find;
+mod peers;
 mod ping;
 mod print;
 mod random;

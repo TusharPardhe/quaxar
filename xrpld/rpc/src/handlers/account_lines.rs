@@ -606,6 +606,9 @@ pub fn do_account_lines<S: AccountLinesSource>(
         );
     }
 
+    // rippled `doAccountLines`: `context.loadType = kFeeMediumBurdenRpc` on
+    // success.
+    crate::state::request_load::set_load_type(crate::state::context::RpcLoadType::MediumBurden);
     let JsonValue::Object(object) = &mut result else {
         unreachable!("result should be an object");
     };

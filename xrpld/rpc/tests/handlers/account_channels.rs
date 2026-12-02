@@ -353,3 +353,41 @@ fn account_channels_reject_marker_for_unrelated_object() {
         Some(&JsonValue::String("invalidParams".to_owned()))
     );
 }
+
+/// rippled `doAccountChannels` sets `context.loadType =
+/// kFeeMediumBurdenRpc` only on success.
+#[test]
+fn account_channels_charges_medium_burden_on_success() {
+    let account = sample_account(0x11);
+    let mut source = FakeSource {
+        ledger: Some(closed_ledger()),
+        ..Default::default()
+    };
+    source
+        .account_roots
+        .insert(account, make_account_root(account));
+    let params = object([("account", JsonValue::String(to_base58(account)))]);
+    let request = AccountChannelsRequest {
+        params: &params,
+        api_version: 1,
+        role: Role::User,
+    };
+    let (result, load_type) = rpc::with_load_type_scope(|| do_account_channels(&request, &source));
+    assert!(
+        matches!(&result, JsonValue::Object(object) if !object.contains_key("error")),
+        "{result:?}"
+    );
+    assert_eq!(load_type, rpc::RpcLoadType::MediumBurden);
+
+    let unknown = object([(
+        "account",
+        JsonValue::String(to_base58(sample_account(0x22))),
+    )]);
+    let request = AccountChannelsRequest {
+        params: &unknown,
+        api_version: 1,
+        role: Role::User,
+    };
+    let (_, load_type) = rpc::with_load_type_scope(|| do_account_channels(&request, &source));
+    assert_eq!(load_type, rpc::RpcLoadType::Reference);
+}

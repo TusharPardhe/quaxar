@@ -96,6 +96,8 @@ pub(super) fn overlay_setup(network_id: Option<u32>) -> Setup {
         )),
         server_config: None,
         server_ssl_acceptor: None,
+        node_identity: None,
+        resource_manager: None,
         fixed_peer_ips: HashSet::new(),
         public_ip: None,
         ip_limit: 0,

@@ -11,6 +11,7 @@ use crate::{ApplyFlags, TxQAccount, any_apply_flags};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct QueueHoldPreflight {
+    pub is_batch: bool,
     pub has_previous_txn_id: bool,
     pub has_account_txn_id: bool,
     pub has_delegate: bool,
@@ -27,6 +28,7 @@ impl QueueHoldPreflight {
         last_valid_ledger: Option<u32>,
     ) -> Self {
         Self {
+            is_batch: false,
             has_previous_txn_id,
             has_account_txn_id,
             has_delegate: false,
@@ -34,6 +36,11 @@ impl QueueHoldPreflight {
             flags,
             last_valid_ledger,
         }
+    }
+
+    pub const fn with_batch(mut self, is_batch: bool) -> Self {
+        self.is_batch = is_batch;
+        self
     }
 
     pub const fn with_delegate(mut self, has_delegate: bool) -> Self {
@@ -54,6 +61,12 @@ pub fn check_hold_preconditions(
     open_ledger_seq: u32,
     minimum_last_ledger_buffer: u32,
 ) -> Ter {
+    // rippled TxQ::canBeHeld: a Batch is never queued, because its inner
+    // transactions can change several accounts' sequences.
+    if preflight.is_batch {
+        return Ter::TEL_CAN_NOT_QUEUE;
+    }
+
     if preflight.has_previous_txn_id
         || preflight.has_account_txn_id
         || any_apply_flags(preflight.flags & ApplyFlags::FAIL_HARD)
@@ -212,6 +225,24 @@ mod tests {
             ),
             Ter::TEL_CAN_NOT_QUEUE
         );
+    }
+
+    /// rippled TxQ::canBeHeld: Batch, delegated and fee-sponsored
+    /// transactions are never held.
+    #[test]
+    fn hold_preconditions_reject_batch_delegate_and_fee_sponsor() {
+        let base = QueueHoldPreflight::new(false, false, ApplyFlags::NONE, None);
+        for preflight in [
+            base.with_batch(true),
+            base.with_delegate(true),
+            base.with_fee_sponsor(true),
+        ] {
+            assert_eq!(
+                check_hold_preconditions(preflight, 100, 2),
+                Ter::TEL_CAN_NOT_QUEUE
+            );
+        }
+        assert_eq!(check_hold_preconditions(base, 100, 2), Ter::TES_SUCCESS);
     }
 
     #[test]

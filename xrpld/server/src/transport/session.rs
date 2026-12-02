@@ -236,6 +236,16 @@ impl WSSession {
         enqueue(&self.sender, &self.too_slow, Message::Close(None))
     }
 
+    /// Queue a close frame with `code` and `reason` (rippled
+    /// `WSSession::close({code, reason})`), waiting for egress capacity.
+    pub async fn close_with(&self, code: u16, reason: &str) -> Result<(), SendError<Message>> {
+        let frame = axum::extract::ws::CloseFrame {
+            code,
+            reason: reason.to_owned().into(),
+        };
+        self.sender.send(Message::Close(Some(frame))).await
+    }
+
     pub fn set_app_defined(&self, value: Arc<dyn Any + Send + Sync>) {
         *self.app_defined.lock().expect("app_defined mutex poisoned") = Some(value);
     }

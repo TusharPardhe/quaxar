@@ -51,6 +51,32 @@ and this project adheres to [Conventional Commits](https://www.conventionalcommi
 
 ### Changed
 
+- RPC requests are charged to the client that sent them, at rippled's rates
+  (reference 20, medium 400, heavy 3000, malformed 100), on HTTP, `/v2/batch`
+  and WebSocket. A client over the warning threshold gets `"warning": "load"`;
+  over the drop threshold it gets HTTP 503 "Server is overloaded" or a
+  WebSocket close "threshold exceeded". Admin and identified clients are not
+  limited. RPC and peers share one resource manager, and `blacklist` reports
+  it. Non-admin load tests from one IP now hit these limits.
+- `tooBusy` counts RPC requests waiting for a lane along with queued jobs at
+  `JtClient` priority or higher, so rippled's limit of 500 covers the same
+  work. The quaxar-only "lane full and server unhealthy" gate is removed.
+- Requests over 1,000,000 bytes are rejected before parsing (rippled
+  `kMaxRequestSize`).
+- Without `[node_size]`, the node size is chosen from RAM and hardware
+  threads as rippled does (6/8/12/24 GiB floors, capped at threads / 2);
+  standalone stays `tiny`. This changes cache sizes on hosts that relied on
+  the old `medium` default.
+- The peer handshake signs with the node identity from `[node_seed]` or the
+  wallet database, the same key `server_info` reports as `pubkey_node`.
+  It was a random key per process.
+- `peers` returns rippled's fields (`cluster`, `name`, `load`, `protocol`,
+  `version` from the peer's User-Agent or Server header, `network_id`,
+  `server_domain`, `complete_ledgers`, `track`, `ledger`, `status`,
+  `metrics`) and the top-level `cluster` object.
+- Cluster members exchange `TMCluster` reports every 10 seconds, and a
+  node sets its cluster fee from the members' fresh reports, as in rippled.
+
 - A panic hook sends emulated C++ exceptions (panics caught by
   `basics::contract::try_catch`, e.g. the `mulRatio` overflow that becomes
   tecINTERNAL) to the node log at info (`target: exception`) instead of
@@ -142,6 +168,31 @@ and this project adheres to [Conventional Commits](https://www.conventionalcommi
   target. (#123)
 
 ### Fixed
+
+- `JobQueue::is_overloaded` matches rippled `isOverloaded`: overloaded only
+  while a job type's recent latency is over its target. It was true forever
+  after any job waited for its type's limit, or with 1,000 jobs waiting.
+- A validated ledger's base fee no longer sets the cluster fee. On a network
+  with a base fee above 256 drops it raised the load factor and the load fee
+  in validations.
+- A `huge` node with 8 to 15 cores gets 4 + min(cores, 6) job threads, and
+  standalone runs one job thread regardless of `[workers]`, as in rippled.
+- Batch, delegated and fee-sponsored transactions are never queued
+  (`telCAN_NOT_QUEUE`), as in rippled `TxQ::canBeHeld`.
+- Fee metrics count every closed-ledger transaction for the expected ledger
+  size and take the escalation median only over those with a computable fee
+  level.
+- After a transaction is included, up to 10 of the account's held
+  transactions are resubmitted and an eleventh is popped and dropped, as in
+  rippled `NetworkOPsImp::apply`.
+- `server_info` and `server_state` read the TxQ's live fee levels, so
+  `load_factor` and `load_factor_fee_escalation` rise as the open ledger
+  fills. They showed the state of the last close.
+- A standalone `submit` no longer closes the ledger, and a standalone node
+  reports `full`, as in rippled.
+- `channel_authorize` refuses non-admin callers when signing is disabled.
+- Admin-only methods from non-admin clients get 403 / `forbidden`; a
+  WebSocket message without a command gets `missingCommand`.
 
 - Peers and crawlers see `quaxar-<version>` (e.g. `quaxar-0.10.0`) in the
   handshake and HTTP headers instead of `quaxar/overlay`, and `/crawl`

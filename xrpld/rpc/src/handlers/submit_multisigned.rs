@@ -12,6 +12,8 @@ pub fn do_submit_multisigned<Runtime: RpcRuntime>(
     ctx: &RpcRequestContext<'_, SubmitMultiSignedSource, Runtime>,
 ) -> Result<JsonValue, Status> {
     tracing::debug!(target: "rpc", method = "submit_multisigned", "RPC request received");
+    // rippled `doSubmitMultiSigned`: `context.loadType = kFeeHeavyBurdenRpc`.
+    crate::state::request_load::set_load_type(crate::state::context::RpcLoadType::HeavyBurden);
     let st_tx = parse_sttx_from_params(ctx.params)?;
     let tx_blob_hex = hex::encode(st_tx.get_serializer().data());
 

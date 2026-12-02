@@ -90,7 +90,20 @@ impl QueueFeeMetricsState {
     }
 
     pub fn update(&mut self, validated_fee_levels: &[FeeLevel64], time_leap: bool) -> usize {
-        let size = validated_fee_levels.len();
+        self.update_with_tx_count(validated_fee_levels.len(), validated_fee_levels, time_leap)
+    }
+
+    /// rippled `FeeMetrics::update`: `tx_count` is every transaction in the
+    /// closed ledger and drives `txnsExpected`; `validated_fee_levels` holds
+    /// only the transactions whose fee level could be computed, and is the
+    /// sample for the escalation multiplier's median.
+    pub fn update_with_tx_count(
+        &mut self,
+        tx_count: usize,
+        validated_fee_levels: &[FeeLevel64],
+        time_leap: bool,
+    ) -> usize {
+        let size = tx_count;
 
         if time_leap {
             let cut_pct = 100_u64 - u64::from(self.config.slow_consensus_decrease_percent);
@@ -135,17 +148,18 @@ impl QueueFeeMetricsState {
                 .map_or(next, |maximum| next.min(maximum));
         }
 
-        self.escalation_multiplier = if size == 0 {
+        let sample = validated_fee_levels.len();
+        self.escalation_multiplier = if sample == 0 {
             self.config.minimum_escalation_multiplier
         } else {
             let mut fee_levels = validated_fee_levels.to_vec();
             fee_levels.sort_unstable();
-            let mid_high = fee_levels[size / 2] as u128;
-            let mid_low = fee_levels[(size - 1) / 2] as u128;
-            let median = (mid_high + mid_low)
-                .div_ceil(2)
-                .try_into()
-                .unwrap_or(FeeLevel64::MAX);
+            // rippled adds the two middle FeeLevel64 values and 1 as uint64
+            // (wrapping), then halves.
+            let median = fee_levels[sample / 2]
+                .wrapping_add(fee_levels[(sample - 1) / 2])
+                .wrapping_add(1)
+                / 2;
             median.max(self.config.minimum_escalation_multiplier)
         };
 
@@ -251,6 +265,40 @@ mod tests {
             normal_consensus_increase_percent: 20,
             slow_consensus_decrease_percent: 50,
         }
+    }
+
+    /// rippled FeeMetrics::update: txnsExpected follows every closed-ledger
+    /// transaction; the multiplier median uses only those with a fee level.
+    #[test]
+    fn update_counts_every_transaction_but_takes_the_median_of_the_sample() {
+        let mut metrics = QueueFeeMetricsState::new(metrics_config());
+        let levels = vec![TXQ_BASE_LEVEL * 1_000; 10];
+        metrics.update_with_tx_count(300, &levels, false);
+        // 300 > target 256: grows to 300 * 120% = 360, under the 400 maximum.
+        assert_eq!(metrics.txns_expected(), 360);
+        assert_eq!(
+            metrics.snapshot().escalation_multiplier,
+            TXQ_BASE_LEVEL * 1_000
+        );
+
+        let mut empty_sample = QueueFeeMetricsState::new(metrics_config());
+        empty_sample.update_with_tx_count(300, &[], false);
+        assert_eq!(empty_sample.txns_expected(), 360);
+        assert_eq!(
+            empty_sample.snapshot().escalation_multiplier,
+            TXQ_BASE_LEVEL * 500,
+            "no sample: the minimum multiplier"
+        );
+    }
+
+    #[test]
+    fn median_adds_as_wrapping_u64_like_rippled() {
+        let mut metrics = QueueFeeMetricsState::new(metrics_config());
+        metrics.update(&[u64::MAX, u64::MAX], false);
+        assert_eq!(
+            metrics.snapshot().escalation_multiplier,
+            (u64::MAX.wrapping_add(u64::MAX).wrapping_add(1) / 2).max(TXQ_BASE_LEVEL * 500)
+        );
     }
 
     #[test]

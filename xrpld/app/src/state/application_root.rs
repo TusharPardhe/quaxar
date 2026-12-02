@@ -5679,34 +5679,38 @@ impl ApplicationRoot {
     }
 
     fn validated_fee_levels_for_closed_ledger(&self, ledger: &Ledger) -> Vec<u64> {
+        self.closed_ledger_fee_sample(ledger).1
+    }
+
+    /// rippled `TxQ::FeeMetrics::update`: the closed ledger's transaction
+    /// count, and the fee level paid by each transaction whose base fee can
+    /// be calculated (`getFeeLevelPaid`). A transaction whose base fee
+    /// calculation fails is counted but left out of the median sample.
+    fn closed_ledger_fee_sample(&self, ledger: &Ledger) -> (usize, Vec<u64>) {
         let fee_field = get_field_by_symbol("sfFee");
-
-        ledger
-            .tx_snapshot()
-            .map(|entries| {
-                entries
-                    .into_iter()
-                    .map(|(tx, _meta)| {
-                        let fee_paid_drops = if tx.is_field_present(fee_field) {
-                            tx.get_field_amount(fee_field).xrp().drops()
-                        } else {
-                            0
-                        };
-
-                        // Parity: ../rippled/src/xrpld/app/misc/detail/TxQ.cpp::getFeeLevelPaid.
-                        evaluate_fee_level_paid(QueueFeeLevelPaidInputs {
-                            calculated_base_fee_drops: fee_drops_as_i64(
-                                calculate_sttx_base_fee_for_metrics(ledger, &tx),
-                            ),
-                            fee_paid_drops,
-                            default_base_fee_drops: fee_drops_as_i64(
-                                calculate_default_sttx_base_fee(ledger, &tx),
-                            ),
-                        })
-                    })
-                    .collect()
+        let Ok(entries) = ledger.tx_snapshot() else {
+            return (0, Vec::new());
+        };
+        let count = entries.len();
+        let levels = entries
+            .into_iter()
+            .filter_map(|(tx, _meta)| {
+                let calculated_base_fee = calculate_sttx_base_fee(ledger, &tx).ok()?;
+                let fee_paid_drops = if tx.is_field_present(fee_field) {
+                    tx.get_field_amount(fee_field).xrp().drops()
+                } else {
+                    0
+                };
+                Some(evaluate_fee_level_paid(QueueFeeLevelPaidInputs {
+                    calculated_base_fee_drops: fee_drops_as_i64(calculated_base_fee),
+                    fee_paid_drops,
+                    default_base_fee_drops: fee_drops_as_i64(calculate_default_sttx_base_fee(
+                        ledger, &tx,
+                    )),
+                }))
             })
-            .unwrap_or_default()
+            .collect();
+        (count, levels)
     }
 
     pub(crate) fn process_closed_ledger_txq(
@@ -7082,6 +7086,10 @@ impl ApplicationRoot {
                 }
             },
         );
+        let load_fee_track = Arc::clone(&self.load_fee_track);
+        overlay.set_cluster_fee_sink(move |fee| load_fee_track.set_cluster_fee(fee));
+        let load_fee_track = Arc::clone(&self.load_fee_track);
+        overlay.set_local_load_fee_provider(move || load_fee_track.local_fee());
         let ledger_master_state = Arc::clone(&self.ledger_master_state);
         overlay.set_validated_ledger_status_provider(move || {
             ledger_master_state
@@ -7157,6 +7165,8 @@ impl ApplicationRoot {
             handoff,
             Some(self.network_ops_mode_owner()),
             Some(Arc::clone(&self.status_rpc_state)),
+            self.node_identity(),
+            Some(Arc::clone(&self.registry.resource_manager)),
         )?;
         self.registry.network_id_service =
             FixedNetworkIdService::new(runtime.network_id().unwrap_or(0));
@@ -10701,8 +10711,8 @@ impl ApplicationRoot {
             .unwrap_or(load_base);
         self.load_fee_track.set_remote_fee(remote_fee);
 
-        // Record the accepted ledger's base fee separately for cluster/base
-        // fee tracking and RPC presentation.
+        // Record the accepted ledger's base fee for reporting only; it is
+        // not a load factor.
         self.load_fee_track
             .update_from_validated_ledger(validated.fees().base);
 
@@ -12020,6 +12030,10 @@ impl TransactionCloseTimeSource for ApplicationRoot {
 impl QueueTxQClosedLedgerAppSource<AppClosedLedgerTxQView<'_>> for ApplicationRoot {
     fn validated_fee_levels(&self, view: &AppClosedLedgerTxQView<'_>) -> Vec<u64> {
         self.validated_fee_levels_for_closed_ledger(view.ledger)
+    }
+
+    fn closed_ledger_fee_sample(&self, view: &AppClosedLedgerTxQView<'_>) -> (usize, Vec<u64>) {
+        self.closed_ledger_fee_sample(view.ledger)
     }
 }
 

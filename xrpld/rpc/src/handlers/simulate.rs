@@ -13,6 +13,8 @@ pub struct SimulateSource;
 pub fn do_simulate<Runtime: RpcRuntime>(
     ctx: &RpcRequestContext<'_, SimulateSource, Runtime>,
 ) -> Result<JsonValue, Status> {
+    // rippled `doSimulate`: `context.loadType = kFeeHeavyBurdenRpc` first.
+    crate::state::request_load::set_load_type(crate::state::context::RpcLoadType::HeavyBurden);
     // `../rippled/src/xrpld/rpc/handlers/transaction/Simulate.cpp::doSimulate`
     // returns RpcNotImpl for ttBATCH before TxQ::apply. Decode either request
     // form first: this also preserves that result for a raw Batch whose Rust

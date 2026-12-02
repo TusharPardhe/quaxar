@@ -463,6 +463,9 @@ pub fn do_gateway_balances<S: GatewayBalancesSource>(
         return result;
     };
 
+    // rippled `doGatewayBalances`: `context.loadType = kFeeHeavyBurdenRpc`
+    // once the account parses.
+    crate::state::request_load::set_load_type(crate::state::context::RpcLoadType::HeavyBurden);
     let object = ensure_object(&mut result);
     object.insert(
         "account".to_owned(),

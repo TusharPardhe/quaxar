@@ -436,6 +436,9 @@ pub fn do_account_channels<S: AccountChannelsSource>(
         );
     }
 
+    // rippled `doAccountChannels`: `context.loadType = kFeeMediumBurdenRpc` on
+    // success.
+    crate::state::request_load::set_load_type(crate::state::context::RpcLoadType::MediumBurden);
     let object = ensure_object(&mut result);
     object.insert(
         "account".to_owned(),

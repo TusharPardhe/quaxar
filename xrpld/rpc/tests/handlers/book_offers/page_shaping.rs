@@ -404,3 +404,42 @@ fn book_offers_xrp_with_issuer_rejected() {
     let response = result_object(response);
     assert!(response.contains_key("error") || response.contains_key("error_message"));
 }
+
+/// rippled `doBookOffers` sets `context.loadType = kFeeMediumBurdenRpc`
+/// after `getBookPage`; a rejected request keeps the Reference charge.
+#[test]
+fn book_offers_charges_medium_burden_after_the_page() {
+    let source = FakeSource {
+        ledger: Some(closed_ledger()),
+        client_jobs: 0,
+    };
+    let runtime = FakeRuntime::default();
+    let issuer = sample_account(0x22);
+    let book = |taker: Option<JsonValue>| {
+        let mut entries = vec![
+            (
+                "taker_pays",
+                object([("currency", JsonValue::String("XRP".to_owned()))]),
+            ),
+            (
+                "taker_gets",
+                object([
+                    ("currency", JsonValue::String("USD".to_owned())),
+                    ("issuer", JsonValue::String(to_base58(issuer))),
+                ]),
+            ),
+        ];
+        if let Some(taker) = taker {
+            entries.push(("taker", taker));
+        }
+        object(entries)
+    };
+
+    let (result, load_type) = rpc::with_load_type_scope(|| run(book(None), &source, &runtime));
+    assert!(!result_object(result).contains_key("error"));
+    assert_eq!(load_type, rpc::RpcLoadType::MediumBurden);
+
+    let (_, load_type) =
+        rpc::with_load_type_scope(|| run(book(Some(JsonValue::Bool(true))), &source, &runtime));
+    assert_eq!(load_type, rpc::RpcLoadType::Reference);
+}

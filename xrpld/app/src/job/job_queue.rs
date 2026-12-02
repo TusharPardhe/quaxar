@@ -26,14 +26,9 @@
 //!   mechanism for RPC handlers) is out of scope for this phase. Nothing
 //!   in the consensus/RCL rewrite path (Phases 5-7) requires coroutine
 //!   support; it is deferred to whenever RPC handler code needs it.
-//! - `LoadMonitor`/`PerfLog`/`beast::insight::Collector` integration
-//!   (latency histograms, overload detection, metrics hooks) is omitted.
-//!   These are diagnostic/observability concerns layered on top of a
-//!   working scheduler, not part of the scheduling algorithm itself, and
-//!   are deferred to whenever the app wires up its metrics story.
-//! - `getJson`/`isOverloaded` diagnostic surfaces are omitted for the same
-//!   reason `Consensus::getJson` was omitted presentation
-//!   concerns belong at a higher layer once the underlying data exists.
+//! - `PerfLog` and `beast::insight::Collector` hooks are not ported. Each
+//!   job type does have rippled's `LoadMonitor` (see `crate::load::load_monitor`),
+//!   which feeds `get_json` and `is_overloaded`.
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -231,20 +226,8 @@ struct JobQueueInner {
     stopping: AtomicBool,
     stopped: AtomicBool,
     next_index: AtomicU64,
-    /// Total jobs ever completed (waiting + running + deferred history),
-    /// used by [`JobQueue::is_overloaded`]'s simple heuristic and
-    /// [`JobQueue::get_json`]'s diagnostic summary.
+    /// Total load events recorded through [`JobQueue::add_load_events`].
     load_events: AtomicU64,
-    /// Cumulative count of jobs ever deferred (submitted while their type
-    /// was at its concurrency limit). Unlike the per-type `deferred`
-    /// counter in [`JobTypeCounters`] (which resets to zero once the
-    /// backlog drains), this never decreases -- it exists so
-    /// [`JobQueue::is_overloaded`] can still report recent overload
-    /// pressure even after the jobs that caused it have already finished
-    /// running, matching the reference's higher-level intent of flagging
-    /// a queue that recently couldn't keep up, not just its
-    /// instantaneous state at the moment of the check.
-    ever_deferred: AtomicU64,
     workers: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -372,7 +355,6 @@ impl JobQueue {
             stopped,
             next_index,
             load_events,
-            ever_deferred: AtomicU64::new(0),
             workers: Mutex::new(Vec::new()),
         });
 
@@ -456,9 +438,6 @@ impl JobQueue {
             // slot frees up), but track it as deferred for bookkeeping
             // parity with the reference's `data.deferred` counter.
             counters.deferred += 1;
-            self.inner
-                .ever_deferred
-                .fetch_add(1, AtomicOrdering::Relaxed);
         }
         counters.waiting += 1;
         state.queue.push(job);
@@ -502,12 +481,9 @@ impl JobQueue {
             .sum()
     }
 
-    /// Record `count` completed jobs of `job_type` having taken `elapsed`
-    /// each, for the overload heuristic and diagnostic summary. Matches
-    /// the reference's `JobQueue::addLoadEvents`, minus the latency
-    /// histogram this port omits (see module-level deviation note) --
-    /// only the count is tracked, which is enough to detect a queue
-    /// that never stops accumulating load.
+    /// rippled `JobQueue::addLoadEvents`: record `count` events of
+    /// `job_type` that took `elapsed` in total in the type's `LoadMonitor`,
+    /// which `is_overloaded` and `get_json` read.
     pub fn add_load_events(&self, job_type: JobType, count: u64, elapsed: std::time::Duration) {
         self.inner
             .load_events
@@ -569,28 +545,18 @@ impl JobQueue {
         Some(())
     }
 
-    /// Whether the queue is under enough sustained load to be considered
-    /// overloaded. Matches `JobQueue::isOverloaded`'s intent (the
-    /// reference checks whether any job type's average latency exceeds
-    /// its configured threshold); this port instead flags overload
-    /// whenever the queue has ever had to defer a job past its
-    /// concurrency limit, since per-type latency histograms are out of
-    /// scope (see module-level deviation note) but a saturated job type
-    /// is exactly the condition those latency thresholds are meant to
-    /// detect. Uses the cumulative [`JobQueueInner::ever_deferred`]
-    /// counter (rather than the transient per-type `deferred` count,
-    /// which resets once the backlog drains) so a brief overload spike
-    /// stays visible to callers that check after the triggering jobs
-    /// have already finished running.
+    /// rippled `JobQueue::isOverloaded`: whether any job type's decayed
+    /// average or peak latency is over that type's target
+    /// (`LoadMonitor::isOver`). A type at its concurrency limit, or a long
+    /// queue, is not overload by itself; only latency is. Like rippled's,
+    /// the answer clears on its own as the latency samples decay.
     pub fn is_overloaded(&self) -> bool {
-        self.inner.ever_deferred.load(AtomicOrdering::Relaxed) > 0
-            || self
-                .inner
-                .state
-                .lock()
-                .counters
-                .values()
-                .any(|c| c.waiting > 1_000)
+        self.inner
+            .state
+            .lock()
+            .counters
+            .values_mut()
+            .any(|c| c.load.is_over())
     }
 
     /// rippled `JobQueue::getJson`: `threads` and a `job_types` array with
@@ -976,6 +942,61 @@ mod tests {
         }
         jq.rendezvous();
         assert_eq!(jq.job_count_total(JobType::JtClient), 0);
+        jq.stop();
+    }
+
+    // rippled `JobQueue::isOverloaded` is true only while some job type's
+    // decayed latency is over its target. Hitting a type's concurrency limit
+    // is not overload, and neither is a long queue on its own.
+
+    #[test]
+    fn deferring_a_job_at_its_limit_does_not_mark_the_queue_overloaded() {
+        let jq = JobQueue::new(4);
+        assert_eq!(JobType::JtPack.limit(), 1);
+        assert!(jq.add_job(JobType::JtPack, "first", || {}));
+        assert!(jq.add_job(JobType::JtPack, "second, deferred", || {}));
+        jq.rendezvous();
+        assert!(
+            !jq.is_overloaded(),
+            "a job that waited for its type's limit and then ran quickly is not overload"
+        );
+        jq.stop();
+    }
+
+    #[test]
+    fn a_long_queue_without_slow_jobs_is_not_overloaded() {
+        let jq = JobQueue::new(1);
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        assert!(jq.add_job(JobType::JtWal, "gate", move || {
+            gate_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        }));
+        gate_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("gate job should start");
+        for _ in 0..1_001 {
+            assert!(jq.add_job(JobType::JtClient, "queued", || {}));
+        }
+        assert_eq!(jq.job_count(JobType::JtClient), 1_001);
+        assert!(
+            !jq.is_overloaded(),
+            "no job type has recorded latency over its target yet"
+        );
+        release_tx.send(()).unwrap();
+        jq.rendezvous();
+        jq.stop();
+    }
+
+    #[test]
+    fn a_job_type_over_its_latency_target_marks_the_queue_overloaded() {
+        let jq = JobQueue::new(1);
+        let info = JobType::JtClientRpc.info();
+        assert_eq!(info.avg_latency, Duration::from_millis(2_000));
+        assert_eq!(info.peak_latency, Duration::from_millis(5_000));
+        assert!(!jq.is_overloaded());
+        jq.add_load_events(JobType::JtClientRpc, 1, Duration::from_secs(10));
+        assert!(jq.is_overloaded(), "clientRPC latency is over its target");
         jq.stop();
     }
 }

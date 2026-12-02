@@ -624,3 +624,43 @@ fn account_tx_rejects_non_boolean_forward_in_v2() {
         ))
     );
 }
+
+/// rippled `doAccountTxJson` parses the arguments (including the marker),
+/// then `doAccountTxHelp` sets `context.loadType = kFeeMediumBurdenRpc`
+/// before `getLedgerRange`. A bad marker keeps the Reference charge; a ledger
+/// range error is charged medium.
+#[test]
+fn account_tx_charges_medium_burden_after_argument_parsing() {
+    let source = source();
+    let account_text = protocol::to_base58(account(1));
+    let charge = |extra: Vec<(&'static str, JsonValue)>| {
+        let mut entries = vec![("account", JsonValue::String(account_text.clone()))];
+        entries.extend(extra);
+        let params = object(entries);
+        rpc::with_load_type_scope(|| do_account_tx(&params, RpcRole::User, 2, &source))
+    };
+
+    let (result, load_type) = charge(vec![
+        ("ledger_index_min", JsonValue::Unsigned(22)),
+        ("ledger_index_max", JsonValue::Unsigned(22)),
+    ]);
+    assert!(
+        matches!(&result, JsonValue::Object(object) if !object.contains_key("error")),
+        "{result:?}"
+    );
+    assert_eq!(load_type, rpc::RpcLoadType::MediumBurden);
+
+    let (result, load_type) = charge(vec![(
+        "marker",
+        object([("ledger", JsonValue::String("x".to_owned()))]),
+    )]);
+    assert!(matches!(&result, JsonValue::Object(object) if object.contains_key("error")));
+    assert_eq!(load_type, rpc::RpcLoadType::Reference);
+
+    let (result, load_type) = charge(vec![("ledger_hash", JsonValue::String("99".repeat(32)))]);
+    assert!(
+        matches!(&result, JsonValue::Object(object) if object.contains_key("error")),
+        "{result:?}"
+    );
+    assert_eq!(load_type, rpc::RpcLoadType::MediumBurden);
+}

@@ -51,6 +51,14 @@ pub trait QueueTxQClosedLedgerView {
 
 pub trait QueueTxQClosedLedgerAppSource<View> {
     fn validated_fee_levels(&self, view: &View) -> Vec<FeeLevel64>;
+
+    /// rippled `FeeMetrics::update` inputs: the number of transactions in
+    /// the closed ledger, and the fee levels of those whose level could be
+    /// computed. By default every transaction has a level.
+    fn closed_ledger_fee_sample(&self, view: &View) -> (usize, Vec<FeeLevel64>) {
+        let levels = self.validated_fee_levels(view);
+        (levels.len(), levels)
+    }
 }
 
 pub trait QueueTxQRequiredFeeTxSource<Account> {
@@ -441,7 +449,7 @@ where
         App: QueueTxQClosedLedgerAppSource<View>,
         View: QueueTxQClosedLedgerView,
     {
-        let validated_fee_levels = app.validated_fee_levels(view);
+        let (closed_tx_count, validated_fee_levels) = app.closed_ledger_fee_sample(view);
         let ledger_seq = view.ledger_seq();
         let by_fee_candidates = self
             .live_owner()
@@ -466,7 +474,8 @@ where
             })
             .collect::<Vec<_>>();
 
-        self.live_owner_mut().process_closed_ledger(
+        self.live_owner_mut().process_closed_ledger_with_tx_count(
+            closed_tx_count,
             &validated_fee_levels,
             by_fee_candidates,
             ledger_seq,

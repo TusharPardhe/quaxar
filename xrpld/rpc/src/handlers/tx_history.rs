@@ -83,6 +83,9 @@ pub fn do_tx_history<S: TxHistorySource>(request: &TxHistoryRequest<'_>, source:
     if !source.tx_tables_enabled() {
         return rpc_error(RpcErrorCode::NotEnabled);
     }
+    // rippled `doTxHistory`: `context.loadType = kFeeMediumBurdenRpc` after
+    // the `useTxTables` check.
+    crate::state::request_load::set_load_type(crate::state::context::RpcLoadType::MediumBurden);
 
     let start_index = match parse_start_index(request.params) {
         Ok(start_index) => start_index,

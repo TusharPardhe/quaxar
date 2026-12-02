@@ -470,6 +470,9 @@ pub fn do_account_offers<S: AccountOffersSource>(
         );
     }
 
+    // rippled `doAccountOffers`: `context.loadType = kFeeMediumBurdenRpc` on
+    // success.
+    crate::state::request_load::set_load_type(crate::state::context::RpcLoadType::MediumBurden);
     let JsonValue::Object(object) = &mut result else {
         unreachable!("result should be an object");
     };

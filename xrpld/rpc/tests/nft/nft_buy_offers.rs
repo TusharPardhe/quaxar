@@ -401,3 +401,28 @@ fn nft_buy_offers_rejects_sell_offer_marker_before_directory_scan() {
         "a sell marker must be rejected before reading the buy-offer directory",
     );
 }
+
+/// rippled `enumerateNFTOffers` sets `context.loadType =
+/// kFeeMediumBurdenRpc` on success; `objectNotFound` keeps the Reference
+/// charge.
+#[test]
+fn nft_buy_offers_charges_medium_burden_on_success() {
+    let nft_id = Uint256::from_array([0x44; 32]);
+    let source = build_source_with_count(nft_id, 3);
+    let (result, load_type) = rpc::with_load_type_scope(|| {
+        do_nft_buy_offers(
+            &request(object([("nft_id", JsonValue::String(nft_id.to_string()))])),
+            &source,
+        )
+    });
+    assert!(!json_object(&result).contains_key("error"), "{result:?}");
+    assert_eq!(load_type, rpc::RpcLoadType::MediumBurden);
+
+    let (_, load_type) = rpc::with_load_type_scope(|| {
+        do_nft_buy_offers(
+            &request(object([("nft_id", JsonValue::String("11".repeat(32)))])),
+            &source,
+        )
+    });
+    assert_eq!(load_type, rpc::RpcLoadType::Reference);
+}

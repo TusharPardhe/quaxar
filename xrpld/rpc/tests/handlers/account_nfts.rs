@@ -596,3 +596,62 @@ fn account_nfts_account_not_found() {
     );
     assert_eq!(result.get("error_code"), Some(&JsonValue::Signed(19)));
 }
+
+/// rippled `doAccountNFTs` returns a page that reaches `limit` before it sets
+/// `context.loadType = kFeeMediumBurdenRpc`; the last page is charged medium.
+#[test]
+fn account_nfts_charges_medium_burden_on_the_last_page_only() {
+    let account = sample_account(0x11);
+    let issuer = sample_account(0x22);
+    let first = make_nft_id(0x0010, 0x0000, issuer, 0x01020304, 1);
+    let second = make_nft_id(0x0011, 0x0032, issuer, 0x11121314, 2);
+    let third = make_nft_id(0x0012, 0x0000, issuer, 0x21222324, 3);
+    let mut source = FakeSource {
+        ledger: Some(closed_ledger()),
+        ..Default::default()
+    };
+    source.account_roots.insert(
+        account,
+        STLedgerEntry::from_type_and_key(
+            LedgerEntryType::AccountRoot,
+            account_keylet(Uint160::from_slice(account.data()).expect("account width")).key,
+        ),
+    );
+    source.nft_pages.insert(
+        nft_page_keylet(
+            nft_page_min_keylet(Uint160::from_slice(account.data()).expect("account width")),
+            third,
+        )
+        .key,
+        make_nft_page(account, &[first, second, third]),
+    );
+
+    let paged = object([
+        ("account", JsonValue::String(to_base58(account))),
+        ("limit", JsonValue::Unsigned(2)),
+    ]);
+    let request = AccountNFTsRequest {
+        params: &paged,
+        api_version: 1,
+        role: RpcRole::Admin,
+    };
+    let (result, load_type) = rpc::with_load_type_scope(|| do_account_nfts(&request, &source));
+    assert!(
+        matches!(&result, JsonValue::Object(object) if object.contains_key("marker")),
+        "{result:?}"
+    );
+    assert_eq!(load_type, rpc::RpcLoadType::Reference);
+
+    let all = object([("account", JsonValue::String(to_base58(account)))]);
+    let request = AccountNFTsRequest {
+        params: &all,
+        api_version: 1,
+        role: RpcRole::Admin,
+    };
+    let (result, load_type) = rpc::with_load_type_scope(|| do_account_nfts(&request, &source));
+    assert!(
+        matches!(&result, JsonValue::Object(object) if !object.contains_key("marker")),
+        "{result:?}"
+    );
+    assert_eq!(load_type, rpc::RpcLoadType::MediumBurden);
+}

@@ -182,18 +182,21 @@ fn server_state_reads_integer_load_fields_from_application_source() {
         Some(&JsonValue::String("tracking".to_owned()))
     );
     assert_eq!(state.get("load_base"), Some(&JsonValue::Unsigned(256)));
-    assert_eq!(state.get("load_factor"), Some(&JsonValue::Unsigned(640)));
+    // Fee levels come from the live, empty TxQ (rippled `getServerInfo`
+    // reads `TxQ::getMetrics(*openLedger().current())`), not the injected
+    // close-time report, so they sit at the reference level.
+    assert_eq!(state.get("load_factor"), Some(&JsonValue::Unsigned(512)));
     assert_eq!(
         state.get("load_factor_server"),
         Some(&JsonValue::Unsigned(512))
     );
     assert_eq!(
         state.get("load_factor_fee_escalation"),
-        Some(&JsonValue::Unsigned(640))
+        Some(&JsonValue::Unsigned(256))
     );
     assert_eq!(
         state.get("load_factor_fee_queue"),
-        Some(&JsonValue::Unsigned(300))
+        Some(&JsonValue::Unsigned(256))
     );
     assert_eq!(
         state.get("load_factor_fee_reference"),

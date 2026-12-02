@@ -274,3 +274,21 @@ fn tx_history_inserts_deliver_max() {
     assert_eq!(offer.get("ledger_index"), Some(&JsonValue::Unsigned(45)));
     assert!(!offer.contains_key("DeliverMax"));
 }
+
+/// rippled `doTxHistory`: `context.loadType = kFeeMediumBurdenRpc` after the
+/// `useTxTables` check.
+#[test]
+fn tx_history_charges_medium_burden_when_tables_are_enabled() {
+    let request = TxHistoryRequest {
+        params: &object([]),
+        role: ledger_lookup::RpcRole::User,
+        api_version: 1,
+    };
+    let disabled = FakeTxHistorySource::new(false, BTreeMap::new());
+    let (_, load_type) = rpc::with_load_type_scope(|| do_tx_history(&request, &disabled));
+    assert_eq!(load_type, rpc::RpcLoadType::Reference);
+
+    let enabled = FakeTxHistorySource::new(true, BTreeMap::new());
+    let (_, load_type) = rpc::with_load_type_scope(|| do_tx_history(&request, &enabled));
+    assert_eq!(load_type, rpc::RpcLoadType::MediumBurden);
+}

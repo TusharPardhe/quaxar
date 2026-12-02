@@ -11,6 +11,8 @@ pub fn do_ledger_request<Runtime: RpcRuntime>(
     ctx: &RpcRequestContext<'_, LedgerRequestSource, Runtime>,
 ) -> Result<JsonValue, Status> {
     tracing::debug!(target: "rpc", method = "ledger_request", "RPC request received");
+    // rippled `doLedgerRequest`: `context.loadType = kFeeHeavyBurdenRpc`.
+    crate::state::request_load::set_load_type(crate::state::context::RpcLoadType::HeavyBurden);
     let JsonValue::Object(params) = ctx.params else {
         return Err(Status::new(RpcErrorCode::InvalidParams));
     };

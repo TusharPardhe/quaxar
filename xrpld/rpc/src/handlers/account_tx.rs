@@ -437,8 +437,11 @@ pub fn do_account_tx<S: AccountTxSource>(
         let forward = parse_bool_field(params, "forward", api_version)?;
         let limit = read_limit_field(params, role, Tuning::ACCOUNT_TX)?;
         let specifier = parse_ledger_specifier(params, api_version)?;
-        let ledger_range = ledger_range_from_params(source, params, api_version, specifier)?;
         let marker = parse_marker(params)?;
+        // rippled `doAccountTxHelp`: `context.loadType = kFeeMediumBurdenRpc`
+        // after the arguments parse and before `getLedgerRange`.
+        crate::state::request_load::set_load_type(crate::state::context::RpcLoadType::MediumBurden);
+        let ledger_range = ledger_range_from_params(source, params, api_version, specifier)?;
         let query = AccountTxQuery {
             account: account_id,
             ledger: specifier,

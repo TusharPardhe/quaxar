@@ -67,6 +67,25 @@ impl Cluster {
         }
     }
 
+    /// The cluster load fee rippled computes after each `TMCluster`
+    /// (`PeerImp::onMessage`): the median `load_fee` of the members that
+    /// reported at or after `threshold` (rippled uses now minus 90 s), or 0
+    /// when none did. With an even count the upper middle value is used, as
+    /// `nth_element(fees.size() / 2)` picks.
+    pub fn load_fee_median(&self, threshold: SystemTime) -> u32 {
+        let mut fees = Vec::new();
+        self.for_each(|node| {
+            if node.report_time() >= threshold {
+                fees.push(node.load_fee());
+            }
+        });
+        if fees.is_empty() {
+            return 0;
+        }
+        let index = fees.len() / 2;
+        *fees.select_nth_unstable(index).1
+    }
+
     pub fn load(&self, entries: &[String]) -> bool {
         for entry in entries {
             let trimmed = entry.trim();
@@ -100,6 +119,38 @@ mod tests {
     use protocol::{KeyType, SecretKey, derive_public_key};
 
     use super::Cluster;
+
+    fn key(seed: u8) -> protocol::PublicKey {
+        derive_public_key(KeyType::Secp256k1, &SecretKey::from_bytes([seed; 32]))
+            .expect("public key")
+    }
+
+    #[test]
+    fn load_fee_median_uses_fresh_reports_only() {
+        let cluster = Cluster::new();
+        let now = SystemTime::now();
+        let threshold = now - Duration::from_secs(90);
+        assert_eq!(cluster.load_fee_median(threshold), 0, "no members");
+
+        cluster.update(key(1), "a", 256, now);
+        cluster.update(key(2), "b", 1_024, now - Duration::from_secs(10));
+        cluster.update(key(3), "c", 512, now - Duration::from_secs(30));
+        cluster.update(key(4), "stale", 9_999, now - Duration::from_secs(91));
+        assert_eq!(cluster.load_fee_median(threshold), 512);
+
+        cluster.update(key(5), "d", 2_048, now);
+        assert_eq!(
+            cluster.load_fee_median(threshold),
+            1_024,
+            "even count: the upper middle value, as nth_element(size / 2)"
+        );
+
+        assert_eq!(
+            cluster.load_fee_median(now + Duration::from_secs(1)),
+            0,
+            "all stale"
+        );
+    }
 
     #[test]
     fn cluster_update_ignores_stale_reports() {

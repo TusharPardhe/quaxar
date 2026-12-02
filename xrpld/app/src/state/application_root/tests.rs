@@ -3652,24 +3652,12 @@ fn application_root_load_manager_fee_change_publishes_server_subscription_event(
             .expect("load manager fee-change subscriber should receive notification");
     });
 
-    let (started_tx, started_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
-    assert!(app.job_queue().add_job(
-        crate::job::job_types::JobType::JtPack,
-        "hold JQ slot",
-        move || {
-            started_tx.send(()).expect("holding job should start");
-            release_rx.recv().expect("holding job should release");
-        },
-    ));
-    started_rx
-        .recv_timeout(std::time::Duration::from_secs(5))
-        .expect("holding JQ job should start");
-    assert!(app.job_queue().add_job(
-        crate::job::job_types::JobType::JtPack,
-        "queue overload",
-        || {},
-    ));
+    // rippled's overload signal: a job type over its latency target.
+    app.job_queue().add_load_events(
+        crate::job::job_types::JobType::JtClientRpc,
+        1,
+        std::time::Duration::from_secs(10),
+    );
     assert!(
         app.job_queue().is_overloaded(),
         "JQ should drive fee raising"
@@ -3682,7 +3670,6 @@ fn application_root_load_manager_fee_change_publishes_server_subscription_event(
     let fee_before = app.load_fee_track().local_fee();
     app.load_manager().start();
     app.load_manager().stop();
-    release_tx.send(()).expect("holding JQ job should release");
     assert!(app.load_fee_track().local_fee() > fee_before);
 
     let (stream, payload) = receiver

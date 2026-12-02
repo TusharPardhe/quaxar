@@ -180,8 +180,12 @@ pub trait RpcRuntime {
         Status::OK
     }
 
+    /// rippled `doPeers` without an overlay: no peers, an empty cluster.
     fn peers_get(&self) -> JsonValue {
-        protocol::json!({ "peers": [] })
+        crate::handlers::peers::peers_response(
+            Vec::new(),
+            JsonValue::Object(std::collections::BTreeMap::new()),
+        )
     }
 
     fn can_delete_get(&self) -> u32 {
@@ -260,8 +264,12 @@ impl RpcRuntime for ApplicationRoot {
         Some(self)
     }
 
+    /// rippled `getJobCountGE(JtClient)`, plus RPC requests waiting for a
+    /// handler lane (they are `JtClient` coroutine jobs in rippled).
     fn client_job_count(&self) -> u32 {
-        u32::try_from(self.job_queue().job_count_ge(JobType::JtClient)).unwrap_or(u32::MAX)
+        crate::state::request_load::client_job_count_with_waiting_rpc(
+            self.job_queue().job_count_ge(JobType::JtClient),
+        )
     }
 
     fn has_current_ledger(&self) -> bool {
@@ -349,14 +357,7 @@ impl RpcRuntime for ApplicationRoot {
     }
 
     fn peers_get(&self) -> JsonValue {
-        self.overlay_runtime()
-            .as_ref()
-            .map(|o| {
-                let overlay = o.overlay();
-                let peers = overlay.peers_json();
-                protocol::json!({ "peers": peers })
-            })
-            .unwrap_or_else(|| protocol::json!({ "peers": [] }))
+        crate::handlers::peers::application_peers_json(self)
     }
 
     fn can_delete_get(&self) -> u32 {
