@@ -53,7 +53,7 @@ port_peer
 | `user`, `password` | Optional basic-auth credentials for ordinary requests. |
 | `admin_user`, `admin_password` | Optional basic-auth credentials for admin requests. |
 | `ssl_key`, `ssl_cert`, `ssl_chain`, `ssl_ciphers` | TLS key, certificate, chain and ciphers. |
-| `limit` | Connection limit. An HTTP or WebSocket port reserves at least 256 file descriptors; a peer port reserves twice its limit. |
+| `limit` | Connection limit, `0` (the default) for none. As in rippled, a new connection is closed when the port's open HTTP sessions, counting it, reach the limit, so `limit = 3` admits two at a time. A connection stops counting once it upgrades to WebSocket or is handed to the overlay as a peer. An HTTP or WebSocket port reserves at least 256 file descriptors; a peer port reserves twice its limit. |
 | `send_queue_limit` | Per-client WebSocket send queue, `1`–`65535`, default `100`. A client that falls this far behind is disconnected, as in rippled. Read from the `[port_*]` section only. |
 
 ## Resources
@@ -245,7 +245,10 @@ recommended value before stalls begin.
 
 ### `[database_path]`
 
-Directory for the relational (SQLite) databases.
+Directory for the relational (SQLite) databases, including `wallet.db`, which
+holds the node identity, peer reservations and saved manifests. In standalone
+mode (except with `--load`, `--replay` or a ledger file) these databases are
+temporary, as in rippled.
 
 ## History
 
@@ -326,7 +329,9 @@ always tries to stay connected to.
 
 `[node_seed]` is a base58 seed for the node identity: the key the peer
 handshake signs with and `server_info` reports as `pubkey_node`. Without it the
-identity is generated once and kept in the wallet database, as in rippled.
+identity is generated once and kept in `[database_path]/wallet.db`, as in
+rippled. `--nodeid <seed>` overrides both for one run, and `--newnodeid`
+replaces the stored identity.
 
 `[cluster_nodes]` lists trusted nodes, one per line as `<node public key>
 [name]`. Members send each other a report every 10 seconds, and each node's

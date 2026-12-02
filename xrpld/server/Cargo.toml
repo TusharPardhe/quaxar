@@ -15,7 +15,6 @@ quaxar-metrics = { path = "../metrics" }
 app = { path = "../app" }
 overlay = { path = "../overlay" }
 axum = { version = "0.8", features = ["json", "ws"] }
-axum-server = { version = "0.8.0", features = ["tls-rustls"] }
 basics = { path = "../../xrpl/basics" }
 base64 = "0.22"
 bytes = "1.11.1"

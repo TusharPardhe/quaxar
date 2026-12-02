@@ -722,9 +722,10 @@ impl ManagedComponent for AppOverlayRuntime {
             let listener = tokio::net::TcpListener::from_std(listener).map_err(|error| {
                 self.rollback_started(format!("overlay peer listener adoption failed: {error}"))
             })?;
-            let acceptor = self.overlay.bind(listener).map_err(|error| {
+            let mut acceptor = self.overlay.bind(listener).map_err(|error| {
                 self.rollback_started(format!("overlay peer listener TLS setup failed: {error}"))
             })?;
+            acceptor.port_limit = overlay::PortConnectionLimit::new(listener_setup.limit);
             let task = self.overlay.spawn_listener(acceptor);
             *self
                 .listener_task

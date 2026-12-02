@@ -3,6 +3,7 @@ pub mod connect_attempt;
 pub mod handshake;
 pub mod inbound;
 pub mod message;
+pub mod port_limit;
 pub mod protocol_version;
 pub mod router;
 pub mod session;

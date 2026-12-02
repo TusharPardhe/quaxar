@@ -331,6 +331,8 @@ impl From<std::io::Error> for OverlayError {
 pub struct OverlayAcceptor {
     pub listener: Arc<TcpListener>,
     pub acceptor: Arc<openssl::ssl::SslAcceptor>,
+    /// The peer port's `limit` (rippled `ServerHandler::onAccept`).
+    pub port_limit: crate::PortConnectionLimit,
 }
 
 #[derive(Debug, Clone)]
@@ -2266,6 +2268,7 @@ impl OverlayImpl {
         Ok(OverlayAcceptor {
             listener: Arc::new(listener),
             acceptor,
+            port_limit: crate::PortConnectionLimit::default(),
         })
     }
 
@@ -2310,6 +2313,10 @@ impl OverlayImpl {
         if self.is_stopping() || *stop_requested.borrow() {
             return Ok(());
         }
+        let Some(port_slot) = acceptor.port_limit.accept() else {
+            tracing::trace!(target: "overlay", ip = %remote_address, "peer port is full; dropping");
+            return Ok(());
+        };
 
         // Door::doAccept creates and starts an independent SSLHTTPPeer for
         // every accepted socket before accepting again. Do the equivalent
@@ -2319,6 +2326,7 @@ impl OverlayImpl {
             remote_address,
             stop_requested,
             Arc::clone(&acceptor.acceptor),
+            Some(port_slot),
         ));
         Ok(())
     }
@@ -2327,10 +2335,14 @@ impl OverlayImpl {
     /// The server owns the socket only until it identifies a peer TLS ClientHello;
     /// this method then follows the same OverlayImpl::onHandoff path as a
     /// dedicated peer listener.
+    ///
+    /// `port_slot` is the shared port's connection count; it is released once
+    /// the HTTP request has been read and the peer handshake begins.
     pub fn spawn_handoff(
         &self,
         tcp_stream: TcpStream,
         remote_address: SocketAddr,
+        port_slot: Option<crate::PortConnection>,
     ) -> JoinHandle<Result<(), OverlayError>> {
         let stop_requested = self.stop_requested.subscribe();
         let acceptor = match self.setup.server_ssl_acceptor.clone() {
@@ -2341,7 +2353,13 @@ impl OverlayImpl {
                 });
             }
         };
-        self.spawn_tracked_inbound_transport(tcp_stream, remote_address, stop_requested, acceptor)
+        self.spawn_tracked_inbound_transport(
+            tcp_stream,
+            remote_address,
+            stop_requested,
+            acceptor,
+            port_slot,
+        )
     }
 
     /// Own every accepted transport until it either exits before activation or
@@ -2353,13 +2371,20 @@ impl OverlayImpl {
         remote_address: SocketAddr,
         stop_requested: watch::Receiver<bool>,
         acceptor: Arc<openssl::ssl::SslAcceptor>,
+        port_slot: Option<crate::PortConnection>,
     ) -> JoinHandle<Result<(), OverlayError>> {
         let this = self.clone_for_tasks();
         let tracker = Arc::clone(&self.session_tasks);
         tracker.begin();
         tokio::spawn(async move {
             let result = this
-                .handle_inbound_stream(tcp_stream, remote_address, stop_requested, acceptor)
+                .handle_inbound_stream(
+                    tcp_stream,
+                    remote_address,
+                    stop_requested,
+                    acceptor,
+                    port_slot,
+                )
                 .await;
             tracker.complete();
             result
@@ -2372,6 +2397,7 @@ impl OverlayImpl {
         remote_address: SocketAddr,
         mut stop_requested: watch::Receiver<bool>,
         acceptor: Arc<openssl::ssl::SslAcceptor>,
+        port_slot: Option<crate::PortConnection>,
     ) -> Result<(), OverlayError> {
         tracing::debug!(target: "overlay", ip = %remote_address, "Inbound connection accepted");
         // The transport remains independently bounded by the TLS and HTTP
@@ -2491,6 +2517,9 @@ impl OverlayImpl {
             return Ok(());
         }
 
+        // rippled: the port counts the connection while it is an HTTP
+        // session; the handoff to the overlay ends that session.
+        drop(port_slot);
         let handoff = self.handoff.on_handoff(&request, remote_address);
         let mut accepted_peer = None;
         let (response, response_wire) = match handoff {
