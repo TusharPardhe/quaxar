@@ -33,7 +33,7 @@ use protocol::{
 };
 use quaxar_core::{
     DatabaseCon, LEDGER_DB_INIT, LEDGER_DB_NAME, TRANSACTION_DB_INIT, TRANSACTION_DB_NAME,
-    build_database_con_setup,
+    WALLET_DB_INIT, WALLET_DB_NAME, build_database_con_setup,
 };
 use rusqlite::{OptionalExtension, params};
 use shamap::family::{
@@ -911,8 +911,9 @@ pub fn build_bootstrap_root(
     let _ = root.load_peer_reservations()?;
     let _ = root.load_cluster_nodes_from_config(config)?;
 
-    // rippled Application::setup -> getNodeIdentity: `[node_seed]` when set,
-    // otherwise the wallet database's identity (generated once). It is
+    // rippled Application::setup -> getNodeIdentity: `--nodeid`, then
+    // `[node_seed]`, then the wallet database's identity (generated once;
+    // `--newnodeid` clears it first). It is
     // loaded before the overlay, whose handshake signs with it.
     {
         let node_seed = config.exists("node_seed").then(|| {
@@ -923,11 +924,15 @@ pub fn build_bootstrap_root(
                 .cloned()
                 .unwrap_or_default()
         });
-        let identity = match node_seed {
-            Some(seed) => crate::state::node_identity::node_identity_from_config_seed(&seed)
-                .map_err(|error| error.to_string())?,
-            None => crate::state::node_identity::load_or_generate_node_identity(&root.wallet_db()),
-        };
+        let identity = crate::state::node_identity::get_node_identity(
+            &crate::state::node_identity::NodeIdentityOptions {
+                node_id: options.nodeid.clone(),
+                new_node_id: options.newnodeid,
+            },
+            node_seed.as_deref(),
+            root.wallet_db().as_ref(),
+        )
+        .map_err(|error| error.to_string())?;
         root.set_node_identity(identity);
     }
 
@@ -4647,6 +4652,22 @@ fn attach_relational_database_if_configured(
         Duration::from_millis(0),
     ));
     let _ = root.attach_relational_database(Some(relational));
+
+    // rippled initRelationalDatabase -> makeWalletDB: the wallet database
+    // (node identity, peer reservations, manifests) lives at
+    // `[database_path]/wallet.db`, or is temporary in standalone mode, and
+    // does not use the global pragma.
+    let wallet_setup = quaxar_core::DatabaseConSetup {
+        common_pragma: None,
+        ..setup.clone()
+    };
+    let wallet_db = Arc::new(DatabaseCon::new_from_setup(
+        &wallet_setup,
+        WALLET_DB_NAME,
+        &[],
+        WALLET_DB_INIT,
+    )?);
+    root.set_wallet_db(wallet_db, setup.data_dir.clone());
 
     // Open rdb::LedgerDb for header persistence (compatibility: the reference source Ledgers table).
     // Used on restart to load the last validated ledger without peer re-acquisition.

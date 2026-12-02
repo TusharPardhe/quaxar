@@ -19,6 +19,7 @@ pub use transport::connect_attempt;
 pub use transport::handshake;
 pub use transport::inbound;
 pub use transport::message;
+pub use transport::port_limit;
 pub use transport::protocol_version;
 pub use transport::router;
 pub use transport::session;
@@ -79,6 +80,7 @@ pub use slot::{
 };
 pub use squelch::Squelch;
 pub use traffic_count::{TrafficCategory, TrafficCount, TrafficStats};
+pub use transport::port_limit::{PortConnection, PortConnectionLimit};
 pub use tuning::{
     CHECK_IDLE_PEERS, CONVERGED_LEDGER_LIMIT, DIVERGED_LEDGER_LIMIT, DROP_SEND_QUEUE,
     HARD_MAX_REPLY_NODES, MAX_DIVERGED_TIME, MAX_QUERY_DEPTH, MAX_UNKNOWN_TIME,

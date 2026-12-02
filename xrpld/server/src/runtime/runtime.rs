@@ -3,7 +3,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
-use axum::serve::ListenerExt;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::service::TowerToHyperService;
 use tower::Service;
@@ -356,43 +355,56 @@ where
                     }
                 };
 
-                let rustls_config = policy
-                    .tls_config
-                    .map(axum_server::tls_rustls::RustlsConfig::from_config);
+                // The TLS handshake deadline axum-server's rustls acceptor used.
+                const TLS_HANDSHAKE_TIMEOUT: std::time::Duration =
+                    std::time::Duration::from_secs(10);
+                let tls_acceptor = policy.tls_config.clone().map(tokio_rustls::TlsAcceptor::from);
+                let port_limit = overlay::PortConnectionLimit::new(policy.limit);
 
                 let _ = ready_tx.send(Ok(()));
                 runtime.block_on(async move {
-                    let addr = listener.local_addr().expect("failed to get local addr");
-
+                    let bound_listener = match tokio::net::TcpListener::from_std(listener) {
+                        Ok(listener) => listener,
+                        Err(error) => {
+                            tracing::warn!(target: "server", "server runtime listener adoption failed: {error}");
+                            return;
+                        }
+                    };
                     let router = server
                         .router()
                         .into_make_service_with_connect_info::<SocketAddr>();
-
                     // rippled ServerHandler owns a mixed port once. For the
                     // Rust plain HTTP/WS listener, TLS records are XRPL peer
                     // upgrades; hand their stream to OverlayImpl so its
                     // existing handshake invokes OverlayHandoff::on_handoff.
-                    if let Some(overlay) = peer_handoff.filter(|_| rustls_config.is_none()) {
-                        let bound_listener = tokio::net::TcpListener::from_std(listener)
-                            .expect("failed to adopt shared server listener");
-                        loop {
-                            let accepted = tokio::select! {
-                                _ = Arc::clone(&shutdown).wait_for_shutdown() => break,
-                                result = bound_listener.accept() => match result {
-                                    Ok(accepted) => accepted,
-                                    Err(error) => {
-                                        tracing::warn!(target: "server", "shared listener accept failed: {error}");
-                                        continue;
-                                    }
-                                },
-                            };
-                            let (stream, remote_address) = accepted;
-                            // Small JSON replies must not wait on Nagle +
-                            // delayed-ACK; the writer already coalesces frames.
-                            let _ = stream.set_nodelay(true);
-                            let mut make_service = router.clone();
-                            let overlay = Arc::clone(&overlay);
-                            tokio::spawn(async move {
+                    let peer_handoff = peer_handoff.filter(|_| tls_acceptor.is_none());
+                    loop {
+                        let accepted = tokio::select! {
+                            _ = Arc::clone(&shutdown).wait_for_shutdown() => break,
+                            result = bound_listener.accept() => match result {
+                                Ok(accepted) => accepted,
+                                Err(error) => {
+                                    tracing::warn!(target: "server", "listener accept failed: {error}");
+                                    continue;
+                                }
+                            },
+                        };
+                        let (stream, remote_address) = accepted;
+                        // rippled ServerHandler::onAccept: the port counts
+                        // each HTTP session and drops the connection once the
+                        // count reaches a non-zero `limit`.
+                        let Some(port_slot) = port_limit.accept() else {
+                            tracing::trace!(target: "server", port = %listener_name, %remote_address, "port is full; dropping");
+                            continue;
+                        };
+                        // Small JSON replies must not wait on Nagle +
+                        // delayed-ACK; the writer already coalesces frames.
+                        let _ = stream.set_nodelay(true);
+                        let mut make_service = router.clone();
+                        let overlay = peer_handoff.clone();
+                        let tls_acceptor = tls_acceptor.clone();
+                        tokio::spawn(async move {
+                            if let Some(overlay) = overlay {
                                 let mut first_byte = [0_u8; 1];
                                 let is_peer_tls = stream
                                     .peek(&mut first_byte)
@@ -400,70 +412,61 @@ where
                                     .map(|read| read > 0 && first_byte[0] == 0x16)
                                     .unwrap_or(false);
                                 if is_peer_tls {
-                                    match overlay.spawn_handoff(stream, remote_address).await {
+                                    match overlay
+                                        .spawn_handoff(stream, remote_address, Some(port_slot))
+                                        .await
+                                    {
                                         Ok(Ok(())) => {}
                                         Ok(Err(error)) => tracing::debug!(target: "server", %remote_address, %error, "overlay peer handoff ended"),
                                         Err(error) => tracing::warn!(target: "server", %remote_address, %error, "overlay peer handoff task failed"),
                                     }
                                     return;
                                 }
+                            }
 
-                                let service = match make_service.call(remote_address).await {
-                                    Ok(service) => service,
-                                    Err(error) => match error {},
-                                };
-                                let builder = hyper_util::server::conn::auto::Builder::new(
-                                    TokioExecutor::new(),
-                                );
-                                let connection = builder.serve_connection(
-                                    TokioIo::new(stream),
-                                    TowerToHyperService::new(service),
-                                );
-                                if let Err(error) = connection.await {
-                                    tracing::debug!(target: "server", %remote_address, "shared HTTP/WS connection ended: {error}");
+                            let service = match make_service.call(remote_address).await {
+                                Ok(service) => service,
+                                Err(error) => match error {},
+                            };
+                            let service = TowerToHyperService::new(service);
+                            let builder =
+                                hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+                            // The HTTP session ends when the connection closes
+                            // or upgrades to WebSocket; rippled stops counting
+                            // it on the port at that point.
+                            let result = match tls_acceptor {
+                                Some(tls_acceptor) => {
+                                    let stream = match tokio::time::timeout(
+                                        TLS_HANDSHAKE_TIMEOUT,
+                                        tls_acceptor.accept(stream),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(stream)) => stream,
+                                        Ok(Err(error)) => {
+                                            tracing::debug!(target: "server", %remote_address, "TLS handshake failed: {error}");
+                                            return;
+                                        }
+                                        Err(_) => {
+                                            tracing::debug!(target: "server", %remote_address, "TLS handshake timed out");
+                                            return;
+                                        }
+                                    };
+                                    builder
+                                        .serve_connection_with_upgrades(TokioIo::new(stream), service)
+                                        .await
                                 }
-                            });
-                        }
-                        return;
-                    }
-
-                    if let Some(config) = rustls_config {
-                        let handle = axum_server::Handle::new();
-                        let shutdown_handle = handle.clone();
-                        let shutdown_state = Arc::clone(&shutdown);
-                        tokio::spawn(async move {
-                            shutdown_state.wait_for_shutdown().await;
-                            shutdown_handle.shutdown();
+                                None => {
+                                    builder
+                                        .serve_connection_with_upgrades(TokioIo::new(stream), service)
+                                        .await
+                                }
+                            };
+                            drop(port_slot);
+                            if let Err(error) = result {
+                                tracing::debug!(target: "server", %remote_address, "HTTP/WS connection ended: {error}");
+                            }
                         });
-                        match axum_server::from_tcp_rustls(listener, config) {
-                            Ok(server) => {
-                                let server = server.map(|acceptor| {
-                                    acceptor.acceptor(axum_server::accept::NoDelayAcceptor::new())
-                                });
-                                if let Err(error) = server.handle(handle).serve(router).await {
-                                    tracing::warn!(target: "server",
-                                        "server runtime secure listener stopped with error: {error}"
-                                    );
-                                }
-                            }
-                            Err(error) => {
-                                tracing::warn!(target: "server",
-                                    "server runtime secure listener adoption failed on {addr}: {error}"
-                                );
-                            }
-                        }
-                    } else {
-                        let bound_listener = tokio::net::TcpListener::from_std(listener)
-                            .expect("failed to adopt std listener")
-                            .tap_io(|stream| {
-                                let _ = stream.set_nodelay(true);
-                            });
-                        if let Err(error) = axum::serve(bound_listener, router)
-                            .with_graceful_shutdown(shutdown.wait_for_shutdown())
-                            .await
-                        {
-                            tracing::warn!(target: "server", "server runtime plain listener stopped with error: {error}");
-                        }
                     }
                 });
             })
@@ -740,6 +743,7 @@ mod tests {
             auth: ServerAuthConfig::default(),
             tls_config: None,
             ws_queue_limit: 100,
+            limit: 0,
         }
     }
 
@@ -844,6 +848,165 @@ mod tests {
 
         runtime.stop();
         assert_eq!(dispatcher.calls(), vec!["ping".to_owned()]);
+    }
+
+    /// Write `request` and read until the end of the response headers.
+    /// A closed or reset connection gives whatever was read (usually "").
+    fn exchange(stream: &mut std::net::TcpStream, request: &str) -> String {
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .expect("read timeout should set");
+        let _ = stream.write_all(request.as_bytes());
+        let mut response = Vec::new();
+        let mut chunk = [0_u8; 256];
+        while let Ok(read) = stream.read(&mut chunk) {
+            if read == 0 {
+                break;
+            }
+            response.extend_from_slice(&chunk[..read]);
+            if response.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&response).into_owned()
+    }
+
+    #[test]
+    fn server_runtime_serves_websocket_on_a_port_shared_with_peers() {
+        let tokio_runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let shared = policy("shared", 0, true, true);
+        let mut runtime = ServerRuntime::new(
+            tokio_runtime.handle().clone(),
+            RecordingDispatcher::default(),
+            vec![shared.clone()],
+        );
+        let client_config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("protocol versions")
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+        let overlay = overlay::OverlayImpl::new(
+            overlay::Setup {
+                client_config: Some(Arc::new(client_config)),
+                ..overlay::Setup::default()
+            },
+            Arc::new(AcceptingHandoff),
+        )
+        .expect("overlay");
+        runtime.peer_handoff = Some(Arc::new(overlay));
+        runtime.peer_handoff_listener = Some(shared.socket_addr);
+        runtime.start().expect("runtime should start");
+        let addr = runtime.bound_listener_addrs()[0];
+
+        let frame = {
+            let mut stream = std::net::TcpStream::connect(addr).expect("client should connect");
+            let upgrade = exchange(
+                &mut stream,
+                concat!(
+                    "GET / HTTP/1.1\r\n",
+                    "Host: localhost\r\n",
+                    "Connection: upgrade\r\n",
+                    "Upgrade: websocket\r\n",
+                    "Sec-WebSocket-Version: 13\r\n",
+                    "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+                    "\r\n",
+                ),
+            );
+            assert!(upgrade.starts_with("HTTP/1.1 101"), "{upgrade}");
+            // A masked text frame (zero mask) carrying a ping command.
+            let payload = br#"{"command":"ping","id":1}"#;
+            let mut frame = vec![0x81, 0x80 | payload.len() as u8, 0, 0, 0, 0];
+            frame.extend_from_slice(payload);
+            stream.write_all(&frame).expect("client should write frame");
+            let mut reply = vec![0_u8; 512];
+            let read = stream.read(&mut reply).unwrap_or(0);
+            String::from_utf8_lossy(&reply[..read]).into_owned()
+        };
+        assert!(frame.contains("\"ok\""), "WebSocket reply: {frame:?}");
+
+        runtime.stop();
+    }
+
+    struct AcceptingHandoff;
+
+    impl overlay::overlay_impl::OverlayHandoff for AcceptingHandoff {
+        fn on_handoff(
+            &self,
+            _request: &http::Request<()>,
+            _remote_address: SocketAddr,
+        ) -> overlay::Handoff {
+            overlay::Handoff::Accepted
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn server_runtime_enforces_the_port_connection_limit() {
+        // rippled ServerHandler::onAccept counts each HTTP session on the
+        // port and drops a new connection once `count >= limit`; a
+        // WebSocket upgrade ends the HTTP session and stops counting.
+        const PING: &str = concat!(
+            "POST / HTTP/1.1\r\n",
+            "Host: localhost\r\n",
+            "Content-Type: application/json\r\n",
+            "Content-Length: 40\r\n",
+            "\r\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+        );
+        const UPGRADE: &str = concat!(
+            "GET / HTTP/1.1\r\n",
+            "Host: localhost\r\n",
+            "Connection: upgrade\r\n",
+            "Upgrade: websocket\r\n",
+            "Sec-WebSocket-Version: 13\r\n",
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+            "\r\n",
+        );
+        let mut limited = policy("rpc", 0, true, true);
+        limited.limit = 2;
+        let runtime = ServerRuntime::new(
+            Handle::current(),
+            RecordingDispatcher::default(),
+            vec![limited],
+        );
+        runtime.start().expect("runtime should start");
+        let addr = runtime.bound_listener_addrs()[0];
+
+        tokio::task::spawn_blocking(move || {
+            let connect = || std::net::TcpStream::connect(addr).expect("client should connect");
+            let mut websocket = connect();
+            assert!(
+                exchange(&mut websocket, UPGRADE).starts_with("HTTP/1.1 101"),
+                "the WebSocket upgrade is served"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+
+            let mut held = connect();
+            assert!(
+                exchange(&mut held, PING).contains("200 OK"),
+                "an open WebSocket no longer counts against the port"
+            );
+            let mut refused = connect();
+            assert_eq!(
+                exchange(&mut refused, PING),
+                "",
+                "a second HTTP session reaches the limit and is dropped"
+            );
+
+            drop(held);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let mut next = connect();
+            assert!(
+                exchange(&mut next, PING).contains("200 OK"),
+                "a closed session frees its slot"
+            );
+            drop(websocket);
+        })
+        .await
+        .expect("blocking client should finish");
+
+        runtime.stop();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

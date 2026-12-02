@@ -48,8 +48,7 @@ pub fn get_node_identity(
     }
 
     if let Some(seed_text) = config_node_seed {
-        let seed = parse_base58_seed(seed_text).ok_or(NodeIdentityError::InvalidConfigNodeSeed)?;
-        return derive_identity_from_seed(seed).ok_or(NodeIdentityError::InvalidConfigNodeSeed);
+        return node_identity_from_config_seed(seed_text);
     }
 
     if options.new_node_id {
@@ -77,6 +76,18 @@ fn derive_identity_from_seed(seed: Seed) -> Option<(PublicKey, SecretKey)> {
     let secret_key = generate_root_secret_key(KeyType::Secp256k1, &seed).ok()?;
     let public_key = derive_public_key(KeyType::Secp256k1, &secret_key).ok()?;
     Some((public_key, secret_key))
+}
+
+/// The wallet database as the identity store: rippled `clearNodeIdentity`
+/// and `getNodeIdentity(soci::session&)`.
+impl NodeIdentityStore for DatabaseCon {
+    fn clear_node_identity(&self) {
+        let _ = self.get_session().execute("DELETE FROM NodeIdentity", []);
+    }
+
+    fn load_node_identity(&self) -> (PublicKey, SecretKey) {
+        load_or_generate_node_identity(self)
+    }
 }
 
 /// Load or generate the node identity from the wallet SQLite database,

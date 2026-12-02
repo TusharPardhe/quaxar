@@ -1011,6 +1011,7 @@ async fn listener_accepts_next_socket_while_earlier_tls_handshake_is_pending() {
                 .expect("ssl acceptor")
                 .build(),
         ),
+        port_limit: crate::PortConnectionLimit::default(),
     };
 
     let first_once = {
@@ -2892,4 +2893,65 @@ fn cluster_timer_records_own_report_like_rippled() {
         Some(0),
         "0 once the validated ledger is over 4 minutes old"
     );
+}
+
+#[tokio::test]
+async fn listener_drops_connections_once_the_peer_port_is_full() {
+    // rippled ServerHandler::onAccept: `++count_[port]`, refuse when
+    // `c >= port.limit`. With `limit = 2` one handshake may be pending.
+    let overlay = Arc::new(OverlayImpl::new(test_setup(), Arc::new(TestHandoff)).expect("overlay"));
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("listener");
+    let endpoint = listener.local_addr().expect("listener endpoint");
+    let acceptor = OverlayAcceptor {
+        listener: Arc::new(listener),
+        acceptor: Arc::new(
+            openssl::ssl::SslAcceptor::mozilla_intermediate(openssl::ssl::SslMethod::tls())
+                .expect("ssl acceptor")
+                .build(),
+        ),
+        port_limit: crate::PortConnectionLimit::new(2),
+    };
+    let accept_once = || {
+        let overlay = Arc::clone(&overlay);
+        let acceptor = acceptor.clone();
+        tokio::spawn(async move {
+            overlay
+                .run_listener_once(&acceptor, overlay.stop_receiver())
+                .await
+        })
+    };
+
+    let first = accept_once();
+    let _first_client = tokio::net::TcpStream::connect(endpoint)
+        .await
+        .expect("first client");
+    first.await.expect("first join").expect("first accept");
+    assert_eq!(acceptor.port_limit.count(), 1);
+
+    let second = accept_once();
+    let mut second_client = tokio::net::TcpStream::connect(endpoint)
+        .await
+        .expect("second client");
+    second.await.expect("second join").expect("second accept");
+    let mut byte = [0_u8; 1];
+    let read = timeout(Duration::from_secs(1), second_client.read(&mut byte))
+        .await
+        .expect("the full port closes the connection at once");
+    assert!(
+        matches!(read, Ok(0) | Err(_)),
+        "second connection is dropped"
+    );
+    assert_eq!(acceptor.port_limit.count(), 1);
+    assert_eq!(
+        *overlay
+            .session_tasks
+            .active
+            .lock()
+            .expect("overlay session task lock"),
+        1,
+        "only the first connection is handled"
+    );
+    overlay.signal_stop();
 }

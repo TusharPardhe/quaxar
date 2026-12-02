@@ -130,6 +130,9 @@ pub struct RpcServerPortPolicy {
     pub tls_config: Option<Arc<ServerConfig>>,
     /// rippled `Port::wsQueueLimit` (`send_queue_limit`).
     pub ws_queue_limit: usize,
+    /// rippled `Port::limit`: the most connections the port holds at once
+    /// (0 means no limit).
+    pub limit: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -269,6 +272,7 @@ impl RpcServerPortBuild {
                 },
                 tls_config,
                 ws_queue_limit: usize::from(port.send_queue_limit),
+                limit: port.limit,
             })
         } else {
             None

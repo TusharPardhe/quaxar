@@ -25,6 +25,8 @@ The server also accepts these startup flags:
 | `--import` | Run the node-database import startup path. |
 | `--valid` | Treat the initial ledger as a valid network ledger. |
 | `--quorum <n>` | Override the minimum validation quorum. |
+| `--nodeid <seed>` | Use this seed for the node identity, ahead of `[node_seed]` and the wallet database. The wallet is not changed. |
+| `--newnodeid` | Delete the identity in the wallet database and generate a new one. Has no effect when `--nodeid` or `[node_seed]` is set. |
 
 `--quorum` overrides the quorum derived from the trusted validator list. It is
 unsafe on a public network; use it only on a lab or private network whose

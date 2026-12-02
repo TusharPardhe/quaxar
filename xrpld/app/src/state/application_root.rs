@@ -6460,6 +6460,18 @@ impl ApplicationRoot {
         Arc::clone(&self.registry.wallet_db)
     }
 
+    /// Replace the wallet database with the one rippled's
+    /// `initRelationalDatabase` opens (`[database_path]/wallet.db`, or a
+    /// temporary database in standalone mode). Call before anything reads it.
+    pub fn set_wallet_db(
+        &mut self,
+        wallet_db: Arc<DatabaseCon>,
+        wallet_db_path: std::path::PathBuf,
+    ) {
+        self.registry.wallet_db = wallet_db;
+        self.registry.config.wallet_db_path = wallet_db_path;
+    }
+
     pub fn inbound_ledgers(&self) -> &AppInboundLedgers {
         &self.registry.inbound_ledgers
     }

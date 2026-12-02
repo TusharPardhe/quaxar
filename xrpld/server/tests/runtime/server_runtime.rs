@@ -51,6 +51,7 @@ fn policy(name: &str, port: u16, allow_http: bool, allow_ws: bool) -> RpcServerP
         auth: ServerAuthConfig::default(),
         tls_config: None,
         ws_queue_limit: 100,
+        limit: 0,
     }
 }
 

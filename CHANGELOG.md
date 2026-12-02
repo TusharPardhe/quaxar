@@ -169,6 +169,19 @@ and this project adheres to [Conventional Commits](https://www.conventionalcommi
 
 ### Fixed
 
+- The wallet database is `[database_path]/wallet.db`, as in rippled (temporary
+  in standalone mode). It was a new temporary database on every start, so the
+  node identity, peer reservations and saved manifests were lost on restart.
+  A node without `[node_seed]` generates its identity once more on the first
+  start after this change, and keeps it from then on.
+- `--nodeid <seed>` and `--newnodeid` take effect. They were parsed and
+  ignored. The order is rippled's `getNodeIdentity`: `--nodeid`, then
+  `[node_seed]`, then the wallet, which `--newnodeid` clears first.
+- The `[port_*]` `limit` setting is enforced on HTTP, WebSocket and peer
+  ports, as in rippled `ServerHandler::onAccept`: a connection is closed when
+  the port's open HTTP sessions reach the limit. It was read and ignored.
+- A port shared by peers and HTTP/WebSocket clients accepts WebSocket
+  upgrades. Connections on that port were served without upgrade support.
 - `JobQueue::is_overloaded` matches rippled `isOverloaded`: overloaded only
   while a job type's recent latency is over its target. It was true forever
   after any job waited for its type's limit, or with 1,000 jobs waiting.

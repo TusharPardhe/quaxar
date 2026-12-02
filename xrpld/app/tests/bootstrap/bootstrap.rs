@@ -1954,3 +1954,69 @@ fn standalone_bootstrap_root_starts_in_full_mode() {
         app::NetworkOpsOperatingMode::Full
     );
 }
+
+/// rippled `getNodeIdentity(app, cmdline)`: `--nodeid <seed>` wins over
+/// `[node_seed]` and the wallet database; `--newnodeid` clears the stored
+/// identity so a new one is generated and kept.
+#[test]
+fn bootstrap_honours_nodeid_and_newnodeid_flags() {
+    let temp = TempDir::new().expect("temp dir");
+    let database_path = temp.path().join("db");
+    fs::create_dir_all(&database_path).expect("database dir");
+    let config_path = temp.path().join("quaxar.cfg");
+    fs::write(
+        &config_path,
+        format!(
+            "[database_path]\n{}\n\n[node_db]\ntype = Memory\npath = {}\n",
+            database_path.display(),
+            database_path.join("nodes").display(),
+        ),
+    )
+    .expect("config file");
+    let config = load_basic_config_file(&config_path).expect("config should parse");
+    let identity_in = |standalone: bool, nodeid: Option<&str>, newnodeid: bool| {
+        let bootstrap = build_bootstrap_root(
+            &config,
+            &AppBootstrapOptions {
+                config_path: config_path.clone(),
+                standalone,
+                start_type: StartUpType::Fresh,
+                nodeid: nodeid.map(str::to_owned),
+                newnodeid,
+                ..AppBootstrapOptions::default()
+            },
+        )
+        .expect("bootstrap root should build");
+        bootstrap
+            .root
+            .node_identity()
+            .expect("node identity")
+            .0
+            .to_node_public_base58()
+    };
+    let identity = |nodeid: Option<&str>, newnodeid: bool| identity_in(false, nodeid, newnodeid);
+
+    // rippled makeWalletDB: a standalone wallet database is temporary.
+    let standalone = identity_in(true, None, false);
+    assert!(!database_path.join("wallet.db").exists());
+    assert_ne!(identity_in(true, None, false), standalone);
+
+    let first = identity(None, false);
+    assert!(
+        database_path.join("wallet.db").exists(),
+        "[database_path]/wallet.db"
+    );
+    assert_eq!(identity(None, false), first, "the wallet identity is kept");
+    let renewed = identity(None, true);
+    assert_ne!(renewed, first, "--newnodeid replaces the stored identity");
+    assert_eq!(identity(None, false), renewed, "and the new one is kept");
+    assert_eq!(
+        identity(Some("snoPBrXtMeMyMHUVTgbuqAfg1SUTb"), false),
+        "n94a1u4jAz288pZLtw6yFWVbi89YamiC6JBXPVUj5zmExe5fTVg9"
+    );
+    assert_eq!(
+        identity(None, false),
+        renewed,
+        "--nodeid does not touch the wallet"
+    );
+}
