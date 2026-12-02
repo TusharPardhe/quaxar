@@ -266,6 +266,23 @@ impl QueueApplyHoldPreflightTxSource for AppQueueApplyTxSource<'_> {
             .is_field_present(field)
             .then(|| self.tx.get_field_u32(field))
     }
+
+    fn is_batch(&self) -> bool {
+        self.tx.get_txn_type() == protocol::TxType::BATCH
+    }
+
+    fn has_delegate(&self) -> bool {
+        self.tx
+            .is_field_present(protocol::get_field_by_symbol("sfDelegate"))
+    }
+
+    fn is_fee_sponsored(&self) -> bool {
+        let flags = protocol::get_field_by_symbol("sfSponsorFlags");
+        self.tx
+            .is_field_present(protocol::get_field_by_symbol("sfSponsor"))
+            && self.tx.is_field_present(flags)
+            && ledger::is_fee_sponsored(self.tx.get_field_u32(flags))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

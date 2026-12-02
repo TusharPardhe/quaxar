@@ -12,8 +12,8 @@ use crate::{
     ApplyResult, ClosedLedgerCandidate, ClosedLedgerMaintenanceWithMetrics, FeeQueueKey, MaybeTx,
     QueueAcceptEntryResult, QueueAcceptLedgerViewSource, QueueAcceptOwnerState,
     QueueAcceptPreparedCallStep, QueueAcceptRuntimeSnapshot, QueueFeeMetricsState, QueueViews,
-    TxQSetup, prepare_queue_accept_top_with_runtime_source, process_closed_ledger_with_metrics,
-    run_queue_accept_top_with_runtime_source,
+    TxQSetup, prepare_queue_accept_top_with_runtime_source,
+    process_closed_ledger_with_metrics_and_tx_count, run_queue_accept_top_with_runtime_source,
     run_queue_accept_top_with_runtime_source_with_log_sinks,
 };
 
@@ -108,12 +108,36 @@ impl<Account, Tx, Journal, ParentBatchId>
         Account: Clone + Ord,
         I: IntoIterator<Item = ClosedLedgerCandidate<Account>>,
     {
+        self.process_closed_ledger_with_tx_count(
+            validated_fee_levels.len(),
+            validated_fee_levels,
+            by_fee_candidates,
+            ledger_seq,
+            time_leap,
+        )
+    }
+
+    /// `tx_count` is every transaction in the closed ledger;
+    /// `validated_fee_levels` only those with a computable fee level.
+    pub fn process_closed_ledger_with_tx_count<I>(
+        &mut self,
+        tx_count: usize,
+        validated_fee_levels: &[crate::FeeLevel64],
+        by_fee_candidates: I,
+        ledger_seq: u32,
+        time_leap: bool,
+    ) -> ClosedLedgerMaintenanceWithMetrics<Account>
+    where
+        Account: Clone + Ord,
+        I: IntoIterator<Item = ClosedLedgerCandidate<Account>>,
+    {
         let had_current_max_size = self.current_max_size.is_some();
         let current_max_size = self
             .current_max_size
             .unwrap_or_else(|| self.metrics.queue_size_min());
-        let result = process_closed_ledger_with_metrics(
+        let result = process_closed_ledger_with_metrics_and_tx_count(
             &mut self.metrics,
+            tx_count,
             validated_fee_levels,
             &mut self.views.accounts,
             by_fee_candidates,

@@ -659,6 +659,7 @@ impl ManagedComponent for AppOverlayRuntime {
         })?;
 
         if !self.standalone {
+            tokio::spawn(run_cluster_timer(Arc::clone(&self.overlay)));
             let overlay = Arc::clone(&self.overlay);
             let fixed_endpoints = self.fixed_peer_endpoints.clone();
             let endpoints = self.bootstrap_peer_endpoints.clone();
@@ -904,6 +905,28 @@ async fn peerfinder_resolve_endpoint(endpoint: &str) -> Result<Vec<SocketAddr>, 
         Ok(Ok(addresses)) => Ok(addresses.collect()),
         Ok(Err(error)) => Err(error.to_string()),
         Err(_) => Err("DNS resolution timed out".to_owned()),
+    }
+}
+
+/// rippled `NetworkOPsImp::setClusterTimer`: every 10 seconds, send this
+/// node's cluster report (`OverlayImpl::process_cluster_timer`).
+async fn run_cluster_timer(overlay: Arc<OverlayImpl>) {
+    let mut ticker = tokio::time::interval(overlay::overlay_impl::CLUSTER_REPORT_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // tokio's first tick is immediate; rippled's first report is one
+    // interval after start.
+    ticker.tick().await;
+    let mut stop_requested = overlay.stop_receiver();
+    while !overlay.is_stopping() {
+        tokio::select! {
+            biased;
+            _ = stop_requested.changed() => break,
+            _ = ticker.tick() => {}
+        }
+        if overlay.is_stopping() {
+            break;
+        }
+        overlay.process_cluster_timer();
     }
 }
 
@@ -1304,6 +1327,8 @@ pub fn build_overlay_setup(config: &BasicConfig) -> Result<Setup, String> {
         client_config: Some(default_overlay_client_config()?),
         server_config: None,
         server_ssl_acceptor: None,
+        node_identity: None,
+        resource_manager: None,
         public_ip: None,
         fixed_peer_ips: std::collections::HashSet::new(),
         ip_limit: 0,
@@ -1357,8 +1382,12 @@ pub fn build_overlay_runtime(
     handoff: Arc<dyn OverlayHandoff>,
     network_ops_mode_owner: Option<AppNetworkOpsModeOwner>,
     status_rpc_state: Option<Arc<StatusRpcState>>,
+    node_identity: Option<(protocol::PublicKey, protocol::SecretKey)>,
+    resource_manager: Option<Arc<resource::ResourceManager>>,
 ) -> Result<Arc<AppOverlayRuntime>, String> {
     let mut setup = build_overlay_setup(config)?;
+    setup.node_identity = node_identity;
+    setup.resource_manager = resource_manager;
     let peer_private = parse_peer_private(config)?;
     let fixed_peer_endpoints = if standalone {
         Vec::new()
@@ -2200,6 +2229,8 @@ tx_min_peers = 9
             Arc::new(BootstrapOverlayHandoff),
             None,
             None,
+            None,
+            None,
         )
         .expect("managed runtime");
 
@@ -2353,6 +2384,8 @@ tx_min_peers = 9
             Arc::new(BootstrapOverlayHandoff),
             None,
             None,
+            None,
+            None,
         )
         .expect("standalone runtime");
 
@@ -2387,6 +2420,8 @@ tx_min_peers = 9
             Arc::new(BootstrapOverlayHandoff),
             None,
             None,
+            None,
+            None,
         )
         .expect("runtime");
 
@@ -2409,6 +2444,8 @@ tx_min_peers = 9
             false,
             Some(&ports),
             Arc::new(BootstrapOverlayHandoff),
+            None,
+            None,
             None,
             None,
         )

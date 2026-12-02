@@ -88,8 +88,11 @@ pub(crate) fn append_load_factor_fields<V: AppServerInfoView>(
     let load_base = load_fee_track.load_base();
     let load_base_u64 = u64::from(load_base);
     let load_factor_server = u64::from(load_fee_track.load_factor());
-    let queue_load = snapshot
-        .queue_report
+    // rippled `getServerInfo` reads `TxQ::getMetrics(*openLedger().current())`
+    // on every call; the snapshot is only refreshed at each close.
+    let queue_load = view
+        .live_queue_report()
+        .or_else(|| snapshot.queue_report.clone())
         .as_ref()
         .and_then(|report| queue_load_status(report, load_base));
     let load_factor = queue_load.map_or(load_factor_server, |queue| {

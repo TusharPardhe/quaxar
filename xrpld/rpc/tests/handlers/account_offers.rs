@@ -557,3 +557,41 @@ fn account_offers_non_string_marker_rejected() {
         "non-string marker should produce an error"
     );
 }
+
+/// rippled `doAccountOffers` sets `context.loadType = kFeeMediumBurdenRpc`
+/// only once the offers are collected; errors keep the Reference charge.
+#[test]
+fn account_offers_charges_medium_burden_on_success() {
+    let account = sample_account(0x11);
+    let mut source = FakeSource {
+        ledger: Some(closed_ledger()),
+        ..Default::default()
+    };
+    source
+        .account_roots
+        .insert(account, make_account_root(account));
+    let params = object([("account", JsonValue::String(to_base58(account)))]);
+    let request = AccountOffersRequest {
+        params: &params,
+        api_version: 1,
+        role: Role::User,
+    };
+    let (result, load_type) = rpc::with_load_type_scope(|| do_account_offers(&request, &source));
+    assert!(
+        matches!(&result, JsonValue::Object(object) if !object.contains_key("error")),
+        "{result:?}"
+    );
+    assert_eq!(load_type, rpc::RpcLoadType::MediumBurden);
+
+    let unknown = object([(
+        "account",
+        JsonValue::String(to_base58(sample_account(0x22))),
+    )]);
+    let request = AccountOffersRequest {
+        params: &unknown,
+        api_version: 1,
+        role: Role::User,
+    };
+    let (_, load_type) = rpc::with_load_type_scope(|| do_account_offers(&request, &source));
+    assert_eq!(load_type, rpc::RpcLoadType::Reference);
+}

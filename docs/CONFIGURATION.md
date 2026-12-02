@@ -61,14 +61,17 @@ port_peer
 ### `[node_size]`
 
 The main tuning setting. Accepts `tiny`, `small`, `medium`, `large` or `huge`
-in any case, or `0`–`4` (larger numbers mean `huge`), as in rippled. Default
-`medium`; any other value fails startup.
+in any case, or `0`–`4` (larger numbers mean `huge`), as in rippled; any other
+value fails startup. Without the section, the size is picked from the host as
+rippled picks it: the first size whose RAM floor (6, 8, 12 or 24 GiB) the host
+is under, else `huge`, capped at hardware threads / 2. A standalone node is
+`tiny`. `server_info` (admin) reports the size in use as `node_size`.
 
 | Size | Tree-node cache entries | Cache age | Sweep | Adjacent history fetch | Use |
 |------|------------------------:|----------:|------:|-----------------------:|-----|
 | `tiny` | 262,144 | 30 s | 10 s | 2 | Small or development machines |
 | `small` | 524,288 | 60 s | 30 s | 3 | Light nodes |
-| `medium` | 2,097,152 | 90 s | 60 s | 4 | Default |
+| `medium` | 2,097,152 | 90 s | 60 s | 4 | 12–24 GiB hosts |
 | `large` | 4,194,304 | 120 s | 90 s | 5 | Larger machines |
 | `huge` | 8,388,608 | 900 s | 120 s | 8 | Ample memory and fast disk |
 
@@ -90,7 +93,7 @@ Cache sweep interval in seconds, `10`–`600`. Default: the `[node_size]` value.
 
 | Section | Meaning |
 |---------|---------|
-| `[workers]` | Job-queue threads. `0` or omitted: `2 + min(cores, 4)`; `large` with 8+ cores `4 + min(cores, 6)`; `huge` with 16+ cores `6 + min(cores, 8)`; standalone `1`. |
+| `[workers]` | Job-queue threads. `0` or omitted: `huge` with 16+ cores `6 + min(cores, 8)`; `large` or `huge` with 8+ cores `4 + min(cores, 6)`; otherwise `2 + min(cores, 4)`. Standalone always uses `1` (`--job-queue-threads` overrides). |
 | `[io_workers]` | I/O runtime threads. |
 | `[path_search_old]`, `[path_search]`, `[path_search_fast]` | Path-search levels; default `2`. |
 | `[path_search_max]` | Maximum path-search level. Default `0` on a node with `[validation_seed]` or `[validator_token]`, otherwise `3`. |
@@ -318,6 +321,16 @@ s2.ripple.com 51235
 
 `[ips]` seeds outbound peer discovery. `[ips_fixed]` lists peers the node
 always tries to stay connected to.
+
+### `[node_seed]` and `[cluster_nodes]`
+
+`[node_seed]` is a base58 seed for the node identity: the key the peer
+handshake signs with and `server_info` reports as `pubkey_node`. Without it the
+identity is generated once and kept in the wallet database, as in rippled.
+
+`[cluster_nodes]` lists trusted nodes, one per line as `<node public key>
+[name]`. Members send each other a report every 10 seconds, and each node's
+cluster fee is the median of the members' reports from the last 90 seconds.
 
 ### `[peer_private]`
 

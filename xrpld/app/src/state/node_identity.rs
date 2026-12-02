@@ -58,6 +58,16 @@ pub fn get_node_identity(
     Ok(store.load_node_identity())
 }
 
+/// rippled `getNodeIdentity`: `[node_seed]` is a base58 family seed; an
+/// invalid one fails startup ("Invalid [node_seed] in configuration file").
+pub fn node_identity_from_config_seed(
+    seed_text: &str,
+) -> Result<(PublicKey, SecretKey), NodeIdentityError> {
+    let seed =
+        parse_base58_seed(seed_text.trim()).ok_or(NodeIdentityError::InvalidConfigNodeSeed)?;
+    derive_identity_from_seed(seed).ok_or(NodeIdentityError::InvalidConfigNodeSeed)
+}
+
 fn derive_identity_from_command_line_seed(seed_text: &str) -> Option<(PublicKey, SecretKey)> {
     let seed = parse_generic_seed(seed_text, false)?;
     derive_identity_from_seed(seed)

@@ -61,6 +61,8 @@ pub use app::paths::{
     PathRequest, PathRequestManager, make_path_find_status, parse_path_finder_request,
 };
 pub use protocol::TxSearched;
+/// The resource crate, so the server charges RPC clients with the same types.
+pub use resource;
 
 pub fn update_validated_snapshot_cache(app: &app::ApplicationRoot) {
     let source = crate::state::ApplicationServerInfo::new(

@@ -198,6 +198,41 @@ pub trait OverlayHandoff: Send + Sync {
 
 type PeerStatusPublisher = Arc<dyn Fn(JsonValue) + Send + Sync>;
 type ValidatedLedgerStatusProvider = Arc<dyn Fn() -> Option<(u32, Duration)> + Send + Sync>;
+/// App-owned `LoadFeeTrack::setClusterFee`.
+type ClusterFeeSink = Arc<dyn Fn(u32) + Send + Sync>;
+
+/// rippled `PeerImp::onMessage(TMCluster)` counts a cluster report as fresh
+/// for 90 seconds when computing the cluster fee.
+const CLUSTER_FEE_REPORT_MAX_AGE: Duration = Duration::from_secs(90);
+
+/// App-owned `LoadFeeTrack::getLocalFee`, reported to cluster peers.
+type LocalLoadFeeProvider = Arc<dyn Fn() -> u32 + Send + Sync>;
+
+/// rippled `NetworkOPsImp::processClusterTimer` reports the local fee only
+/// while the validated ledger is at most 4 minutes old, otherwise 0.
+const CLUSTER_REPORT_MAX_VALIDATED_AGE: Duration = Duration::from_secs(4 * 60);
+
+/// rippled `NetworkOPsImp::setClusterTimer`: a cluster report every 10 s.
+pub const CLUSTER_REPORT_INTERVAL: Duration = Duration::from_secs(10);
+
+/// `SystemTime` as whole seconds on rippled's `NetClock` (epoch 2000-01-01),
+/// as `TMClusterNode.reportTime` carries it.
+fn net_clock_seconds(time: SystemTime) -> u32 {
+    let unix = time
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let offset = u64::try_from(basics::time::chrono::EPOCH_OFFSET_SECONDS).unwrap_or_default();
+    u32::try_from(unix.saturating_sub(offset)).unwrap_or(u32::MAX)
+}
+
+/// A `TMClusterNode.reportTime`: seconds on rippled's `NetClock`, whose
+/// epoch is 2000-01-01, not the Unix epoch.
+fn cluster_report_time(net_seconds: u32) -> SystemTime {
+    let unix_seconds = u64::try_from(basics::time::chrono::EPOCH_OFFSET_SECONDS)
+        .unwrap_or_default()
+        .saturating_add(u64::from(net_seconds));
+    SystemTime::UNIX_EPOCH + Duration::from_secs(unix_seconds)
+}
 /// App-owned `NetworkOPs::getServerInfo(false, false, false)` for `/crawl`.
 type CrawlServerInfoProvider = Arc<dyn Fn() -> JsonValue + Send + Sync>;
 
@@ -306,6 +341,15 @@ struct OverlayIdentity {
 }
 
 impl OverlayIdentity {
+    fn from_keys(public_key: PublicKey, secret_key: SecretKey) -> Self {
+        static NEXT_INSTANCE_COOKIE: AtomicU64 = AtomicU64::new(1);
+        Self {
+            public_key,
+            secret_key,
+            instance_cookie: NEXT_INSTANCE_COOKIE.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+
     fn new() -> Self {
         static NEXT_INSTANCE_COOKIE: AtomicU64 = AtomicU64::new(1);
 
@@ -840,7 +884,13 @@ impl MessageRouter for OverlayInboundRouter<'_> {
     }
 
     fn on_cluster(&mut self, message: &crate::message::TmCluster) -> crate::router::RouteAction {
+        // rippled PeerImp::onMessage(TMCluster): a peer outside the cluster
+        // is charged for useless data.
         if !self.peer.cluster() {
+            self.peer.charge(
+                (*resource::FEE_USELESS_DATA).clone(),
+                "unknown cluster".to_owned(),
+            );
             return crate::router::RouteAction::Continue;
         }
         tracing::debug!(
@@ -858,8 +908,7 @@ impl MessageRouter for OverlayInboundRouter<'_> {
             let Ok(public_key) = PublicKey::from_slice(&public_key_bytes) else {
                 continue;
             };
-            let report_time =
-                SystemTime::UNIX_EPOCH + Duration::from_secs(u64::from(node.report_time));
+            let report_time = cluster_report_time(node.report_time);
             let _ = self.overlay.cluster().update(
                 public_key,
                 node.node_name.clone().unwrap_or_default(),
@@ -867,6 +916,55 @@ impl MessageRouter for OverlayInboundRouter<'_> {
                 report_time,
             );
             self.update_cluster_membership(public_key);
+        }
+
+        // rippled imports the sender's load sources into the resource
+        // manager (`importConsumers`), skipping unparsable addresses.
+        if !message.load_sources.is_empty() {
+            let items = message
+                .load_sources
+                .iter()
+                .filter_map(|source| {
+                    // beast::IP::Endpoint::from_string: "ip:port" or a bare ip.
+                    let address = source.name.parse::<SocketAddr>().ok().or_else(|| {
+                        source
+                            .name
+                            .parse::<IpAddr>()
+                            .ok()
+                            .map(|ip| SocketAddr::new(ip, 0))
+                    })?;
+                    // rippled `item.balance = node.cost()`: uint32 into int.
+                    Some(resource::GossipItem::new(
+                        i64::from(source.cost as i32),
+                        address,
+                    ))
+                })
+                .collect();
+            let origin = self
+                .overlay
+                .cluster()
+                .member(self.peer.node_public())
+                .unwrap_or_else(|| self.peer.remote_address().to_string());
+            self.overlay
+                .resource_manager
+                .import_consumers(origin, resource::Gossip { items });
+        }
+
+        // rippled then sets the fee track's cluster fee to the median load
+        // fee of the members that reported in the last 90 seconds, or 0.
+        let threshold = SystemTime::now()
+            .checked_sub(CLUSTER_FEE_REPORT_MAX_AGE)
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let cluster_fee = self.overlay.cluster().load_fee_median(threshold);
+        let sink = self
+            .overlay
+            .cluster_fee_sink
+            .read()
+            .expect("cluster fee sink lock")
+            .as_ref()
+            .map(Arc::clone);
+        if let Some(sink) = sink {
+            sink(cluster_fee);
         }
 
         crate::router::RouteAction::Continue
@@ -1634,6 +1732,11 @@ pub struct OverlayImpl {
     /// App-owned current validated-ledger sequence and age, sampled only when
     /// processing TMStatusChange like rippled PeerImp::onMessage.
     validated_ledger_status_provider: Arc<RwLock<Option<ValidatedLedgerStatusProvider>>>,
+    /// App-owned cluster fee setter, called after each `TMCluster` from a
+    /// cluster peer like rippled's `setClusterFee`.
+    cluster_fee_sink: Arc<RwLock<Option<ClusterFeeSink>>>,
+    /// App-owned local load fee for the cluster report.
+    local_load_fee_provider: Arc<RwLock<Option<LocalLoadFeeProvider>>>,
     /// App-owned server_info source for the `/crawl` `server` section.
     crawl_server_info_provider: Arc<RwLock<Option<CrawlServerInfoProvider>>>,
     /// Hashes from the current local closed ledger and its parent, included in
@@ -1702,7 +1805,10 @@ impl OverlayImpl {
         let active_peers = Arc::new(RwLock::new(HashMap::new()));
         let traffic = Arc::new(TrafficCount::default());
         let (stop_requested, _) = watch::channel(false);
-        let identity = OverlayIdentity::new();
+        let identity = match setup.node_identity.clone() {
+            Some((public_key, secret_key)) => OverlayIdentity::from_keys(public_key, secret_key),
+            None => OverlayIdentity::new(),
+        };
         let handler = Arc::new(OverlayRuntimeSquelchHandler {
             active_peers: Arc::clone(&active_peers),
             traffic: Arc::clone(&traffic),
@@ -1724,8 +1830,9 @@ impl OverlayImpl {
                 .build()
                 .map_err(OverlayError::Io)?,
         );
-        let resource_manager =
-            Arc::new(make_manager(Arc::new(NullCollector), Arc::new(NullJournal)));
+        let resource_manager = setup.resource_manager.clone().unwrap_or_else(|| {
+            Arc::new(make_manager(Arc::new(NullCollector), Arc::new(NullJournal)))
+        });
 
         Ok(Self {
             setup,
@@ -1758,6 +1865,8 @@ impl OverlayImpl {
             inbound_reservations: Arc::new(Mutex::new(InboundReservations::default())),
             peer_status_publisher: Arc::new(RwLock::new(None)),
             validated_ledger_status_provider: Arc::new(RwLock::new(None)),
+            cluster_fee_sink: Arc::new(RwLock::new(None)),
+            local_load_fee_provider: Arc::new(RwLock::new(None)),
             crawl_server_info_provider: Arc::new(RwLock::new(None)),
             handshake_ledgers: Arc::new(RwLock::new(None)),
             manifests_message_provider: Arc::new(RwLock::new(None)),
@@ -1871,6 +1980,97 @@ impl OverlayImpl {
             .peer_status_publisher
             .write()
             .expect("peer status publisher lock") = Some(Arc::new(publisher));
+    }
+
+    /// Install the local load fee source (rippled `LoadFeeTrack::getLocalFee`)
+    /// for the cluster report.
+    pub fn set_local_load_fee_provider<F>(&self, provider: F)
+    where
+        F: Fn() -> u32 + Send + Sync + 'static,
+    {
+        *self
+            .local_load_fee_provider
+            .write()
+            .expect("local load fee provider lock") = Some(Arc::new(provider));
+    }
+
+    /// rippled `NetworkOPsImp::processClusterTimer`, run every
+    /// [`CLUSTER_REPORT_INTERVAL`]. With no `[cluster_nodes]` it does nothing.
+    /// Otherwise it records this node's own report (the local fee while the
+    /// validated ledger is at most 4 minutes old, else 0) and, unless that
+    /// report is not newer than the last one, sends every member's report and
+    /// the resource manager's load sources to the peers in the cluster.
+    /// Returns whether a report was sent.
+    pub fn process_cluster_timer(&self) -> bool {
+        let cluster = self.cluster();
+        if cluster.size() == 0 {
+            return false;
+        }
+        let validated_recent = self
+            .validated_ledger_status_provider
+            .read()
+            .expect("validated ledger status provider lock")
+            .as_ref()
+            .and_then(|provider| provider())
+            .is_some_and(|(_, age)| age <= CLUSTER_REPORT_MAX_VALIDATED_AGE);
+        let local_fee = if validated_recent {
+            self.local_load_fee_provider
+                .read()
+                .expect("local load fee provider lock")
+                .as_ref()
+                .map_or(0, |provider| provider())
+        } else {
+            0
+        };
+        let now = cluster_report_time(net_clock_seconds(SystemTime::now()));
+        if !cluster.update(self.identity.public_key(), "", local_fee, now) {
+            tracing::debug!(target: "overlay", "Too soon to send cluster update");
+            return false;
+        }
+
+        let mut message = crate::message::TmCluster::default();
+        cluster.for_each(|node| {
+            message
+                .cluster_nodes
+                .push(crate::message::wire::TmClusterNode {
+                    public_key: node.identity().to_node_public_base58(),
+                    report_time: net_clock_seconds(node.report_time()),
+                    node_load: node.load_fee(),
+                    node_name: (!node.name().is_empty()).then(|| node.name().to_owned()),
+                    address: None,
+                });
+        });
+        for item in self.resource_manager.export_consumers().items {
+            message
+                .load_sources
+                .push(crate::message::wire::TmLoadSource {
+                    name: item.address.to_string(),
+                    // rippled `node.set_cost(item.balance)`: int into uint32.
+                    cost: item.balance as u32,
+                    count: None,
+                });
+        }
+        let message = Message::new(
+            ProtocolMessage::new(ProtocolPayload::Cluster(message)),
+            None,
+        );
+        for peer in self.active_peers_snapshot() {
+            if peer.cluster() {
+                let _ = self.send_runtime_message(&peer, message.clone(), true);
+            }
+        }
+        true
+    }
+
+    /// Install the cluster fee setter (rippled `LoadFeeTrack::setClusterFee`).
+    pub fn set_cluster_fee_sink<F>(&self, sink: F)
+    where
+        F: Fn(u32) + Send + Sync + 'static,
+    {
+        *self
+            .cluster_fee_sink
+            .write()
+            .expect("cluster fee sink lock") = Some(Arc::new(sink));
     }
 
     pub fn set_validated_ledger_status_provider<F>(&self, provider: F)
@@ -2546,6 +2746,8 @@ impl OverlayImpl {
             inbound_reservations: Arc::clone(&self.inbound_reservations),
             peer_status_publisher: Arc::clone(&self.peer_status_publisher),
             validated_ledger_status_provider: Arc::clone(&self.validated_ledger_status_provider),
+            cluster_fee_sink: Arc::clone(&self.cluster_fee_sink),
+            local_load_fee_provider: Arc::clone(&self.local_load_fee_provider),
             crawl_server_info_provider: Arc::clone(&self.crawl_server_info_provider),
             handshake_ledgers: Arc::clone(&self.handshake_ledgers),
             manifests_message_provider: Arc::clone(&self.manifests_message_provider),
@@ -2783,6 +2985,11 @@ impl OverlayImpl {
             self.apply_membership_state(peer);
         }
         self.enforce_peer_limit(&peers);
+    }
+
+    /// This node's public key (rippled `Application::nodeIdentity().first`).
+    pub fn node_public_key(&self) -> PublicKey {
+        self.identity.public_key()
     }
 
     pub fn cluster(&self) -> Arc<Cluster> {
@@ -3528,6 +3735,14 @@ impl OverlayImpl {
             peer.inbound(),
         ));
         peer.set_crawl_public(crate::handshake::peer_crawl_public(headers));
+        // rippled keeps `headers_` for `PeerImp::json` and copies the cluster
+        // name into `name_` at protocol start.
+        peer.record_handshake_headers(headers);
+        peer.set_name(
+            self.cluster()
+                .member(peer.node_public())
+                .unwrap_or_default(),
+        );
         // rippled PeerImp: a feature is on only when both sides enable it.
         peer.set_compression_enabled(
             self.setup.compression_enabled && is_feature_value(headers, FEATURE_COMPR, "lz4"),

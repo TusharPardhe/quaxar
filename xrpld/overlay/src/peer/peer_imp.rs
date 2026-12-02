@@ -83,6 +83,115 @@ impl PeerLedgerStatus {
     }
 }
 
+/// Number of one-second-or-longer intervals in rippled's rolling average
+/// (`boost::circular_buffer<std::uint64_t> rollingAvg_{30, 0ull}`).
+const TRAFFIC_ROLLING_SLOTS: usize = 30;
+
+/// rippled `PeerImp::Metrics`: total bytes plus a rolling average of bytes
+/// per second over the last 30 measured intervals.
+struct TrafficMetrics {
+    inner: Mutex<TrafficMetricsInner>,
+}
+
+struct TrafficMetricsInner {
+    interval_start: Instant,
+    total_bytes: u64,
+    accum_bytes: u64,
+    /// Starts full of zeros, as `circular_buffer{30, 0ull}` does, so the
+    /// average always divides by 30.
+    rolling: VecDeque<u64>,
+    rolling_avg_bytes: u64,
+}
+
+impl TrafficMetrics {
+    fn new_at(now: Instant) -> Self {
+        Self {
+            inner: Mutex::new(TrafficMetricsInner {
+                interval_start: now,
+                total_bytes: 0,
+                accum_bytes: 0,
+                rolling: VecDeque::from(vec![0; TRAFFIC_ROLLING_SLOTS]),
+                rolling_avg_bytes: 0,
+            }),
+        }
+    }
+
+    fn add_message(&self, bytes: u64) {
+        self.add_message_at(bytes, Instant::now());
+    }
+
+    /// rippled `Metrics::addMessage`.
+    fn add_message_at(&self, bytes: u64, now: Instant) {
+        let mut inner = self.inner.lock().expect("peer traffic metrics lock");
+        inner.total_bytes = inner.total_bytes.wrapping_add(bytes);
+        inner.accum_bytes = inner.accum_bytes.wrapping_add(bytes);
+        let elapsed_secs = now
+            .saturating_duration_since(inner.interval_start)
+            .as_secs();
+        if elapsed_secs >= 1 {
+            let average = inner.accum_bytes / elapsed_secs;
+            if inner.rolling.len() == TRAFFIC_ROLLING_SLOTS {
+                inner.rolling.pop_front();
+            }
+            inner.rolling.push_back(average);
+            let total = inner
+                .rolling
+                .iter()
+                .fold(0_u64, |sum, sample| sum.wrapping_add(*sample));
+            inner.rolling_avg_bytes = total / inner.rolling.len() as u64;
+            inner.interval_start = now;
+            inner.accum_bytes = 0;
+        }
+    }
+
+    fn average_bytes(&self) -> u64 {
+        self.inner
+            .lock()
+            .expect("peer traffic metrics lock")
+            .rolling_avg_bytes
+    }
+
+    fn total_bytes(&self) -> u64 {
+        self.inner
+            .lock()
+            .expect("peer traffic metrics lock")
+            .total_bytes
+    }
+}
+
+/// `std::chrono::round<std::chrono::milliseconds>`: nearest millisecond,
+/// ties to even.
+fn rtt_millis(elapsed: Duration) -> u32 {
+    let nanos = elapsed.as_nanos();
+    let millis = nanos / 1_000_000;
+    let remainder = nanos % 1_000_000;
+    let rounded = if remainder > 500_000 || (remainder == 500_000 && millis % 2 == 1) {
+        millis + 1
+    } else {
+        millis
+    };
+    rounded.min(u128::from(u32::MAX)) as u32
+}
+
+/// beast `IP::Endpoint::to_string`: `[v6]:port`, `v4:port`, and the bare
+/// address when the port is zero.
+fn endpoint_string(address: SocketAddr) -> String {
+    if address.port() == 0 {
+        address.ip().to_string()
+    } else {
+        address.to_string()
+    }
+}
+
+/// The value of a handshake header as rippled's `headers_[name]` returns it:
+/// the first value, or empty when absent.
+fn header_string(headers: &http::HeaderMap, name: &str) -> String {
+    headers
+        .get(name)
+        .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
+        .unwrap_or_default()
+}
+
 pub struct PeerImp {
     id: PeerId,
     remote_address: SocketAddr,
@@ -95,6 +204,18 @@ pub struct PeerImp {
     high_latency: AtomicBool,
     /// Exponential moving average of ping RTT in milliseconds.
     latency_ms: AtomicU32,
+    /// rippled keeps `latency_` as an optional: a measured 0 ms is distinct
+    /// from "never measured".
+    latency_measured: AtomicBool,
+    /// The cluster name captured at protocol start (`PeerImp::name_`).
+    name: RwLock<String>,
+    /// Handshake `Network-ID` header (`headers_["Network-ID"]`).
+    network_id: RwLock<String>,
+    /// Handshake `Server-Domain` header (`PeerImp::domain`).
+    server_domain: RwLock<String>,
+    /// rippled `PeerImp::metrics_`: socket bytes read and written.
+    recv_metrics: TrafficMetrics,
+    sent_metrics: TrafficMetrics,
     /// Exponential moving average of useful bytes per request.
     /// Used for peer scoring: peers that return more useful data per
     /// request are preferred over peers that return mostly duplicates.
@@ -250,6 +371,12 @@ impl PeerImp {
             reserved: AtomicBool::new(false),
             high_latency: AtomicBool::new(false),
             latency_ms: AtomicU32::new(0),
+            latency_measured: AtomicBool::new(false),
+            name: RwLock::new(String::new()),
+            network_id: RwLock::new(String::new()),
+            server_domain: RwLock::new(String::new()),
+            recv_metrics: TrafficMetrics::new_at(Instant::now()),
+            sent_metrics: TrafficMetrics::new_at(Instant::now()),
             useful_bytes_per_request: AtomicU32::new(0),
             total_requests: AtomicU32::new(0),
             compression_enabled: AtomicBool::new(false),
@@ -326,6 +453,54 @@ impl PeerImp {
         self.crawl_public.load(Ordering::Relaxed)
     }
 
+    /// Keep the handshake headers `PeerImp::json` reads back: rippled holds
+    /// the whole header set (`headers_`) and reads `Network-ID` and
+    /// `Server-Domain` from it.
+    pub fn record_handshake_headers(&self, headers: &http::HeaderMap) {
+        *self.network_id.write().expect("peer network id lock") =
+            header_string(headers, "Network-ID");
+        *self.server_domain.write().expect("peer server domain lock") =
+            header_string(headers, "Server-Domain");
+    }
+
+    /// The cluster name rippled copies into `name_` at protocol start.
+    pub fn set_name(&self, name: String) {
+        *self.name.write().expect("peer name lock") = name;
+    }
+
+    pub fn name(&self) -> String {
+        self.name.read().expect("peer name lock").clone()
+    }
+
+    /// rippled `PeerImp::domain`.
+    pub fn domain(&self) -> String {
+        self.server_domain
+            .read()
+            .expect("peer server domain lock")
+            .clone()
+    }
+
+    /// Bytes read from the socket (`metrics_.recv.addMessage`).
+    pub fn record_bytes_received(&self, bytes: u64) {
+        self.recv_metrics.add_message(bytes);
+    }
+
+    /// Bytes written to the socket (`metrics_.sent.addMessage`).
+    pub fn record_bytes_sent(&self, bytes: u64) {
+        self.sent_metrics.add_message(bytes);
+    }
+
+    /// The resource consumer's balance (`usage_.balance()`); 0 before
+    /// OverlayImpl attaches a consumer.
+    fn load_balance(&self) -> i64 {
+        self.resource
+            .lock()
+            .expect("peer resource lock")
+            .consumer
+            .as_ref()
+            .map_or(0, Consumer::balance)
+    }
+
     /// Attach the Resource::Consumer selected by OverlayImpl for this peer.
     /// The separate counter lets PeerImp mirror rippled's charge-disconnect
     /// metric without coupling it to OverlayImpl's lifetime.
@@ -391,7 +566,7 @@ impl PeerImp {
             *outstanding = None;
             ping.sent_at
         };
-        let rtt_ms = sent_at.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+        let rtt_ms = rtt_millis(sent_at.elapsed());
         self.update_latency(rtt_ms);
         Some(rtt_ms)
     }
@@ -535,18 +710,28 @@ impl PeerImp {
     /// reference: latency_ = latency_ ? (*latency_ * 7 + rtt) / 8 : rtt
     /// Also updates high_latency flag (reference peerHighLatency = 300ms).
     pub fn update_latency(&self, rtt_ms: u32) {
-        let current = self.latency_ms.load(Ordering::Relaxed);
-        let new_latency = if current > 0 {
-            (current * 7 + rtt_ms) / 8
+        let new_latency = if self.latency_measured.load(Ordering::Relaxed) {
+            let current = u64::from(self.latency_ms.load(Ordering::Relaxed));
+            ((current * 7 + u64::from(rtt_ms)) / 8) as u32
         } else {
             rtt_ms
         };
         self.latency_ms.store(new_latency, Ordering::Relaxed);
+        self.latency_measured.store(true, Ordering::Relaxed);
         self.high_latency
             .store(new_latency >= 300, Ordering::Relaxed);
     }
 
-    /// Get current latency in ms, 0 means unknown.
+    /// The measured latency in ms (rippled `latency_`), `None` before the
+    /// first PONG.
+    pub fn latency(&self) -> Option<u32> {
+        self.latency_measured
+            .load(Ordering::Relaxed)
+            .then(|| self.latency_ms.load(Ordering::Relaxed))
+    }
+
+    /// Current latency in ms; 0 is also returned before the first
+    /// measurement (see [`PeerImp::latency`]).
     pub fn latency_ms(&self) -> u32 {
         self.latency_ms.load(Ordering::Relaxed)
     }
@@ -1161,8 +1346,7 @@ impl Peer for PeerImp {
         if have_item {
             score += SP_HAVE_ITEM;
         }
-        let latency = self.latency_ms.load(Ordering::Relaxed);
-        if latency > 0 {
+        if let Some(latency) = self.latency() {
             score -= (latency as i32) * SP_LATENCY;
         } else {
             score -= SP_NO_LATENCY;
@@ -1174,36 +1358,131 @@ impl Peer for PeerImp {
         self.node_public
     }
 
+    /// rippled `PeerImp::json()`.
     fn json(&self) -> JsonValue {
-        JsonValue::Object(std::collections::BTreeMap::from([
-            ("id".to_owned(), JsonValue::Unsigned(self.id as u64)),
-            (
-                "public_key".to_owned(),
-                JsonValue::String(self.node_public.to_node_public_base58()),
+        let mut ret = std::collections::BTreeMap::new();
+        let string = |value: String| JsonValue::String(value);
+
+        ret.insert(
+            "public_key".to_owned(),
+            string(self.node_public.to_node_public_base58()),
+        );
+        ret.insert(
+            "address".to_owned(),
+            string(endpoint_string(self.remote_address)),
+        );
+        if self.inbound {
+            ret.insert("inbound".to_owned(), JsonValue::Bool(true));
+        }
+        if self.cluster() {
+            ret.insert("cluster".to_owned(), JsonValue::Bool(true));
+            let name = self.name();
+            if !name.is_empty() {
+                ret.insert("name".to_owned(), string(name));
+            }
+        }
+        let domain = self.domain();
+        if !domain.is_empty() {
+            ret.insert("server_domain".to_owned(), string(domain));
+        }
+        let network_id = self
+            .network_id
+            .read()
+            .expect("peer network id lock")
+            .clone();
+        if !network_id.is_empty() {
+            ret.insert("network_id".to_owned(), string(network_id));
+        }
+        ret.insert("load".to_owned(), JsonValue::Signed(self.load_balance()));
+        if let Some(version) = self.software_version().filter(|v| !v.is_empty()) {
+            ret.insert("version".to_owned(), string(version));
+        }
+        ret.insert(
+            "protocol".to_owned(),
+            string(
+                self.protocol_version
+                    .read()
+                    .expect("peer protocol version lock")
+                    .to_string(),
             ),
-            (
-                "address".to_owned(),
-                JsonValue::String(self.remote_address.to_string()),
-            ),
-            (
+        );
+        if let Some(latency) = self.latency() {
+            ret.insert(
                 "latency".to_owned(),
-                JsonValue::Unsigned(self.latency_ms.load(Ordering::Relaxed) as u64),
-            ),
+                JsonValue::Unsigned(u64::from(latency)),
+            );
+        }
+        ret.insert(
+            "uptime".to_owned(),
+            JsonValue::Unsigned(self.uptime().as_secs().min(u64::from(u32::MAX))),
+        );
+
+        let (min_seq, max_seq, closed_ledger_hash) = {
+            let status = self.ledger_status.lock().expect("peer ledger status lock");
             (
-                "version".to_owned(),
-                JsonValue::String(format!(
-                    "{}",
-                    self.protocol_version
-                        .read()
-                        .expect("peer protocol version lock")
-                )),
-            ),
-            ("inbound".to_owned(), JsonValue::Bool(self.inbound)),
-            (
-                "uptime".to_owned(),
-                JsonValue::Unsigned(self.created_at.elapsed().as_secs()),
-            ),
-        ]))
+                status.min_ledger,
+                status.max_ledger,
+                status.closed_ledger_hash,
+            )
+        };
+        if min_seq != 0 || max_seq != 0 {
+            ret.insert(
+                "complete_ledgers".to_owned(),
+                string(format!("{min_seq} - {max_seq}")),
+            );
+        }
+        match self.tracking() {
+            Tracking::Diverged => {
+                ret.insert("track".to_owned(), string("diverged".to_owned()));
+            }
+            Tracking::Unknown => {
+                ret.insert("track".to_owned(), string("unknown".to_owned()));
+            }
+            Tracking::Converged => {}
+        }
+        if closed_ledger_hash != Uint256::zero() {
+            ret.insert("ledger".to_owned(), string(closed_ledger_hash.to_string()));
+        }
+        let last_status = *self.last_status.lock().expect("peer last status lock");
+        // protocol::NodeStatus; rippled logs and skips any other value.
+        let status = match last_status {
+            Some(1) => Some("connecting"),
+            Some(2) => Some("connected"),
+            Some(3) => Some("monitoring"),
+            Some(4) => Some("validating"),
+            Some(5) => Some("shutting"),
+            Some(other) => {
+                tracing::warn!(target: "overlay", peer_id = %self.id, "Unknown status: {other}");
+                None
+            }
+            None => None,
+        };
+        if let Some(status) = status {
+            ret.insert("status".to_owned(), string(status.to_owned()));
+        }
+
+        ret.insert(
+            "metrics".to_owned(),
+            JsonValue::Object(std::collections::BTreeMap::from([
+                (
+                    "total_bytes_recv".to_owned(),
+                    string(self.recv_metrics.total_bytes().to_string()),
+                ),
+                (
+                    "total_bytes_sent".to_owned(),
+                    string(self.sent_metrics.total_bytes().to_string()),
+                ),
+                (
+                    "avg_bps_recv".to_owned(),
+                    string(self.recv_metrics.average_bytes().to_string()),
+                ),
+                (
+                    "avg_bps_sent".to_owned(),
+                    string(self.sent_metrics.average_bytes().to_string()),
+                ),
+            ])),
+        );
+        JsonValue::Object(ret)
     }
 
     fn supports_feature(&self, feature: ProtocolFeature) -> bool {
@@ -1778,5 +2057,300 @@ mod tests {
             now + Duration::from_secs(31),
             Duration::from_secs(30)
         ));
+    }
+}
+
+/// `PeerImp::json` parity with rippled `PeerImp::json()` (PeerImp.cpp).
+#[cfg(test)]
+mod json_tests {
+    use std::collections::BTreeMap;
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
+
+    use basics::base_uint::Uint256;
+    use protocol::{JsonValue, KeyType, SecretKey, derive_public_key};
+
+    use super::PeerImp;
+    use crate::peer::Peer;
+    use crate::protocol_version::ProtocolVersion;
+
+    fn peer(seed: u8, inbound: bool) -> Arc<PeerImp> {
+        let secret = SecretKey::from_bytes([seed; 32]);
+        let public = derive_public_key(KeyType::Secp256k1, &secret).expect("public key");
+        let address: SocketAddr = "198.51.100.7:51235".parse().expect("endpoint");
+        PeerImp::new_with_inbound(u32::from(seed), address, inbound, public, "json-peer")
+    }
+
+    fn object(peer: &PeerImp) -> BTreeMap<String, JsonValue> {
+        match peer.json() {
+            JsonValue::Object(object) => object,
+            other => panic!("peer json must be an object, got {other:?}"),
+        }
+    }
+
+    fn string(value: &str) -> JsonValue {
+        JsonValue::String(value.to_owned())
+    }
+
+    fn keys(object: &BTreeMap<String, JsonValue>) -> Vec<&str> {
+        object.keys().map(String::as_str).collect()
+    }
+
+    /// A fresh outbound peer: no `id`, no `inbound` (rippled emits it only
+    /// when true), no `version` (empty `Server` header), no `latency` (not
+    /// measured), `protocol` as `XRPL/x.y`, `track: unknown`, `load` from the
+    /// consumer and string-valued `metrics`.
+    #[test]
+    fn fresh_outbound_peer_json_matches_rippled_shape() {
+        let peer = peer(0x51, false);
+        let json = object(&peer);
+
+        assert_eq!(
+            keys(&json),
+            [
+                "address",
+                "load",
+                "metrics",
+                "protocol",
+                "public_key",
+                "track",
+                "uptime"
+            ]
+        );
+        assert_eq!(json["address"], string("198.51.100.7:51235"));
+        assert_eq!(
+            json["public_key"],
+            string(&peer.node_public().to_node_public_base58())
+        );
+        assert_eq!(json["load"], JsonValue::Signed(0));
+        assert_eq!(json["protocol"], string("XRPL/2.2"));
+        assert_eq!(json["track"], string("unknown"));
+        assert_eq!(json["uptime"], JsonValue::Unsigned(0));
+        assert_eq!(
+            json["metrics"],
+            JsonValue::Object(BTreeMap::from([
+                ("avg_bps_recv".to_owned(), string("0")),
+                ("avg_bps_sent".to_owned(), string("0")),
+                ("total_bytes_recv".to_owned(), string("0")),
+                ("total_bytes_sent".to_owned(), string("0")),
+            ]))
+        );
+    }
+
+    /// The ledger, tracking, status, version and latency fields follow
+    /// rippled's presence rules and formats.
+    #[test]
+    fn connected_inbound_peer_json_matches_rippled_fields() {
+        let peer = peer(0x52, true);
+        peer.set_software_version(Some("rippled-2.4.0".to_owned()));
+        peer.set_protocol_version(ProtocolVersion::new(2, 1));
+        let closed =
+            Uint256::from_hex("0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF")
+                .expect("closed hash");
+        let previous =
+            Uint256::from_hex("FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210")
+                .expect("previous hash");
+        peer.apply_status_change(Some(closed), Some(previous), Some((32_570, 98_765_432)));
+        peer.remember_status(Some(4));
+        peer.check_tracking_pair(1_000, 1_000);
+        // A measured 0 ms round trip is still a measurement.
+        peer.update_latency(0);
+
+        let json = object(&peer);
+        assert_eq!(json["inbound"], JsonValue::Bool(true));
+        assert_eq!(json["version"], string("rippled-2.4.0"));
+        assert_eq!(json["protocol"], string("XRPL/2.1"));
+        assert_eq!(json["complete_ledgers"], string("32570 - 98765432"));
+        assert_eq!(json["ledger"], string(&closed.to_string()));
+        assert_eq!(json["status"], string("validating"));
+        assert_eq!(json["latency"], JsonValue::Unsigned(0));
+        assert!(!json.contains_key("track"), "converged emits no track");
+        assert!(
+            !json.contains_key("previous_ledger"),
+            "rippled does not report the previous ledger hash"
+        );
+        assert!(!json.contains_key("id"));
+
+        peer.check_tracking_pair(0, 1_000);
+        assert_eq!(object(&peer)["track"], string("diverged"));
+
+        // Unknown NodeStatus values are not reported.
+        peer.remember_status(Some(9));
+        assert!(!object(&peer).contains_key("status"));
+        for (status, name) in [
+            (1, "connecting"),
+            (2, "connected"),
+            (3, "monitoring"),
+            (5, "shutting"),
+        ] {
+            peer.remember_status(Some(status));
+            assert_eq!(object(&peer)["status"], string(name));
+        }
+    }
+
+    /// rippled seeds the moving average with the first sample, even 0 ms:
+    /// `latency_ ? (*latency_ * 7 + rtt) / 8 : rtt`.
+    #[test]
+    fn zero_millisecond_first_sample_seeds_the_latency_average() {
+        let peer = peer(0x53, false);
+        peer.update_latency(0);
+        peer.update_latency(80);
+        assert_eq!(peer.latency_ms(), 10);
+        assert_eq!(object(&peer)["latency"], JsonValue::Unsigned(10));
+    }
+
+    /// rippled `getScore`: a measured latency (even 0 ms) costs
+    /// `latency * spLatency`, never the `spNoLatency` penalty.
+    #[test]
+    fn measured_zero_latency_does_not_take_the_no_latency_penalty() {
+        let peer = peer(0x54, false);
+        peer.update_latency(0);
+        for _ in 0..64 {
+            assert!(peer.score(false) >= 0);
+        }
+    }
+
+    /// `load` is the resource consumer's balance (`usage_.balance()`).
+    #[test]
+    fn load_reports_the_resource_consumer_balance() {
+        let peer = peer(0x55, true);
+        let manager = resource::make_manager(
+            Arc::new(resource::NullCollector),
+            Arc::new(resource::NullJournal),
+        );
+        let consumer = manager.new_inbound_endpoint(peer.remote_address());
+        consumer.charge(resource::Charge::new(250, "test"));
+        let balance = consumer.balance();
+        assert!(balance > 0);
+        peer.install_resource_consumer(consumer, Arc::new(AtomicU64::new(0)));
+        assert_eq!(object(&peer)["load"], JsonValue::Signed(balance));
+        manager.stop();
+    }
+
+    /// `network_id` and `server_domain` are the raw handshake headers,
+    /// reported only when non-empty.
+    #[test]
+    fn handshake_network_id_and_server_domain_are_reported() {
+        let peer = peer(0x56, false);
+        let mut headers = http::HeaderMap::new();
+        headers.insert("Network-ID", http::HeaderValue::from_static("21338"));
+        headers.insert(
+            "Server-Domain",
+            http::HeaderValue::from_static("example.com"),
+        );
+        peer.record_handshake_headers(&headers);
+        let json = object(&peer);
+        assert_eq!(json["network_id"], string("21338"));
+        assert_eq!(json["server_domain"], string("example.com"));
+
+        let bare = self::peer(0x57, false);
+        let mut empty = http::HeaderMap::new();
+        empty.insert("Network-ID", http::HeaderValue::from_static(""));
+        bare.record_handshake_headers(&empty);
+        let json = object(&bare);
+        assert!(!json.contains_key("network_id"));
+        assert!(!json.contains_key("server_domain"));
+    }
+
+    /// `cluster: true` for cluster members, plus `name` when the member has
+    /// one. A name is never reported for a non-member.
+    #[test]
+    fn cluster_membership_and_name_are_reported() {
+        let peer = peer(0x58, false);
+        peer.set_name("alpha".to_owned());
+        assert!(!object(&peer).contains_key("cluster"));
+        assert!(!object(&peer).contains_key("name"));
+
+        peer.set_clustered(true);
+        let json = object(&peer);
+        assert_eq!(json["cluster"], JsonValue::Bool(true));
+        assert_eq!(json["name"], string("alpha"));
+
+        peer.set_name(String::new());
+        let json = object(&peer);
+        assert_eq!(json["cluster"], JsonValue::Bool(true));
+        assert!(!json.contains_key("name"));
+    }
+
+    /// Bytes moved through the session show up as string totals.
+    #[test]
+    fn recorded_traffic_appears_in_metrics() {
+        let peer = peer(0x59, false);
+        peer.record_bytes_received(1_200);
+        peer.record_bytes_received(34);
+        peer.record_bytes_sent(56);
+        let JsonValue::Object(metrics) = object(&peer)["metrics"].clone() else {
+            panic!("metrics object");
+        };
+        assert_eq!(metrics["total_bytes_recv"], string("1234"));
+        assert_eq!(metrics["total_bytes_sent"], string("56"));
+    }
+
+    /// rippled `Metrics::addMessage`: once at least a second has passed,
+    /// the interval's bytes per second enter a 30-slot ring that starts full
+    /// of zeros (`circular_buffer{30, 0ull}`), and the average is over all 30.
+    #[test]
+    fn traffic_average_uses_a_thirty_slot_zero_filled_ring() {
+        use std::time::{Duration, Instant};
+
+        let start = Instant::now();
+        let metrics = super::TrafficMetrics::new_at(start);
+        metrics.add_message_at(500, start + Duration::from_millis(400));
+        assert_eq!(metrics.average_bytes(), 0, "under one second: no sample");
+        metrics.add_message_at(2_500, start + Duration::from_millis(1_500));
+        // 3000 bytes over 1 whole second, averaged over 30 slots.
+        assert_eq!(metrics.average_bytes(), 100);
+        assert_eq!(metrics.total_bytes(), 3_000);
+
+        // 9000 bytes over 3 (truncated) seconds = 3000/s.
+        metrics.add_message_at(9_000, start + Duration::from_millis(4_900));
+        assert_eq!(metrics.average_bytes(), (3_000 + 3_000) / 30);
+
+        // The ring holds 30 samples: after 30 more 60/s samples the earlier
+        // ones are gone.
+        let mut now = start + Duration::from_millis(4_900);
+        for _ in 0..30 {
+            now += Duration::from_secs(1);
+            metrics.add_message_at(60, now);
+        }
+        assert_eq!(metrics.average_bytes(), 60);
+        assert_eq!(metrics.total_bytes(), 3_000 + 9_000 + 30 * 60);
+    }
+
+    /// rippled rounds the ping round trip to the nearest millisecond
+    /// (`std::chrono::round`, ties to even) instead of truncating.
+    #[test]
+    fn ping_round_trip_rounds_to_nearest_millisecond() {
+        use std::time::Duration;
+
+        assert_eq!(super::rtt_millis(Duration::from_micros(1_499)), 1);
+        assert_eq!(super::rtt_millis(Duration::from_micros(1_500)), 2);
+        assert_eq!(super::rtt_millis(Duration::from_micros(2_500)), 2);
+        assert_eq!(super::rtt_millis(Duration::from_micros(2_501)), 3);
+        assert_eq!(super::rtt_millis(Duration::from_micros(999)), 1);
+        assert_eq!(super::rtt_millis(Duration::from_micros(400)), 0);
+    }
+
+    /// beast `IP::Endpoint::to_string` omits a zero port (and the IPv6
+    /// brackets that only frame a port).
+    #[test]
+    fn address_matches_beast_endpoint_formatting() {
+        assert_eq!(
+            super::endpoint_string("198.51.100.7:51235".parse().expect("v4")),
+            "198.51.100.7:51235"
+        );
+        assert_eq!(
+            super::endpoint_string("[2001:db8::7]:51235".parse().expect("v6")),
+            "[2001:db8::7]:51235"
+        );
+        assert_eq!(
+            super::endpoint_string("198.51.100.7:0".parse().expect("v4 no port")),
+            "198.51.100.7"
+        );
+        assert_eq!(
+            super::endpoint_string("[2001:db8::7]:0".parse().expect("v6 no port")),
+            "2001:db8::7"
+        );
     }
 }

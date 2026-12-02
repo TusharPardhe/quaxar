@@ -319,7 +319,7 @@ impl PeerSession {
                 message.get_buffer_size(),
                 std::sync::atomic::Ordering::AcqRel,
             );
-            write_result?;
+            self.peer.record_bytes_sent(write_result? as u64);
         }
 
         // Spawn a dedicated writer task — runs independently from the reader.
@@ -335,6 +335,7 @@ impl PeerSession {
         let (writer_dead_tx, mut writer_dead_rx) = watch::channel(false);
         let outbound_queue_depth = Arc::clone(&self.outbound_queue_depth);
         let outbound_queue_bytes = Arc::clone(&self.outbound_queue_bytes);
+        let writer_peer = Arc::clone(&self.peer);
         let writer_task = tokio::spawn(async move {
             let mut write_failed = false;
             loop {
@@ -352,20 +353,22 @@ impl PeerSession {
                         let write_result = write_message_with_deadline(&mut writer, &message, compression).await;
                         outbound_queue_depth.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
                         outbound_queue_bytes.fetch_sub(message.get_buffer_size(), std::sync::atomic::Ordering::AcqRel);
-                        if write_result.is_err() {
+                        let Ok(written) = write_result else {
                             write_failed = true;
                             break;
-                        }
+                        };
+                        writer_peer.record_bytes_sent(written as u64);
                         // Drain immediately available work in one batch. A
                         // message leaves the depth only after its write returns.
                         while let Ok(message) = outbound_rx.try_recv() {
                             let write_result = write_message_with_deadline(&mut writer, &message, compression).await;
                             outbound_queue_depth.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
                             outbound_queue_bytes.fetch_sub(message.get_buffer_size(), std::sync::atomic::Ordering::AcqRel);
-                            if write_result.is_err() {
+                            let Ok(written) = write_result else {
                                 write_failed = true;
                                 break;
-                            }
+                            };
+                            writer_peer.record_bytes_sent(written as u64);
                         }
                         if write_failed {
                             break;
@@ -416,7 +419,9 @@ impl PeerSession {
                     result = read_message_with_deadline(&mut reader, &mut buffer) => {
                         match result? {
                             ReadOutcome::EndOfStream => break,
-                            ReadOutcome::Progress => {}
+                            ReadOutcome::Progress(read) => {
+                                self.peer.record_bytes_received(read as u64);
+                            }
                         }
                     }
                     _ = retry_deferred => {
@@ -465,7 +470,8 @@ impl PeerSession {
 }
 
 enum ReadOutcome {
-    Progress,
+    /// Bytes read from the socket.
+    Progress(usize),
     EndOfStream,
 }
 
@@ -600,14 +606,14 @@ where
         ));
     }
     buffer.extend_from_slice(&chunk[..read]);
-    Ok(ReadOutcome::Progress)
+    Ok(ReadOutcome::Progress(read))
 }
 
 async fn write_message<W>(
     writer: &mut W,
     message: &Message,
     compression_enabled: bool,
-) -> Result<(), OverlayError>
+) -> Result<usize, OverlayError>
 where
     W: AsyncWrite + Unpin,
 {
@@ -624,14 +630,14 @@ where
     );
     writer.write_all(bytes).await.map_err(OverlayError::Io)?;
     writer.flush().await.map_err(OverlayError::Io)?;
-    Ok(())
+    Ok(bytes.len())
 }
 
 async fn write_message_with_deadline<W>(
     writer: &mut W,
     message: &Message,
     compression_enabled: bool,
-) -> Result<(), OverlayError>
+) -> Result<usize, OverlayError>
 where
     W: AsyncWrite + Unpin,
 {
@@ -1116,5 +1122,100 @@ mod tests {
         let hooks: Arc<dyn PeerSessionHooks> = Arc::new(NoopPeerSessionHooks);
         let peer = peer(2);
         hooks.on_session_closed(&peer);
+    }
+}
+
+/// rippled `PeerImp::onReadMessage` / `onWriteMessage` feed every socket
+/// read and completed write into `metrics_`, which `peers` reports.
+#[cfg(test)]
+mod traffic_metrics_tests {
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+
+    use protocol::{JsonValue, KeyType, SecretKey, derive_public_key};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+    use tokio::sync::watch;
+    use tokio::time::{Duration, timeout};
+
+    use super::{NoopPeerSessionHooks, PeerSessionStarter};
+    use crate::Compressed;
+    use crate::message::{Message, ProtocolMessage, ProtocolPayload, TmPing};
+    use crate::peer::{Peer, PeerId};
+    use crate::peer_imp::PeerImp;
+
+    fn ping(seq: u32) -> Message {
+        Message::new(
+            ProtocolMessage::new(ProtocolPayload::Ping(TmPing {
+                r#type: 0,
+                seq: Some(seq),
+                ping_time: None,
+                net_time: None,
+            })),
+            None,
+        )
+    }
+
+    fn totals(peer: &PeerImp) -> (String, String) {
+        let JsonValue::Object(json) = peer.json() else {
+            panic!("peer json object");
+        };
+        let Some(JsonValue::Object(metrics)) = json.get("metrics") else {
+            panic!("metrics object");
+        };
+        let field = |name: &str| match metrics.get(name) {
+            Some(JsonValue::String(value)) => value.clone(),
+            other => panic!("{name} must be a string, got {other:?}"),
+        };
+        (field("total_bytes_recv"), field("total_bytes_sent"))
+    }
+
+    #[tokio::test]
+    async fn session_reads_and_writes_are_counted_in_peer_metrics() {
+        let secret = SecretKey::from_bytes([0x61; 32]);
+        let public = derive_public_key(KeyType::Secp256k1, &secret).expect("public key");
+        let address: SocketAddr = "127.0.0.1:5061".parse().expect("endpoint");
+        let peer = PeerImp::new(61, address, public, "metrics-peer");
+        let pending = ping(1);
+        peer.send(pending.clone());
+
+        // Bytes left over from the handshake read are not socket reads of
+        // the protocol session (rippled calls `onReadMessage(ec, 0)`).
+        let leftover = ping(2);
+        let (local, mut remote) = duplex(1 << 16);
+        let (stop_requested, stop_rx) = watch::channel(false);
+        let handle = PeerSessionStarter::new(Box::new(local), stop_rx)
+            .with_initial_buffer(leftover.get_buffer(Compressed::Off).to_vec())
+            .start(
+                Arc::clone(&peer),
+                Arc::new(NoopPeerSessionHooks),
+                Arc::new(move |_peer_id: PeerId| {}),
+            );
+
+        let mut outbound = vec![0u8; pending.get_buffer_size()];
+        remote.read_exact(&mut outbound).await.expect("pending");
+        let live = ping(3);
+        peer.send(live.clone());
+        let mut live_bytes = vec![0u8; live.get_buffer_size()];
+        remote.read_exact(&mut live_bytes).await.expect("live");
+
+        let incoming = ping(4);
+        let incoming_bytes = incoming.get_buffer(Compressed::Off).to_vec();
+        remote.write_all(&incoming_bytes).await.expect("incoming");
+        remote.flush().await.expect("flush");
+
+        let expected = (
+            incoming_bytes.len().to_string(),
+            (pending.get_buffer_size() + live.get_buffer_size()).to_string(),
+        );
+        timeout(Duration::from_secs(2), async {
+            while totals(&peer) != expected {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("metrics {:?}, expected {expected:?}", totals(&peer)));
+
+        let _ = stop_requested.send(true);
+        handle.await.expect("session join").expect("session");
     }
 }

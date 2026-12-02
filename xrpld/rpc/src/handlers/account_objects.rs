@@ -248,6 +248,9 @@ pub fn do_account_objects<S: AccountObjectsSource>(
         }
     };
 
+    // rippled `doAccountObjects`: `context.loadType = kFeeMediumBurdenRpc` on
+    // success.
+    crate::state::request_load::set_load_type(crate::state::context::RpcLoadType::MediumBurden);
     let object = ensure_object(&mut result);
     object.insert(
         "account_objects".to_owned(),

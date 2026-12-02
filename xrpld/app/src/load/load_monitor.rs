@@ -110,6 +110,25 @@ impl LoadMonitor {
             || (self.target_latency_avg_ms > 0 && avg_ms > self.target_latency_avg_ms)
     }
 
+    /// rippled `LoadMonitor::isOver`: after the usual decay, whether the
+    /// decayed average or peak latency is over this type's target. A type
+    /// with no recent events is never over.
+    pub fn is_over(&mut self) -> bool {
+        self.is_over_at(uptime_seconds())
+    }
+
+    fn is_over_at(&mut self, now: u64) -> bool {
+        self.update(now);
+        if self.latency_events == 0 {
+            return false;
+        }
+        let divisor = self.latency_events * 4;
+        self.is_over_target(
+            self.latency_ms_avg / divisor,
+            self.latency_ms_peak / divisor,
+        )
+    }
+
     /// rippled `getStats`.
     pub fn stats(&mut self) -> LoadStats {
         self.stats_at(uptime_seconds())
@@ -172,6 +191,19 @@ mod tests {
         assert_eq!(stats.latency_avg_ms, 50 / 4);
         assert!(stats.is_overloaded, "avg over its 10 ms target");
         assert_eq!(monitor.stats_at(109).count, 0, "stale data is reset");
+    }
+
+    /// rippled `isOver`: over target while the decayed latency is high, and
+    /// no longer over once the samples decay away (no events for more than
+    /// 8 s resets the monitor).
+    #[test]
+    fn is_over_follows_decayed_latency_and_clears() {
+        let mut monitor = LoadMonitor::new(Duration::from_millis(10), Duration::from_millis(100));
+        monitor.last_update = 100;
+        assert!(!monitor.is_over_at(100), "no events");
+        monitor.add_samples_at(4, 4 * 50, 100);
+        assert!(monitor.is_over_at(100), "avg 12 ms over the 10 ms target");
+        assert!(!monitor.is_over_at(109), "stale samples are reset");
     }
 
     #[test]

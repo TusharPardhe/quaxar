@@ -314,3 +314,32 @@ fn gateway_balances_reports_validation_and_missing_account() {
         ("invalidParams", 31, "Invalid parameters.")
     );
 }
+
+/// rippled `doGatewayBalances` sets `context.loadType = kFeeHeavyBurdenRpc`
+/// once the account parses; a malformed account keeps the Reference charge.
+#[test]
+fn gateway_balances_charges_heavy_burden_once_the_account_parses() {
+    let alice = sample_account(0x11);
+    let mut source = FakeSource {
+        ledger: Some(closed_ledger()),
+        ..Default::default()
+    };
+    source.account_roots.insert(alice, make_account_root(alice));
+    let charge = |account: JsonValue| {
+        let params = object([("account", account)]);
+        let request = GatewayBalancesRequest {
+            params: &params,
+            api_version: 2,
+            role: RpcRole::User,
+        };
+        rpc::with_load_type_scope(|| do_gateway_balances(&request, &source)).1
+    };
+    assert_eq!(
+        charge(JsonValue::String(to_base58(alice))),
+        rpc::RpcLoadType::HeavyBurden
+    );
+    assert_eq!(
+        charge(JsonValue::String("not-an-account".to_owned())),
+        rpc::RpcLoadType::Reference
+    );
+}

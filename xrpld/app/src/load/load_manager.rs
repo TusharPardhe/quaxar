@@ -398,8 +398,40 @@ mod tests {
         }
     }
 
+    fn run_once_and_stop(queue: JobQueue) -> (Arc<RecordingFees>, Arc<RecordingEvents>) {
+        let fees = Arc::new(RecordingFees::default());
+        let events = Arc::new(RecordingEvents::default());
+        let manager = LoadManager::with_timing(
+            queue,
+            fees.clone(),
+            events.clone(),
+            Arc::new(RecordingJournal::default()),
+            LoadManagerTiming {
+                tick_interval: Duration::from_millis(5),
+                ..LoadManagerTiming::default()
+            },
+        );
+        manager.start();
+        manager.stop();
+        (fees, events)
+    }
+
+    /// rippled `LoadManager::run`: once its loop ends, raise the local fee
+    /// if the job queue is overloaded (a job type over its latency target),
+    /// otherwise lower it.
     #[test]
-    fn load_manager_adjusts_fee_on_stop_using_queue_overload_state() {
+    fn load_manager_raises_fee_on_stop_when_a_job_type_is_over_its_latency_target() {
+        let queue = JobQueue::default();
+        queue.add_load_events(JobType::JtClientRpc, 1, Duration::from_secs(10));
+        assert!(queue.is_overloaded());
+        let (fees, events) = run_once_and_stop(queue);
+        assert_eq!(fees.raised.load(Ordering::Relaxed), 1);
+        assert_eq!(fees.lowered.load(Ordering::Relaxed), 0);
+        assert_eq!(events.reports.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn load_manager_lowers_fee_on_stop_after_a_deferral_without_slow_jobs() {
         let queue = JobQueue::default();
         let (gate_tx, gate_rx) = mpsc::channel::<()>();
         let (release_tx, release_rx) = mpsc::channel::<()>();
@@ -410,32 +442,13 @@ mod tests {
         gate_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("first JtPack job should start");
-        assert!(queue.add_job(JobType::JtPack, "second", || {}));
-        assert!(
-            queue.is_overloaded(),
-            "queue must be overloaded: JtPack's limit of 1 is already held by the still-running first job"
-        );
+        assert!(queue.add_job(JobType::JtPack, "second, deferred", || {}));
         release_tx.send(()).unwrap();
-
-        let fees = Arc::new(RecordingFees::default());
-        let events = Arc::new(RecordingEvents::default());
-        let journal = Arc::new(RecordingJournal::default());
-        let manager = LoadManager::with_timing(
-            queue,
-            fees.clone(),
-            events.clone(),
-            journal,
-            LoadManagerTiming {
-                tick_interval: Duration::from_millis(5),
-                ..LoadManagerTiming::default()
-            },
-        );
-
-        manager.start();
-        manager.stop();
-
-        assert_eq!(fees.raised.load(Ordering::Relaxed), 1);
-        assert_eq!(fees.lowered.load(Ordering::Relaxed), 0);
+        queue.rendezvous();
+        assert!(!queue.is_overloaded());
+        let (fees, events) = run_once_and_stop(queue);
+        assert_eq!(fees.raised.load(Ordering::Relaxed), 0);
+        assert_eq!(fees.lowered.load(Ordering::Relaxed), 1);
         assert_eq!(events.reports.load(Ordering::Relaxed), 1);
     }
 }

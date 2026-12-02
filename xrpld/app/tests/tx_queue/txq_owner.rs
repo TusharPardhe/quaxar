@@ -680,6 +680,7 @@ fn txq_owner_apply_matches_landed_apply_facade() {
     };
     let view = build_apply_view();
     let hold_preflight = QueueHoldPreflight {
+        is_batch: false,
         has_previous_txn_id: false,
         has_account_txn_id: false,
         last_valid_ledger: Some(250),

@@ -576,3 +576,34 @@ fn account_lines_peer_type_matrix_uses_canonical_errors_in_both_api_versions() {
         }
     }
 }
+
+/// rippled `doAccountLines` sets `context.loadType = kFeeMediumBurdenRpc`
+/// only on success.
+#[test]
+fn account_lines_charges_medium_burden_on_success() {
+    let account = sample_account(0x11);
+    let mut source = FakeSource {
+        ledger: Some(closed_ledger()),
+        ..Default::default()
+    };
+    source
+        .account_roots
+        .insert(account, make_account_root(account));
+    let charge = |account: AccountID| {
+        let params = object([("account", JsonValue::String(to_base58(account)))]);
+        let request = AccountLinesRequest {
+            params: &params,
+            api_version: 1,
+            role: Role::User,
+        };
+        rpc::with_load_type_scope(|| do_account_lines(&request, &source))
+    };
+    let (result, load_type) = charge(account);
+    assert!(
+        matches!(&result, JsonValue::Object(object) if !object.contains_key("error")),
+        "{result:?}"
+    );
+    assert_eq!(load_type, rpc::RpcLoadType::MediumBurden);
+    let (_, load_type) = charge(sample_account(0x22));
+    assert_eq!(load_type, rpc::RpcLoadType::Reference);
+}

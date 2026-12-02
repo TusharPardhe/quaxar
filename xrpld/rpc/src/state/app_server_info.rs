@@ -305,14 +305,13 @@ impl<V: AppServerInfoView> RpcRuntime for ApplicationServerInfo<V> {
     }
 
     fn peers_get(&self) -> JsonValue {
-        self.view
-            .app()
-            .and_then(|app| app.overlay_runtime())
-            .map(|o| {
-                let peers = o.overlay().peers_json();
-                protocol::json!({ "peers": peers })
-            })
-            .unwrap_or_else(|| protocol::json!({ "peers": [] }))
+        match self.view.app() {
+            Some(app) => crate::handlers::peers::application_peers_json(app),
+            None => crate::handlers::peers::peers_response(
+                Vec::new(),
+                JsonValue::Object(std::collections::BTreeMap::new()),
+            ),
+        }
     }
 
     fn network_ops_runtime(&self) -> Option<std::sync::Arc<app::AppNetworkOpsRuntime>> {
@@ -323,8 +322,12 @@ impl<V: AppServerInfoView> RpcRuntime for ApplicationServerInfo<V> {
         Some(self.view.job_queue())
     }
 
+    /// rippled `getJobCountGE(JtClient)`, plus RPC requests waiting for a
+    /// handler lane (they are `JtClient` coroutine jobs in rippled).
     fn client_job_count(&self) -> u32 {
-        u32::try_from(self.view.job_queue().job_count_ge(JobType::JtClient)).unwrap_or(u32::MAX)
+        crate::state::request_load::client_job_count_with_waiting_rpc(
+            self.view.job_queue().job_count_ge(JobType::JtClient),
+        )
     }
 
     fn has_current_ledger(&self) -> bool {
@@ -2401,9 +2404,12 @@ impl<V: AppServerInfoView> crate::handlers::book_changes::BookChangesSource
 impl<V: AppServerInfoView> crate::handlers::book_offers::BookOffersSource
     for ApplicationServerInfo<V>
 {
+    /// rippled `doBookOffers`: `getJobCountGE(JtClient) > 200`; the count
+    /// includes RPC requests waiting for a handler lane.
     fn client_job_count_gt(&self, threshold: u32) -> bool {
-        u32::try_from(self.view.job_queue().job_count_ge(JobType::JtClient)).unwrap_or(0)
-            > threshold
+        crate::state::request_load::client_job_count_with_waiting_rpc(
+            self.view.job_queue().job_count_ge(JobType::JtClient),
+        ) > threshold
     }
 }
 
@@ -3201,12 +3207,24 @@ impl<V: AppServerInfoView> crate::handlers::get_aggregate_price::AggregatePriceS
 impl<V: AppServerInfoView> crate::commands::black_list::BlackListSource
     for ApplicationServerInfo<V>
 {
+    /// rippled `doBlackList`: `app.getResourceManager().getJson()`.
     fn black_list_json(&self) -> JsonValue {
-        JsonValue::Object(BTreeMap::new())
+        self.view.app().map_or_else(
+            || JsonValue::Object(BTreeMap::new()),
+            crate::commands::black_list::BlackListSource::black_list_json,
+        )
     }
 
-    fn black_list_json_with_threshold(&self, _threshold: i64) -> JsonValue {
-        JsonValue::Object(BTreeMap::new())
+    /// rippled `doBlackList`: `app.getResourceManager().getJson(threshold)`.
+    fn black_list_json_with_threshold(&self, threshold: i64) -> JsonValue {
+        self.view.app().map_or_else(
+            || JsonValue::Object(BTreeMap::new()),
+            |app| {
+                crate::commands::black_list::BlackListSource::black_list_json_with_threshold(
+                    app, threshold,
+                )
+            },
+        )
     }
 }
 

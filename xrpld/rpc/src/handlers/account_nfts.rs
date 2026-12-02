@@ -309,6 +309,12 @@ pub fn do_account_nfts<S: AccountNFTsSource>(
         Err(error) => return error,
     };
 
+    // rippled `doAccountNFTs` returns a page that reaches `limit` before
+    // `context.loadType = kFeeMediumBurdenRpc`; only the final page is
+    // charged the medium fee.
+    if next_marker.is_none() {
+        crate::state::request_load::set_load_type(crate::state::context::RpcLoadType::MediumBurden);
+    }
     let mut result = result;
     let object = ensure_object(&mut result);
     object.insert("account_nfts".to_owned(), JsonValue::Array(nfts));

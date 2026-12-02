@@ -311,6 +311,9 @@ fn enumerate_nft_offers<S: NFTOffersSource>(
         append_nft_offer_json(offer, &mut offers);
     }
 
+    // rippled `enumerateNFTOffers`: `context.loadType = kFeeMediumBurdenRpc`
+    // on success.
+    crate::state::request_load::set_load_type(crate::state::context::RpcLoadType::MediumBurden);
     // rippled NFTOffersHandlerBase::writeResult: nft_id, offers and, on a
     // partial page, limit and marker. The ledger lookup's ledger_hash,
     // ledger_index and validated are not part of the response.

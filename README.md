@@ -193,7 +193,7 @@ people change:
 
 | Section | What it does |
 | --- | --- |
-| `[node_size]` | The main tuning knob: `tiny`, `small`, `medium` (default), `large` or `huge`. It sizes caches and some worker pools. |
+| `[node_size]` | The main tuning knob: `tiny`, `small`, `medium`, `large` or `huge`. It sizes caches and some worker pools. Unset, it is picked from the host's RAM and cores, as in rippled. |
 | `[node_db]` | The node store. `type = fjall` is the only one. `online_delete = 512` keeps the last 512 validated ledgers and deletes older data continuously. `0` keeps everything. |
 | `[ledger_history]` | How many validated ledgers to fetch and keep. `full` needs `online_delete = 0` and much more disk. |
 | `[validation_seed]` | Turns the node into a validator. See [VALIDATORS.md](docs/VALIDATORS.md). |

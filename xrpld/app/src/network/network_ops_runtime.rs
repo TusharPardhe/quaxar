@@ -582,18 +582,22 @@ impl AppNetworkOpsRuntime {
         );
 
         let ledger_master_runtime = self.ledger_master_runtime();
+        // rippled: `for (txNext = pop(txCur); txNext && count < kMax;
+        // txNext = pop(txCur), ++count)`. The increment pops before the cap
+        // is tested, so once ten are staged an eleventh is popped and dropped.
         let mut staged = Vec::new();
-        for _ in 0..APP_NETWORKOPS_MAX_POPPED_TRANSACTIONS {
-            let Some(next) = ledger_master_runtime.pop_acct_transaction(&current) else {
+        let mut next = ledger_master_runtime.pop_acct_transaction(&current);
+        while let Some(held) = next {
+            if staged.len() >= APP_NETWORKOPS_MAX_POPPED_TRANSACTIONS {
                 break;
-            };
-
-            let transaction = shared_transaction(next);
+            }
+            let transaction = shared_transaction(held);
             if transaction_applying(&transaction) {
                 break;
             }
             set_transaction_applying(&transaction);
             staged.push(transaction);
+            next = ledger_master_runtime.pop_acct_transaction(&current);
         }
 
         if staged.is_empty() {
@@ -1479,6 +1483,44 @@ mod tests {
                 })
                 .collect::<Vec<_>>(),
             vec![next.get_transaction_id(), ticket.get_transaction_id()]
+        );
+    }
+
+    /// rippled `NetworkOPsImp::apply` pops held transactions in a `for` loop
+    /// whose increment pops the next one before testing the 10 cap, so after
+    /// ten are resubmitted an eleventh is popped and dropped.
+    #[test]
+    fn promoting_pops_and_drops_an_eleventh_held_transaction_like_rippled() {
+        let ledger_master_runtime = Arc::new(AppLedgerMasterRuntime::default());
+        let runtime = runtime(
+            NetworkOpsOperatingMode::Full,
+            Arc::clone(&ledger_master_runtime),
+        );
+        let source = account("6666666666666666666666666666666666666666");
+        let current = payment_tx(
+            source,
+            account("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+            5,
+            None,
+            10,
+        );
+        for ticket in 1..=12 {
+            ledger_master_runtime.add_held_sttx(payment_tx(
+                source,
+                account("CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"),
+                0,
+                Some(ticket),
+                12,
+            ));
+        }
+        assert_eq!(ledger_master_runtime.held_transaction_count(), 12);
+
+        let current = Arc::new(Mutex::new(Transaction::new(current)));
+        assert_eq!(runtime.promote_included_transaction(&current), 10);
+        assert_eq!(
+            ledger_master_runtime.held_transaction_count(),
+            1,
+            "ten resubmitted, the eleventh popped and dropped, one still held"
         );
     }
 

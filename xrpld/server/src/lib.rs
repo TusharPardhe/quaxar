@@ -206,6 +206,12 @@ where
         )));
     }
 
+    // rippled `doPathFind`: `create` sets `context.loadType =
+    // kFeeHeavyBurdenRpc`.
+    if subcommand == "create" {
+        rpc::set_load_type(rpc::RpcLoadType::HeavyBurden);
+    }
+
     let (Some(path_requests), Some(path_source)) = (
         dispatcher.path_requests.as_ref(),
         dispatcher.path_source.as_ref(),
@@ -254,6 +260,10 @@ where
             rpc::RpcErrorCode::NotSupported,
         )));
     }
+
+    // rippled `doRipplePathFind`: `context.loadType = kFeeHeavyBurdenRpc`
+    // after the `pathSearchMax` check.
+    rpc::set_load_type(rpc::RpcLoadType::HeavyBurden);
 
     let (Some(path_requests), Some(path_source)) = (
         dispatcher.path_requests.as_ref(),
@@ -1041,6 +1051,7 @@ where
             Ok(reply) => reply,
             Err(_) => {
                 tracing::info!(target: "rpc", method = %method_for_log, "Caught throw: RPC handler panicked");
+                rpc::state::request_load::mark_handler_exception();
                 RpcReply::result(status_json(rpc::RpcStatus::new(rpc::RpcErrorCode::Internal)))
             }
         }

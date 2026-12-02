@@ -15,6 +15,9 @@ pub fn do_sign<Runtime: RpcRuntime>(
     ctx: &RpcRequestContext<'_, SignSource, Runtime>,
 ) -> Result<JsonValue, Status> {
     check_signing_supported(ctx)?;
+    // rippled `doSign`: `context.loadType = kFeeHeavyBurdenRpc` after the
+    // `canSign` check.
+    crate::state::request_load::set_load_type(crate::state::context::RpcLoadType::HeavyBurden);
     let mut ret = match transaction_sign(ctx) {
         Ok(ret) => ret,
         Err(status) => {

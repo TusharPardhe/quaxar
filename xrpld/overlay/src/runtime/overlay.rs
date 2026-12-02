@@ -45,6 +45,15 @@ pub struct Setup {
     /// OpenSSL-based server acceptor for inbound TLS connections.
     /// Required for TLS Finished message extraction (Session-Signature derivation).
     pub server_ssl_acceptor: Option<Arc<openssl::ssl::SslAcceptor>>,
+    /// The node identity the handshake signs with and advertises as
+    /// `Public-Key` (rippled `Application::nodeIdentity`, from `[node_seed]`
+    /// or the wallet database). `None` makes a random per-process key.
+    pub node_identity: Option<(PublicKey, protocol::SecretKey)>,
+    /// The application's resource manager (rippled
+    /// `Application::getResourceManager`), shared with the RPC server so a
+    /// client's peer and RPC load count against one balance. `None` makes a
+    /// private manager.
+    pub resource_manager: Option<Arc<resource::ResourceManager>>,
     pub public_ip: Option<IpAddr>,
     pub fixed_peer_ips: HashSet<IpAddr>,
     pub ip_limit: usize,
@@ -93,6 +102,8 @@ impl Default for Setup {
             client_config: None,
             server_config: None,
             server_ssl_acceptor: None,
+            node_identity: None,
+            resource_manager: None,
             public_ip: None,
             fixed_peer_ips: HashSet::new(),
             ip_limit: 0,

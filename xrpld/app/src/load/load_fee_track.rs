@@ -1,4 +1,5 @@
-//! Narrow `LoadFeeTrack` port for the current app-runtime shell.
+//! Port of rippled `LoadFeeTrack` (`libxrpl/server/LoadFeeTrack.cpp`):
+//! the local, remote and cluster load factors behind `load_factor`.
 
 use crate::load::load_manager::LoadFeeControl;
 use std::cmp::max;
@@ -112,28 +113,13 @@ impl SharedLoadFeeTrack {
             || inner.cluster_fee != LOAD_FEE_NORMAL
     }
 
-    /// Update fee tracking state from a newly validated ledger.
-    ///
-    /// Rippled parity: after `checkAccept` promotes a validated ledger, the
-    /// node calls `app_.getFeeTrack().setClusterFee(ledger->fees().base)` to
-    /// inform the fee escalation algorithm of the network's current base fee.
-    /// This method records the validated ledger's base fee and adjusts the
-    /// cluster fee factor accordingly.
+    /// Record the base fee (in drops) of a newly validated ledger, for
+    /// reporting. This does not touch the load factors: rippled's cluster
+    /// fee comes only from `TMCluster` reports (`set_cluster_fee`), and its
+    /// remote fee from the validators' `sfLoadFee` (`set_remote_fee`).
     pub fn update_from_validated_ledger(&self, base_fee_drops: u64) {
-        // Store the raw base fee for use by RPC and server_info reporting.
         self.network_base_fee
             .store(base_fee_drops, Ordering::Release);
-
-        // Rippled sets cluster_fee = base fee from the validated ledger as a
-        // load factor signal. When the network base fee is the default (10
-        // drops), the cluster fee stays at LOAD_FEE_NORMAL (256). A higher
-        // base fee indicates elevated network load and should be reflected.
-        //
-        // In rippled the cluster fee is stored as a u32 load factor; we
-        // clamp the base fee to u32::MAX to avoid truncation panics on
-        // hypothetical extreme values.
-        let clamped = base_fee_drops.min(u32::MAX as u64) as u32;
-        self.set_cluster_fee(clamped.max(LOAD_FEE_NORMAL));
     }
 
     /// Returns the base fee (in drops) from the most recently validated ledger.
@@ -212,22 +198,22 @@ mod tests {
         assert!(track.is_loaded_cluster());
     }
 
+    /// rippled sets the cluster fee only from `TMCluster` reports
+    /// (`PeerImp::onMessage`), never from a ledger's base fee. A base fee
+    /// above 256 drops must not change the load factor, the fee a client is
+    /// asked to pay, or the `sfLoadFee` this node puts in its validations.
     #[test]
-    fn update_from_validated_ledger_stores_base_fee_and_adjusts_cluster() {
+    fn a_validated_ledger_base_fee_does_not_change_the_cluster_fee() {
         let track = SharedLoadFeeTrack::new();
         assert_eq!(track.network_base_fee(), 0);
-        assert_eq!(track.cluster_fee(), LOAD_FEE_NORMAL);
 
-        // Default base fee of 10 drops — cluster_fee stays at LOAD_FEE_NORMAL
-        // since 10 < 256.
         track.update_from_validated_ledger(10);
         assert_eq!(track.network_base_fee(), 10);
-        assert_eq!(track.cluster_fee(), LOAD_FEE_NORMAL);
 
-        // Higher base fee (e.g. 500 drops) raises the cluster fee factor.
         track.update_from_validated_ledger(500);
         assert_eq!(track.network_base_fee(), 500);
-        assert_eq!(track.cluster_fee(), 500);
-        assert!(track.is_loaded_cluster());
+        assert_eq!(track.cluster_fee(), LOAD_FEE_NORMAL);
+        assert_eq!(track.load_factor(), LOAD_FEE_NORMAL);
+        assert!(!track.is_loaded_cluster());
     }
 }

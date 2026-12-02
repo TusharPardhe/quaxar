@@ -111,7 +111,35 @@ where
     Account: Clone + Ord,
     I: IntoIterator<Item = ClosedLedgerCandidate<Account>>,
 {
-    let validated_tx_count = metrics.update(validated_fee_levels, time_leap);
+    process_closed_ledger_with_metrics_and_tx_count(
+        metrics,
+        validated_fee_levels.len(),
+        validated_fee_levels,
+        accounts,
+        by_fee_candidates,
+        ledger_seq,
+        current_max_size,
+        time_leap,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn process_closed_ledger_with_metrics_and_tx_count<Account, T, I>(
+    metrics: &mut QueueFeeMetricsState,
+    tx_count: usize,
+    validated_fee_levels: &[FeeLevel64],
+    accounts: &mut BTreeMap<Account, TxQAccount<Account, T>>,
+    by_fee_candidates: I,
+    ledger_seq: u32,
+    current_max_size: usize,
+    time_leap: bool,
+) -> ClosedLedgerMaintenanceWithMetrics<Account>
+where
+    Account: Clone + Ord,
+    I: IntoIterator<Item = ClosedLedgerCandidate<Account>>,
+{
+    let validated_tx_count =
+        metrics.update_with_tx_count(tx_count, validated_fee_levels, time_leap);
     let metrics_snapshot = metrics.snapshot();
     let maintenance = process_closed_ledger(
         accounts,

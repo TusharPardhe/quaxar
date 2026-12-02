@@ -336,3 +336,38 @@ fn no_ripple_check_reports_user_set_no_ripple() {
         Some(&JsonValue::Unsigned(tfSetNoRipple as u64))
     );
 }
+
+/// rippled `doNoRippleCheck` sets `context.loadType = kFeeMediumBurdenRpc`
+/// on success; a request error keeps the Reference charge.
+#[test]
+fn no_ripple_check_charges_medium_burden_on_success() {
+    let account = sample_account(0x11);
+    let mut source = FakeSource {
+        ledger: Some(closed_ledger()),
+        ..Default::default()
+    };
+    source
+        .account_roots
+        .insert(account, make_account_root(account, false));
+    let charge = |params: JsonValue| {
+        let request = NoRippleCheckRequest {
+            params: &params,
+            api_version: 1,
+            role: RpcRole::User,
+        };
+        rpc::with_load_type_scope(|| do_no_ripple_check(&request, &source))
+    };
+
+    let (result, load_type) = charge(object([
+        ("account", JsonValue::String(to_base58(account))),
+        ("role", JsonValue::String("user".to_owned())),
+    ]));
+    assert!(
+        matches!(&result, JsonValue::Object(object) if !object.contains_key("error")),
+        "{result:?}"
+    );
+    assert_eq!(load_type, rpc::RpcLoadType::MediumBurden);
+
+    let (_, load_type) = charge(object([("account", JsonValue::String(to_base58(account)))]));
+    assert_eq!(load_type, rpc::RpcLoadType::Reference);
+}

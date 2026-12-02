@@ -785,7 +785,7 @@ pub fn build_bootstrap_root(
     options: &AppBootstrapOptions,
 ) -> Result<AppBootstrapRoot, String> {
     let manifest_limits = ManifestLimits::from_config(config)?;
-    let configured_node_size = configured_node_size_from_config(config);
+    let configured_node_size = Some(effective_node_size(config, options.standalone));
     let node_size_profile =
         crate::NodeSizeResourceProfile::for_node_size(configured_node_size.as_deref());
     let mut effective_options = options.clone();
@@ -802,12 +802,20 @@ pub fn build_bootstrap_root(
     }
     let options = &effective_options;
     let io_threads = config_legacy_usize(config, "io_workers").unwrap_or(options.io_threads);
-    let requested_job_queue_threads =
-        config_legacy_usize(config, "workers").unwrap_or(options.job_queue_threads);
-    let job_queue_threads = if requested_job_queue_threads != 0 {
-        requested_job_queue_threads
+    // rippled's order: standalone runs one thread (quaxar's
+    // `--job-queue-threads` can still raise it, like the `forceMultiThread`
+    // rippled's test harness sets), then `[workers]`, then the formula.
+    // `--job-queue-threads` fills in where `[workers]` is unset.
+    let job_queue_threads = if options.standalone && options.job_queue_threads != 0 {
+        options.job_queue_threads
     } else {
-        default_job_queue_threads(config, options.standalone)
+        job_queue_thread_count(
+            config_legacy_usize(config, "workers")
+                .filter(|&workers| workers != 0)
+                .or(Some(options.job_queue_threads)),
+            options.standalone,
+            default_job_queue_threads(config, options.standalone),
+        )
     }
     .max(1);
     validate_rippled_config_values(config)?;
@@ -903,6 +911,26 @@ pub fn build_bootstrap_root(
     let _ = root.load_peer_reservations()?;
     let _ = root.load_cluster_nodes_from_config(config)?;
 
+    // rippled Application::setup -> getNodeIdentity: `[node_seed]` when set,
+    // otherwise the wallet database's identity (generated once). It is
+    // loaded before the overlay, whose handshake signs with it.
+    {
+        let node_seed = config.exists("node_seed").then(|| {
+            config
+                .section("node_seed")
+                .lines()
+                .first()
+                .cloned()
+                .unwrap_or_default()
+        });
+        let identity = match node_seed {
+            Some(seed) => crate::state::node_identity::node_identity_from_config_seed(&seed)
+                .map_err(|error| error.to_string())?,
+            None => crate::state::node_identity::load_or_generate_node_identity(&root.wallet_db()),
+        };
+        root.set_node_identity(identity);
+    }
+
     // Standalone mode operates without network peers — skip overlay entirely.
     if !options.standalone {
         let _ =
@@ -971,14 +999,6 @@ pub fn build_bootstrap_root(
     }
     initialize_startup_ledger_state(&root, options, config)?;
     root.bind_default_component_runtimes();
-
-    // Wire up node identity (pubkey_node in server_info) from wallet DB,
-    // matching reference Application::setup() -> getNodeIdentity().
-    {
-        use crate::state::node_identity::load_or_generate_node_identity;
-        let identity = load_or_generate_node_identity(&root.wallet_db());
-        root.set_node_identity(identity);
-    }
 
     // Restore persisted validator/publisher manifests before ValidatorList
     // resolves configured and live signing keys, matching ApplicationImp
@@ -1138,6 +1158,15 @@ pub fn build_bootstrap_root(
         replay_startup_pending: root.pending_replay_startup().is_some(),
         fd_required: root.fd_required(),
     };
+
+    // rippled Application::setup: a standalone server calls
+    // NetworkOPs::setStandAlone, which sets the mode to FULL.
+    if options.standalone {
+        root.set_network_ops_operating_mode_with_reason(
+            crate::NetworkOpsOperatingMode::Full,
+            "standalone",
+        );
+    }
 
     Ok(AppBootstrapRoot { root, report })
 }
@@ -4638,21 +4667,42 @@ fn attach_relational_database_if_configured(
     Ok(true)
 }
 
+/// rippled Application.cpp JobQueue size: one thread when standalone, else
+/// `[workers]` when set and non-zero, else the node-size formula.
+fn job_queue_thread_count(workers: Option<usize>, standalone: bool, default: usize) -> usize {
+    if standalone {
+        return 1;
+    }
+    match workers {
+        Some(workers) if workers != 0 => workers,
+        _ => default,
+    }
+}
+
 fn default_job_queue_threads(config: &BasicConfig, standalone: bool) -> usize {
-    // Matches rippled Application.cpp JobQueue construction: standalone uses
-    // one worker; otherwise medium/default nodes use 2 + min(cores, 4), with
-    // larger nodes receiving the same documented escalation.
+    // rippled Application.cpp JobQueue construction: standalone uses one
+    // worker; otherwise the count follows `job_queue_threads_for`.
     if standalone {
         return 1;
     }
     let cores = std::thread::available_parallelism()
         .map(|count| count.get())
         .unwrap_or(1);
-    let configured_node_size = configured_node_size_from_config(config);
-    let node_size = configured_node_size.as_deref();
+    job_queue_threads_for(
+        Some(effective_node_size(config, standalone).as_str()),
+        cores,
+    )
+}
+
+/// rippled Application.cpp: `nodeSize >= 4 && count >= 16` gives
+/// 6 + min(count, 8), else `nodeSize >= 3 && count >= 8` gives
+/// 4 + min(count, 6), else 2 + min(count, 4). The second test is `>= 3`, so
+/// a huge node with 8 to 15 cores takes it too.
+fn job_queue_threads_for(node_size: Option<&str>, cores: usize) -> usize {
+    let at_least_large = matches!(node_size, Some("large" | "huge"));
     match node_size {
         Some("huge") if cores >= 16 => 6 + cores.min(8),
-        Some("large") if cores >= 8 => 4 + cores.min(6),
+        _ if at_least_large && cores >= 8 => 4 + cores.min(6),
         _ => 2 + cores.min(4),
     }
 }
@@ -4775,6 +4825,77 @@ fn validate_rippled_config_values(config: &BasicConfig) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// rippled `Config::nodeSize`: `[node_size]` when set; otherwise tiny when
+/// standalone, else detected from RAM and hardware threads
+/// (`Config::setupControl`).
+fn effective_node_size(config: &BasicConfig, standalone: bool) -> String {
+    if let Some(configured) = configured_node_size_from_config(config) {
+        return configured;
+    }
+    if standalone {
+        return "tiny".to_owned();
+    }
+    let threads = std::thread::available_parallelism().map_or(0, |count| count.get());
+    auto_node_size(total_ram_gib(), threads).to_owned()
+}
+
+/// rippled `Config::setupControl`: the first node size whose
+/// `SizedItem::RamSizeGb` floor (6, 8, 12, 24, none) the machine's RAM is
+/// under, capped at hardware threads / 2 when the thread count is known.
+fn auto_node_size(ram_gib: u64, hardware_threads: usize) -> &'static str {
+    const NAMES: [&str; 5] = ["tiny", "small", "medium", "large", "huge"];
+    const RAM_FLOOR_GIB: [u64; 5] = [6, 8, 12, 24, 0];
+    let mut index = RAM_FLOOR_GIB
+        .iter()
+        .position(|&limit| limit == 0 || ram_gib < limit)
+        .unwrap_or(4);
+    if hardware_threads != 0 {
+        index = index.min(hardware_threads / 2);
+    }
+    NAMES[index.min(4)]
+}
+
+/// rippled `detail::getMemorySize() / (1024 * 1024 * 1024)`: whole GiB of
+/// physical memory, 0 when it cannot be read.
+fn total_ram_gib() -> u64 {
+    total_ram_bytes() / (1024 * 1024 * 1024)
+}
+
+#[cfg(target_os = "linux")]
+fn total_ram_bytes() -> u64 {
+    // SAFETY: sysinfo writes into the zeroed struct we pass and nothing else.
+    let mut info: libc::sysinfo = unsafe { std::mem::zeroed() };
+    if unsafe { libc::sysinfo(&mut info) } == 0 {
+        u64::from(info.totalram).saturating_mul(u64::from(info.mem_unit))
+    } else {
+        0
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn total_ram_bytes() -> u64 {
+    let mut ram: u64 = 0;
+    let mut len = std::mem::size_of::<u64>();
+    let mut mib = [libc::CTL_HW, libc::HW_MEMSIZE];
+    // SAFETY: sysctl writes at most `len` bytes into `ram`.
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            2,
+            (&mut ram as *mut u64).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc == 0 { ram } else { 0 }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn total_ram_bytes() -> u64 {
+    0
 }
 
 fn configured_node_size_from_config(config: &BasicConfig) -> Option<String> {
@@ -6147,6 +6268,61 @@ const fn should_schedule_coordinator_fetch_pack_wake(
 
 #[cfg(test)]
 mod tests {
+    /// rippled Application.cpp JobQueue thread count: nodeSize >= 4 (huge)
+    /// with 16+ cores gets 6 + min(cores, 8); otherwise nodeSize >= 3 (large
+    /// or huge) with 8+ cores gets 4 + min(cores, 6); else 2 + min(cores, 4).
+    /// rippled `Config::setupControl`: without `[node_size]`, pick the first
+    /// size whose RAM floor (6, 8, 12, 24 GiB) the machine is under, then cap
+    /// it at hardware threads / 2. Standalone stays tiny.
+    #[test]
+    fn node_size_is_auto_detected_like_rippled_when_not_configured() {
+        use super::auto_node_size as auto;
+        assert_eq!(auto(4, 8), "tiny");
+        assert_eq!(auto(6, 8), "small");
+        assert_eq!(auto(8, 8), "medium");
+        assert_eq!(auto(15, 8), "large");
+        assert_eq!(auto(24, 8), "huge");
+        assert_eq!(auto(64, 4), "medium", "capped at 4 threads / 2");
+        assert_eq!(auto(64, 2), "small");
+        assert_eq!(auto(64, 1), "tiny");
+        assert_eq!(auto(64, 0), "huge", "unknown thread count: no cap");
+
+        let empty = super::parse_basic_config_text("").expect("config parses");
+        assert_eq!(super::effective_node_size(&empty, true), "tiny");
+        let set = super::parse_basic_config_text("[node_size]\nLarge\n").expect("config parses");
+        assert_eq!(super::effective_node_size(&set, false), "large");
+        assert_eq!(super::effective_node_size(&set, true), "large");
+    }
+
+    /// rippled Application.cpp: standalone runs one JobQueue thread before
+    /// `[workers]` is consulted.
+    #[test]
+    fn standalone_uses_one_job_thread_even_with_workers() {
+        assert_eq!(super::job_queue_thread_count(Some(8), true, 6), 1);
+        assert_eq!(super::job_queue_thread_count(Some(8), false, 6), 8);
+        assert_eq!(super::job_queue_thread_count(None, false, 6), 6);
+        assert_eq!(super::job_queue_thread_count(Some(0), false, 6), 6);
+    }
+
+    #[test]
+    fn job_queue_threads_follow_rippled_formula() {
+        use super::job_queue_threads_for as threads;
+        assert_eq!(threads(None, 4), 6);
+        assert_eq!(threads(Some("medium"), 16), 6);
+        assert_eq!(threads(Some("large"), 4), 6);
+        assert_eq!(threads(Some("large"), 8), 10);
+        assert_eq!(threads(Some("large"), 32), 10);
+        assert_eq!(threads(Some("huge"), 4), 6);
+        assert_eq!(
+            threads(Some("huge"), 8),
+            10,
+            "huge with 8-15 cores takes the large branch"
+        );
+        assert_eq!(threads(Some("huge"), 12), 10);
+        assert_eq!(threads(Some("huge"), 16), 14);
+        assert_eq!(threads(Some("huge"), 64), 14);
+    }
+
     fn legacy_config(entries: &[(&str, &str)]) -> basics::basic_config::BasicConfig {
         let mut config = basics::basic_config::BasicConfig::new();
         for (section, value) in entries {

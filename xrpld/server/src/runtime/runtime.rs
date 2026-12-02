@@ -195,6 +195,10 @@ pub struct ServerRuntime<D> {
     /// connection once and hands TLS peer streams to this overlay.
     peer_handoff: Option<Arc<overlay::OverlayImpl>>,
     peer_handoff_listener: Option<SocketAddr>,
+    /// The application's resource manager (rippled
+    /// `app_.getResourceManager()`), shared by every listener. `None` keeps
+    /// the server's process-wide default.
+    resource_manager: Option<Arc<rpc::resource::ResourceManager>>,
 }
 
 pub struct ServerRuntimeBuildReport<D> {
@@ -280,6 +284,7 @@ where
             shared_subscriptions: Arc::new(crate::SubscriptionManager::default()),
             peer_handoff: None,
             peer_handoff_listener: None,
+            resource_manager: None,
         }
     }
 
@@ -311,12 +316,15 @@ where
         peer_handoff: Option<Arc<overlay::OverlayImpl>>,
     ) -> Result<(), String> {
         let listener_name = policy.name.clone();
-        let server = RpcServer::with_port_policy_and_subscriptions(
+        let mut server = RpcServer::with_port_policy_and_subscriptions(
             self.dispatcher.clone(),
             policy.clone(),
             Arc::clone(&self.shared_subscriptions),
             self.status_source.clone(),
         );
+        if let Some(manager) = &self.resource_manager {
+            server = server.with_resource_manager(Arc::clone(manager));
+        }
         let state = Arc::clone(&self.state);
         let shutdown = Arc::clone(&self.state);
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
@@ -570,6 +578,10 @@ impl ServerRuntime<BuiltinDispatcher<ApplicationServerInfo<OwnedApplicationServe
         );
         runtime.shared_subscriptions = shared_subs;
         runtime.deferred_protocols = deferred_protocols.clone();
+        // rippled `ServerHandler` charges RPC clients to
+        // `app_.getResourceManager()`, the manager `blacklist` reports.
+        runtime.resource_manager =
+            Some(Arc::clone(app::ServiceRegistry::get_resource_manager(app)));
         if let Some(overlay_runtime) = app.overlay_runtime()
             && overlay_runtime.server_owns_listener()
         {

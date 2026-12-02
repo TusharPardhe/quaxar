@@ -31,6 +31,19 @@ pub trait QueueApplyHoldPreflightTxSource: QueueApplyObservedTxSource {
     fn has_previous_txn_id(&self) -> bool;
     fn has_account_txn_id(&self) -> bool;
     fn last_valid_ledger(&self) -> Option<u32>;
+    /// rippled `tx.getTxnType() == ttBATCH`.
+    fn is_batch(&self) -> bool {
+        false
+    }
+    /// rippled `tx.isFieldPresent(sfDelegate)`.
+    fn has_delegate(&self) -> bool {
+        false
+    }
+    /// rippled `isFeeSponsored(tx)`: `sfSponsor` present and `sfSponsorFlags`
+    /// has `spfSponsorFee`.
+    fn is_fee_sponsored(&self) -> bool {
+        false
+    }
 }
 
 pub trait QueueApplyObservedViewSource<Account> {
@@ -166,6 +179,9 @@ where
         flags,
         tx_source.last_valid_ledger(),
     )
+    .with_batch(tx_source.is_batch())
+    .with_delegate(tx_source.has_delegate())
+    .with_fee_sponsor(tx_source.is_fee_sponsored())
 }
 
 pub fn build_queue_apply_observed_view<'a>(

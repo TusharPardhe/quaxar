@@ -370,5 +370,8 @@ where
     };
 
     runtime.get_book_page(&ledger, book, taker, proof, limit, marker, &mut result);
+    // rippled `doBookOffers`: `context.loadType = kFeeMediumBurdenRpc` after
+    // `getBookPage`.
+    crate::state::request_load::set_load_type(crate::state::context::RpcLoadType::MediumBurden);
     result
 }

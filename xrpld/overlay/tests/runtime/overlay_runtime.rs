@@ -826,3 +826,73 @@ fn active_send_queue_is_unbounded_for_control_traffic_like_rippled_send_queue() 
         "a send burst never disconnects; only the large-sendq timer does"
     );
 }
+
+/// rippled `PeerImp::json` reads `Network-ID` from the handshake headers it
+/// kept, and the cluster `name_` captured at protocol start.
+#[tokio::test]
+async fn peer_json_reports_handshake_network_id_and_cluster_name() {
+    let listener_secret = SecretKey::from_bytes([0x71; 32]);
+    let listener_public =
+        derive_public_key(KeyType::Secp256k1, &listener_secret).expect("listener key");
+    let listener_overlay = OverlayImpl::new(
+        Setup {
+            server_config: Some(server_config()),
+            server_ssl_acceptor: Some(server_acceptor()),
+            node_identity: Some((listener_public, listener_secret)),
+            network_id: Some(21_338),
+            ..setup()
+        },
+        Arc::new(TestHandoff),
+    )
+    .expect("listener overlay");
+    let client_overlay = OverlayImpl::new(
+        Setup {
+            network_id: Some(21_338),
+            ..setup()
+        },
+        Arc::new(TestHandoff),
+    )
+    .expect("client overlay");
+    let cluster = Arc::new(overlay::Cluster::new());
+    cluster.update(listener_public, "hub", 0, SystemTime::UNIX_EPOCH);
+    client_overlay.set_cluster_source(cluster);
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("listener");
+    let endpoint = listener.local_addr().expect("listener address");
+    let acceptor = listener_overlay.bind(listener).expect("acceptor");
+    let task = listener_overlay.spawn_listener(acceptor);
+
+    client_overlay
+        .connect(endpoint)
+        .await
+        .expect("connect should succeed");
+    timeout(Duration::from_secs(1), async {
+        while client_overlay.size() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("peer activation should complete");
+
+    let peers = client_overlay.peers_json();
+    assert_eq!(peers.len(), 1);
+    let JsonValue::Object(peer) = &peers[0] else {
+        panic!("peer json object");
+    };
+    assert_eq!(
+        peer.get("network_id"),
+        Some(&JsonValue::String("21338".to_owned()))
+    );
+    assert_eq!(peer.get("cluster"), Some(&JsonValue::Bool(true)));
+    assert_eq!(peer.get("name"), Some(&JsonValue::String("hub".to_owned())));
+    assert_eq!(
+        peer.get("public_key"),
+        Some(&JsonValue::String(listener_public.to_node_public_base58()))
+    );
+    assert!(!peer.contains_key("inbound"), "outbound peer");
+
+    listener_overlay.signal_stop();
+    let _ = timeout(Duration::from_secs(1), task).await;
+}

@@ -2235,13 +2235,9 @@ pub(crate) fn submit_sttx<Env, Runtime: RpcRuntime>(
         "RPC transaction submission completed"
     );
 
-    // In standalone mode, submit immediately closes the ledger
-    // so that subsequent RPC calls (account_info, etc.) see the state changes.
-    if ctx.runtime.standalone() {
-        if !ctx.runtime.ledger_accept().is_ok() {
-            tracing::warn!(target: "rpc", "standalone ledger_accept after submit failed");
-        }
-    }
+    // rippled does not close the ledger after a standalone submit: the
+    // transaction stays in the open ledger until `ledger_accept`, so the
+    // open ledger fills and fee escalation applies as on a network.
 
     build_submit_result(&transaction, tx_blob_hex)
 }
@@ -2250,6 +2246,8 @@ pub fn do_submit<Runtime: RpcRuntime>(
     ctx: &RpcRequestContext<'_, SubmitSource, Runtime>,
 ) -> Result<JsonValue, Status> {
     tracing::debug!(target: "rpc", method = "submit", "RPC request received");
+    // rippled `doSubmit`: `context.loadType = resource::kFeeMediumBurdenRpc`.
+    crate::state::request_load::set_load_type(crate::state::context::RpcLoadType::MediumBurden);
     let tx_blob = match ctx.params {
         JsonValue::Object(obj) => obj.get(jss::tx_blob).and_then(JsonValue::as_str),
         _ => None,

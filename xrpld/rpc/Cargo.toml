@@ -34,9 +34,9 @@ tokio = { version = "1", features = ["sync"] }
 xrpl_core = { path = "../../xrpl/core" }
 quaxar-core = { path = "../core" }
 lazy_static = "1.5.0"
+resource = { path = "../../xrpl/resource" }
 
 [dev-dependencies]
 http = "1"
 perflog = { path = "../perflog" }
-resource = { path = "../../xrpl/resource" }
 rustls = "0.23"

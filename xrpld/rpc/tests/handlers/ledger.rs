@@ -544,3 +544,29 @@ fn ledger_current_includes_ledger_current_index() {
     );
     assert_eq!(result.get("validated"), Some(&JsonValue::Bool(false)));
 }
+
+/// rippled `LedgerHandler::process`: `full` or `accounts` set
+/// `context.loadType = binary ? kFeeMediumBurdenRpc : kFeeHeavyBurdenRpc`;
+/// other requests keep the Reference charge.
+#[test]
+fn ledger_full_or_accounts_charges_by_binary_flag() {
+    let source = source();
+    let charge = |extra: &[(&'static str, JsonValue)]| {
+        let mut entries = vec![("ledger_index", JsonValue::String("validated".to_owned()))];
+        entries.extend(extra.iter().cloned());
+        let params = object(entries);
+        rpc::with_load_type_scope(|| do_ledger(&params, RpcRole::Admin, 2, &source)).1
+    };
+    assert_eq!(charge(&[]), rpc::RpcLoadType::Reference);
+    assert_eq!(
+        charge(&[("accounts", JsonValue::Bool(true))]),
+        rpc::RpcLoadType::HeavyBurden
+    );
+    assert_eq!(
+        charge(&[
+            ("full", JsonValue::Bool(true)),
+            ("binary", JsonValue::Bool(true))
+        ]),
+        rpc::RpcLoadType::MediumBurden
+    );
+}
