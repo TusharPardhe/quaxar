@@ -1,0 +1,5 @@
+node_modules/
+.wrangler/
+.dev.vars*
+# The repository root ignores lock files; this package commits its lock file.
+!package-lock.json
