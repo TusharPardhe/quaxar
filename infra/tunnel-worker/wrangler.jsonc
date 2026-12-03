@@ -1,0 +1,54 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "quaxar-tunnel",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-28",
+
+  // The Worker only answers on the zone route below. Disable the
+  // workers.dev hostname and preview URLs so the relay has exactly one
+  // public entry point.
+  "workers_dev": false,
+  "preview_urls": false,
+
+  // Needs a *proxied* (orange cloud) wildcard DNS record in the quaxar.xyz
+  // zone, e.g. `*  AAAA  100::` (proxied), plus `tunnel  AAAA  100::`
+  // (proxied). Universal SSL covers `*.quaxar.xyz`. The apex `quaxar.xyz`
+  // does not match this pattern and is never handled by the Worker.
+  "routes": [{ "pattern": "*.quaxar.xyz/*", "zone_name": "quaxar.xyz" }],
+
+  "vars": {
+    // Base domain the names live under. Also used to build the `url` in
+    // the `ready` frame.
+    "BASE_DOMAIN": "quaxar.xyz",
+    // Admin block list: comma-separated names. Blocked names get 404 for
+    // client traffic, are refused on connect (`name_reserved`) and are never
+    // handed out as random names. Change it here (or in the dashboard) and
+    // redeploy; deploying also drops every live tunnel so a blocked node is
+    // cut off at once.
+    "BLOCKED_NAMES": "",
+    // Seconds between relay -> node {"type":"ping"} frames. 30 per the spec.
+    // Each ping is an alarm (one Durable Object request + one row write).
+    // Set to "0" to rely on node pings only (answered for free by the
+    // runtime auto-response); see README "Free plan".
+    "RELAY_PING_INTERVAL_S": "30",
+    // Stream timeouts from the spec (HTTP 30 s -> 504, ws_open 10 s -> 504).
+    // Vars only so the tests can shorten them; keep the defaults in production.
+    "HTTP_TIMEOUT_MS": "30000",
+    "WS_OPEN_TIMEOUT_MS": "10000"
+  },
+
+  "durable_objects": {
+    "bindings": [
+      { "name": "REGISTRY", "class_name": "Registry" },
+      { "name": "TUNNEL", "class_name": "Tunnel" }
+    ]
+  },
+
+  // SQLite-backed Durable Objects: the only kind available on Workers Free.
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Registry", "Tunnel"] }],
+
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1
+  }
+}

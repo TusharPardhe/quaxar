@@ -1,0 +1,20 @@
+{
+  "name": "quaxar-tunnel",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Relay for quaxar public URLs (<name>.quaxar.xyz) as a Cloudflare Worker with Durable Objects",
+  "license": "ISC",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "types": "wrangler types",
+    "typecheck": "wrangler types --check && tsc --noEmit && tsc --noEmit -p test",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "1.10.2",
+    "typescript": "5.9.3",
+    "vitest": "5.1.2",
+    "wrangler": "4.170.0"
+  }
+}

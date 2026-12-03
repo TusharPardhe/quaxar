@@ -1,0 +1,160 @@
+import { exports } from "cloudflare:workers";
+import { bytesToBase64Url, signedMessage } from "../src/protocol";
+
+export type Frame = Record<string, unknown> & { type?: string };
+
+let ipCounter = 1;
+/** A fresh documentation-range IP per call so Registry limits do not leak between tests. */
+export function freshIp(): string {
+  const n = ipCounter++;
+  return `198.51.${(n >> 8) & 255}.${n & 255}`;
+}
+
+let nameCounter = 0;
+export function freshName(prefix = "node"): string {
+  nameCounter++;
+  return `${prefix}-${Date.now().toString(36)}-${nameCounter}`;
+}
+
+export interface Keypair {
+  publicKey: string;
+  privateKey: CryptoKey;
+}
+
+export async function newKeypair(): Promise<Keypair> {
+  const kp = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, [
+    "sign",
+    "verify",
+  ])) as CryptoKeyPair;
+  const raw = (await crypto.subtle.exportKey("raw", kp.publicKey)) as ArrayBuffer;
+  return { publicKey: bytesToBase64Url(new Uint8Array(raw)), privateKey: kp.privateKey };
+}
+
+export async function sign(kp: Keypair, nonce: string, name: string | null): Promise<string> {
+  const sig = await crypto.subtle.sign({ name: "Ed25519" }, kp.privateKey, signedMessage(nonce, name));
+  return bytesToBase64Url(new Uint8Array(sig));
+}
+
+export function fetchWorker(url: string, init?: RequestInit): Promise<Response> {
+  return exports.default.fetch(url, init);
+}
+
+/** One side of a WebSocket with an awaitable message queue. */
+export class Peer {
+  private readonly queue: (string | ArrayBuffer)[] = [];
+  private waiters: ((m: string | ArrayBuffer) => void)[] = [];
+  readonly closed: Promise<{ code: number; reason: string }>;
+
+  constructor(readonly ws: WebSocket) {
+    ws.accept();
+    ws.addEventListener("message", (e) => {
+      const w = this.waiters.shift();
+      if (w) w(e.data);
+      else this.queue.push(e.data);
+    });
+    this.closed = new Promise((resolve) => {
+      ws.addEventListener("close", (e) => resolve({ code: e.code, reason: e.reason }));
+    });
+  }
+
+  nextRaw(timeoutMs = 3000): Promise<string | ArrayBuffer> {
+    const m = this.queue.shift();
+    if (m !== undefined) return Promise.resolve(m);
+    return new Promise((resolve, reject) => {
+      const t = setTimeout(() => {
+        this.waiters = this.waiters.filter((w) => w !== done);
+        reject(new Error("timed out waiting for a message"));
+      }, timeoutMs);
+      const done = (msg: string | ArrayBuffer) => {
+        clearTimeout(t);
+        resolve(msg);
+      };
+      this.waiters.push(done);
+    });
+  }
+
+  async next(timeoutMs = 3000): Promise<Frame> {
+    const m = await this.nextRaw(timeoutMs);
+    if (typeof m !== "string") throw new Error("binary message");
+    return JSON.parse(m) as Frame;
+  }
+
+  /** Next frame of the given type, skipping pings. */
+  async nextOf(type: string, timeoutMs = 3000): Promise<Frame> {
+    for (;;) {
+      const f = await this.next(timeoutMs);
+      if (f.type === type) return f;
+      if (f.type !== "ping") throw new Error(`expected ${type}, got ${JSON.stringify(f)}`);
+    }
+  }
+
+  /** Resolves true if nothing arrives within `ms`. */
+  async silentFor(ms: number): Promise<boolean> {
+    try {
+      await this.nextRaw(ms);
+      return false;
+    } catch {
+      return true;
+    }
+  }
+
+  send(f: unknown): void {
+    this.ws.send(typeof f === "string" ? f : JSON.stringify(f));
+  }
+}
+
+export interface ConnectOptions {
+  name?: string | null;
+  ip?: string;
+  /** Put ?key= in the URL (default true). */
+  keyInUrl?: boolean;
+}
+
+/** Opens the control WebSocket and returns the peer plus the challenge nonce. */
+export async function openControl(
+  kp: Keypair,
+  opts: ConnectOptions = {},
+): Promise<{ peer: Peer; nonce: string | null; first: Frame }> {
+  const q = new URLSearchParams();
+  if (opts.keyInUrl !== false) q.set("key", kp.publicKey);
+  if (opts.name) q.set("name", opts.name);
+  const res = await fetchWorker(`https://tunnel.quaxar.xyz/v1/connect?${q}`, {
+    headers: { upgrade: "websocket", "cf-connecting-ip": opts.ip ?? freshIp() },
+  });
+  if (res.status !== 101 || !res.webSocket) throw new Error(`connect failed: ${res.status}`);
+  const peer = new Peer(res.webSocket);
+  const first = await peer.next();
+  return { peer, nonce: first.type === "challenge" ? (first.nonce as string) : null, first };
+}
+
+/** Full handshake. Returns the peer and the `ready` or `error` frame. */
+export async function connectNode(
+  kp: Keypair,
+  opts: ConnectOptions = {},
+): Promise<{ peer: Peer; reply: Frame }> {
+  const { peer, nonce, first } = await openControl(kp, opts);
+  if (nonce === null) return { peer, reply: first };
+  const name = opts.name ?? null;
+  peer.send({
+    type: "hello",
+    version: 1,
+    public_key: kp.publicKey,
+    name,
+    signature: await sign(kp, nonce, name),
+  });
+  return { peer, reply: await peer.next() };
+}
+
+/** Connects and asserts `ready`. */
+export async function readyNode(
+  kp: Keypair,
+  opts: ConnectOptions = {},
+): Promise<{ peer: Peer; name: string }> {
+  const { peer, reply } = await connectNode(kp, opts);
+  if (reply.type !== "ready") throw new Error(`not ready: ${JSON.stringify(reply)}`);
+  return { peer, name: reply.name as string };
+}
+
+export function b64(s: string): string {
+  return btoa(s);
+}
