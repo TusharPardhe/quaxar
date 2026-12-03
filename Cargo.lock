@@ -3152,13 +3152,16 @@ dependencies = [
  "bs58",
  "bytes",
  "dashmap",
+ "ed25519-dalek",
  "futures",
+ "getrandom 0.3.4",
  "http",
  "http-body",
  "hyper",
  "hyper-util",
  "ipnet",
  "ledger",
+ "libc",
  "overlay",
  "protocol",
  "quaxar-metrics",
@@ -3176,6 +3179,7 @@ dependencies = [
  "tower",
  "tracing",
  "tx",
+ "webpki-roots",
 ]
 
 [[package]]

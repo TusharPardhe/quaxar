@@ -59,6 +59,7 @@ fn help_is_grouped_and_points_at_startup_flags() {
         "Ledger and transactions:",
         "Accounts and DEX:",
         "Administration:",
+        "Public URL:",
         "Snapshots:",
         "Tools:",
     ] {
@@ -631,4 +632,75 @@ fn local_commands_report_failure_exit_codes() {
         EXIT_USAGE
     );
     ui::set_json_mode(false);
+}
+
+#[test]
+fn public_url_commands_parse() {
+    let action = |args: &[&str]| match parse(args).command {
+        Some(Command::PublicUrl { action }) => action,
+        other => panic!("{args:?}: {other:?}"),
+    };
+    assert_eq!(action(&["public-url"]), None);
+    assert_eq!(
+        action(&["public-url", "status"]),
+        Some(PublicUrlAction::Status)
+    );
+    assert_eq!(
+        action(&["public-url", "start"]),
+        Some(PublicUrlAction::Start { name: None })
+    );
+    assert_eq!(
+        action(&["public-url", "start", "--name", "my-node"]),
+        Some(PublicUrlAction::Start {
+            name: Some("my-node".to_owned())
+        })
+    );
+    assert_eq!(action(&["public-url", "stop"]), Some(PublicUrlAction::Stop));
+    assert_eq!(
+        action(&["public-url", "release"]),
+        Some(PublicUrlAction::Release { yes: false })
+    );
+    assert_eq!(
+        action(&["public-url", "release", "--yes"]),
+        Some(PublicUrlAction::Release { yes: true })
+    );
+    assert_eq!(
+        action(&["public-url", "release", "-y"]),
+        Some(PublicUrlAction::Release { yes: true })
+    );
+    assert_eq!(
+        action(&["public-url", "login"]),
+        Some(PublicUrlAction::Login(LoginArgs { no_browser: false }))
+    );
+    assert_eq!(
+        action(&["public-url", "login", "--no-browser"]),
+        Some(PublicUrlAction::Login(LoginArgs { no_browser: true }))
+    );
+    assert_eq!(
+        action(&["public-url", "logout"]),
+        Some(PublicUrlAction::Logout)
+    );
+    let cli = parse(&["public-url", "status", "--json"]);
+    assert!(cli.json);
+
+    // `quaxar login` is the same as `quaxar public-url login`.
+    assert!(matches!(
+        parse(&["login"]).command,
+        Some(Command::Login(LoginArgs { no_browser: false }))
+    ));
+    assert!(matches!(
+        parse(&["login", "--no-browser"]).command,
+        Some(Command::Login(LoginArgs { no_browser: true }))
+    ));
+
+    parse_err(&["public-url", "teleport"]);
+    parse_err(&["public-url", "start", "--name"]);
+    parse_err(&["public-url", "stop", "--name", "x"]);
+}
+
+#[test]
+fn public_url_commands_are_listed_for_the_shell_and_suggestions() {
+    let names: Vec<String> = command_names().into_iter().map(|(name, _)| name).collect();
+    assert!(names.contains(&"public-url".to_owned()));
+    assert!(names.contains(&"login".to_owned()));
 }

@@ -7,6 +7,7 @@
 
 pub mod runtime;
 pub mod transport;
+pub mod tunnel;
 
 pub use runtime::bootstrap;
 pub use runtime::status;
@@ -54,6 +55,8 @@ pub struct BuiltinDispatcher<S> {
     pub subscriptions: SubscriptionManager,
     pub path_requests: Option<Arc<rpc::PathRequestManager>>,
     pub path_source: Option<Arc<dyn rpc::PathFinderSource + Send + Sync>>,
+    /// The `public_url` admin RPC; `None` answers notReady.
+    pub public_url: Option<tunnel::PublicUrlHandle>,
 }
 
 impl<S> BuiltinDispatcher<S> {
@@ -63,6 +66,7 @@ impl<S> BuiltinDispatcher<S> {
             subscriptions,
             path_requests: None,
             path_source: None,
+            public_url: None,
         }
     }
 
@@ -912,6 +916,19 @@ where
                         Err(s) => RpcReply::result(status_json(s)),
                     }
                 }
+                // quaxar-only, admin-only (`Role::Admin` in the handler
+                // table, so fill_handler and the transport refuse other
+                // roles before this runs).
+                "public_url" => match self.public_url.as_ref() {
+                    Some(public_url) => match public_url.rpc(&params) {
+                        Ok(value) => RpcReply::result(value),
+                        Err(status) => RpcReply::result(status_json(status)),
+                    },
+                    None => RpcReply::result(status_json(rpc::RpcStatus::with_message(
+                        rpc::RpcErrorCode::NotReady,
+                        "the public URL service is not available",
+                    ))),
+                },
                 "version" => {
                     // rippled VersionHandler -> setVersion: strings "1.0.0"
                     // for an unspecified (v1) request, numbers otherwise.

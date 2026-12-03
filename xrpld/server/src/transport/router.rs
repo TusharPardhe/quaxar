@@ -1818,7 +1818,7 @@ fn websocket_response(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{
         JsonRpcEnvelope, RpcServer, RpcServerPortBuild, RpcServerPortPolicy,
         sanitize_request_value, websocket_response,
@@ -1898,7 +1898,7 @@ mod tests {
 
     /// The waiting counter is process-wide; tests that read it run one at a
     /// time.
-    static WAITING_COUNTER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(crate) static WAITING_COUNTER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// A request waiting for a handler lane counts towards the `JtClient`
     /// busy count read by `fill_handler` (rippled counts waiting `JtClient`

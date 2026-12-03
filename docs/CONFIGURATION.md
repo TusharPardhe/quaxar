@@ -446,6 +446,65 @@ their defaults. A `maximum_txn_in_ledger` below the minimum fails startup.
 Not executed. Set `RUST_LOG` in the service environment or run
 `quaxar log-level` after startup instead.
 
+### `[public_url]`
+
+Gives the node's public JSON-RPC and WebSocket API a URL like
+`https://brave-otter-42.quaxar.xyz` without opening a port. The node dials the
+quaxar relay over `wss://` (the relay's certificate is checked against the
+webpki roots) and serves the traffic the relay forwards. Off unless enabled.
+
+```
+[public_url]
+enabled = true            # default false; start at boot
+name = brave-otter-42     # optional; a custom name needs `quaxar public-url login`
+relay = wss://tunnel.quaxar.xyz/v1/connect   # optional; must be wss://
+key_file = /var/lib/quaxar/db/public_url.key  # optional
+```
+
+- Forwarded traffic is **always non-admin**. It is served in-process through
+  a dedicated port policy (`public_url`) with no admin networks, no admin
+  user/password, no secure gateways and no standalone override, so every
+  request is a guest whatever `admin =` your own ports use (including
+  `admin = 0.0.0.0`) and in standalone mode. Admin methods (`stop`,
+  `connect`, `log_level`, `peer_reservations_*`, `feature` votes,
+  `public_url`, …) answer `forbidden`.
+- Only JSON-RPC (`POST /`, `POST /v2/batch`), WebSocket (`/`) and the status
+  page are reachable. Never the peer port, files, or any other local service.
+  Only the headers `content-type`, `accept`, `user-agent`, `origin` and
+  `sec-websocket-protocol` reach the node; `Authorization`, `X-Forwarded-For`,
+  `X-User`, `Forwarded` and the rest are dropped.
+- Limits: request body 1 MiB (413), WebSocket message 1 MiB (close 1009), 256
+  concurrent requests and WebSockets (503), 30 s per HTTP request (504).
+- The name is owned by an Ed25519 key in `[database_path]/public_url.key`
+  (32-byte seed, hex), created with mode 0600 and never overwritten. The node
+  refuses to start if that file is readable by group or others, is a symlink,
+  or is not a valid key. Without `[database_path]` (standalone) the key lives
+  in memory and the name does not survive a restart. The key is separate from
+  the node and validator keys.
+- A bad `name`, a `ws://` relay or an unknown setting fails startup.
+- **Random names need no account.** Without `name`, the relay hands out a
+  random name (`<adjective>-<noun>-<2 digits>`) that the key keeps.
+- **Custom names need a quaxar account.** Run `quaxar public-url login` (or
+  `quaxar login`) once: it prints a dashboard URL and a code, you sign in with
+  Google and approve, and the node's key is linked to your account. Until
+  then the relay refuses a custom name with `login_required`, and the node
+  stops with `state: "error"` instead of retrying. The free plan holds at most
+  3 custom names (`name_limit`, also terminal). `quaxar public-url logout`
+  unlinks the key.
+- Control it at runtime with the admin-only `public_url` RPC:
+  `{"action": "status" | "start" | "stop" | "release" | "login" |
+  "login_status" | "logout", "name": "..."}` (`name` with `start` only).
+  `start` with a name claims it (first come, first served); `release` frees
+  the name at the relay and stops. `status` returns `enabled`, `state`
+  (`off`, `connecting`, `online`, `error`), `name`, `url`, `public_key`,
+  `last_error`, `connected_since` (Unix seconds), `streams_active`,
+  `requests_served`, `login` and `relay`. `login` returns `user_code`, `url`
+  and `expires_in`; `login_status` returns `login` (`none`, `pending`,
+  `linked`, `expired`, `denied`, `error`), `email` (masked), `url`,
+  `user_code`, `expires_at` (Unix seconds) and `last_error`. The relay calls
+  go to the relay host over HTTPS (`https://tunnel.quaxar.xyz/v1/link/…` for
+  the default relay), verified against the webpki roots, 10 s timeout.
+
 ## Time, logs and TLS
 
 ### `[sntp_servers]`

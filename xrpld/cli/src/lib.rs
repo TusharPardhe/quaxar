@@ -20,6 +20,7 @@ pub mod ledger;
 pub mod logo;
 pub mod logs;
 pub mod node;
+pub mod public_url;
 pub mod rpc;
 pub mod rpc_cmd;
 pub mod tx;
@@ -335,6 +336,15 @@ pub enum Command {
     /// Stop the node gracefully
     Stop,
 
+    // ── Public URL ──────────────────────────────────────────────────────
+    /// Public URL (<name>.quaxar.xyz) for this node's API: status, start, stop, login
+    PublicUrl {
+        #[command(subcommand)]
+        action: Option<PublicUrlAction>,
+    },
+    /// Sign in with Google to link this node (same as `public-url login`)
+    Login(LoginArgs),
+
     // ── Tools ───────────────────────────────────────────────────────────
     /// Check a config file without starting the node
     #[command(name = "config")]
@@ -540,6 +550,38 @@ pub enum AmendmentsAction {
     },
 }
 
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum PublicUrlAction {
+    /// State, URL, name, key fingerprint, login and traffic (the default)
+    Status,
+    /// Connect to the relay and serve the public URL; prints it once online
+    Start {
+        /// Claim this name (needs `quaxar public-url login`); default: the
+        /// configured name, else the one this node owns, else a random one
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Disconnect; the name stays reserved for this node
+    Stop,
+    /// Free the name at the relay so anyone can claim it
+    Release {
+        /// Do not ask for confirmation
+        #[arg(long, short)]
+        yes: bool,
+    },
+    /// Sign in with Google and link this node to a quaxar account
+    Login(LoginArgs),
+    /// Unlink this node from its quaxar account
+    Logout,
+}
+
+#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
+pub struct LoginArgs {
+    /// Print the sign-in URL without opening a browser
+    #[arg(long)]
+    pub no_browser: bool,
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 pub enum VoteDecision {
     Accept,
@@ -721,6 +763,7 @@ pub const COMMAND_GROUPS: &[(&str, &[&str])] = &[
             "stop",
         ],
     ),
+    ("Public URL", &["public-url", "login"]),
     (
         "Snapshots",
         &[
@@ -985,6 +1028,15 @@ pub fn execute(command: Command, ctx: &Context<'_>) -> u8 {
         Command::PeerReservations { action } => admin::peer_reservations(rpc, action),
         Command::Manifest { public_key } => admin::manifest(rpc, &public_key),
         Command::Stop => admin::stop(rpc),
+        Command::PublicUrl { action } => match action.unwrap_or(PublicUrlAction::Status) {
+            PublicUrlAction::Status => public_url::status(rpc),
+            PublicUrlAction::Start { name } => public_url::start(rpc, name.as_deref()),
+            PublicUrlAction::Stop => public_url::stop(rpc),
+            PublicUrlAction::Release { yes } => public_url::release(rpc, yes),
+            PublicUrlAction::Login(args) => public_url::login(rpc, args.no_browser),
+            PublicUrlAction::Logout => public_url::logout(rpc),
+        },
+        Command::Login(args) => public_url::login(rpc, args.no_browser),
         Command::ConfigCheck => config_check::run(ctx.conf.as_deref()),
         Command::Doctor => doctor::run(rpc, ctx.conf.as_deref()),
         Command::Version => version::run(),

@@ -9,6 +9,21 @@ and this project adheres to [Conventional Commits](https://www.conventionalcommi
 
 ### Added
 
+- Public URLs: `[public_url]` and the admin-only `public_url` RPC give the
+  node's JSON-RPC/WebSocket API a `https://<name>.quaxar.xyz` URL through the
+  quaxar relay, with no open port. Forwarded traffic is served in-process by a
+  port policy with no admin networks, credentials or gateways, so it is never
+  admin; only five request headers pass; body/message 1 MiB, 256 streams and
+  30 s caps. The Ed25519 name key is `[database_path]/public_url.key` (0600,
+  never overwritten, refused if readable by others).
+- Public URL accounts: `quaxar public-url status|start [--name]|stop|release
+  [--yes]|login [--no-browser]|logout` and the `quaxar login` alias. Custom
+  names need the node's key linked to a quaxar account (Google sign-in on
+  the dashboard, device-code flow); random names need none. The
+  `public_url` RPC gains `login`, `login_status` and `logout` (signed
+  `/v1/link/start|poll|remove` calls to the relay over verified HTTPS; the
+  secret link code never leaves the node), status gains `login` and `relay`,
+  and the relay errors `login_required` and `name_limit` stop the client.
 - CLI overhaul (`quaxar-cli`). One output style for every command (2-space
   layout, quaxar.xyz colours, borderless tables, `error:`/`hint:` messages
   that name the URL), a QUAXAR banner, and `--json` / `--no-color` global
