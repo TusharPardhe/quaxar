@@ -123,7 +123,7 @@ static HANDLER_MAP: phf::Map<&'static str, RpcHandlerSpec> = phf::phf_map! {
     "validator_info"        => RpcHandlerSpec::new("validator_info",        Role::Admin, HandlerCondition::None,                1, u32::MAX),
     "validator_list_sites"  => RpcHandlerSpec::new("validator_list_sites",  Role::Admin, HandlerCondition::None,                1, u32::MAX),
     "validators"            => RpcHandlerSpec::new("validators",            Role::Admin, HandlerCondition::None,                1, u32::MAX),
-    "feature"               => RpcHandlerSpec::new("feature",               Role::Admin, HandlerCondition::None,                1, u32::MAX),
+    "feature"               => RpcHandlerSpec::new("feature",               Role::User,  HandlerCondition::None,                1, u32::MAX),
     "fetch_info"            => RpcHandlerSpec::new("fetch_info",            Role::Admin, HandlerCondition::None,                1, u32::MAX),
     "amm_info"              => RpcHandlerSpec::new("amm_info",              Role::User,  HandlerCondition::None,                1, u32::MAX),
     "blacklist"             => RpcHandlerSpec::new("blacklist",             Role::Admin, HandlerCondition::None,                1, u32::MAX),
@@ -503,7 +503,7 @@ const HANDLERS: &[RpcHandlerSpec] = &[
         1,
         u32::MAX,
     ),
-    RpcHandlerSpec::new("feature", Role::Admin, HandlerCondition::None, 1, u32::MAX),
+    RpcHandlerSpec::new("feature", Role::User, HandlerCondition::None, 1, u32::MAX),
     RpcHandlerSpec::new(
         "fetch_info",
         Role::Admin,
@@ -768,6 +768,13 @@ mod tests {
         )
         .expect_err("non-string command should fail");
         assert_eq!(error.error_code(), Some(RpcErrorCode::InvalidParams));
+    }
+
+    #[test]
+    fn feature_is_a_user_method_like_rippled() {
+        // rippled Handler.cpp registers `feature` as Role::USER; doFeature
+        // itself hides vote details from, and refuses votes by, non-admins.
+        assert_eq!(role_required(1, false, "feature"), Role::User);
     }
 
     #[test]

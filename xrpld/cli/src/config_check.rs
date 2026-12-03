@@ -4,97 +4,130 @@ use std::{collections::HashSet, net::IpAddr};
 use basics::basic_config::{BasicConfig, IniFileSections};
 use ipnet::IpNet;
 
-pub fn run(conf_path: Option<&str>) {
-    let path = conf_path.unwrap_or("/etc/quaxar/quaxar.cfg");
-    println!("Checking config: {path}");
-    println!("───────────────────────────────────");
+use crate::ui::{self, Tone};
 
-    // Check file exists
-    if !Path::new(path).exists() {
-        eprintln!("  ❌ Config file not found: {path}");
-        return;
+/// Collected config check results, in the order they were found.
+#[derive(Debug, Default)]
+pub struct ConfigCheck {
+    pub path: String,
+    pub ok: Vec<String>,
+    pub warnings: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+impl ConfigCheck {
+    pub fn passed(&self) -> bool {
+        self.errors.is_empty()
     }
-    println!("  ✅ File exists");
 
-    // Parse config
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "file": self.path,
+            "valid": self.passed(),
+            "ok": self.ok,
+            "warnings": self.warnings,
+            "errors": self.errors,
+        })
+    }
+}
+
+/// Default config locations, in the order the CLI looks for them.
+pub const DEFAULT_CONFIG_PATHS: &[&str] = &["quaxar.cfg", "/etc/quaxar/quaxar.cfg"];
+
+/// Check a config file without starting the node.
+pub fn check_file(path: &Path) -> ConfigCheck {
+    let mut check = ConfigCheck {
+        path: path.display().to_string(),
+        ..ConfigCheck::default()
+    };
+    if !path.exists() {
+        check
+            .errors
+            .push(format!("config file not found: {}", path.display()));
+        return check;
+    }
     let content = match std::fs::read_to_string(path) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("  ❌ Cannot read: {e}");
-            return;
+        Ok(content) => content,
+        Err(error) => {
+            check.errors.push(format!("cannot read the file: {error}"));
+            return check;
         }
     };
-    println!("  ✅ File readable ({} bytes)", content.len());
+    check
+        .ok
+        .push(format!("file readable ({} bytes)", content.len()));
 
-    // Check required sections
-    let required = ["[server]", "[node_db]"];
-    let mut all_ok = true;
-    let mut has_errors = false;
-    for section in required {
+    for section in ["[server]", "[node_db]"] {
         if content.contains(section) {
-            println!("  ✅ {section}");
+            check.ok.push(format!("{section} present"));
         } else {
-            println!("  ❌ {section} — missing");
-            all_ok = false;
-            has_errors = true;
+            check.errors.push(format!("{section} is missing"));
         }
     }
-
     if content.contains("[validators_file]")
         || (content.contains("[validator_list_sites]") && content.contains("[validator_list_keys]"))
+        || content.contains("[validators]")
     {
-        println!("  ✅ validator list configured");
+        check.ok.push("validator list configured".to_owned());
     } else {
-        println!("  ⚠️  validator list not configured");
-        all_ok = false;
-    }
-
-    for optional in ["[ips]", "[ips_fixed]", "[sntp_servers]"] {
-        if content.contains(optional) {
-            println!("  ✅ {optional}");
-        }
+        check.warnings.push("no validator list configured ([validators_file] or [validator_list_sites] + [validator_list_keys])".to_owned());
     }
 
     let report = validate_config_content(&content);
-    for ok_message in &report.ok {
-        println!("  ✅ {ok_message}");
-    }
-    for warning in &report.warnings {
-        println!("  ⚠️  {warning}");
-        all_ok = false;
-    }
-    for error in &report.errors {
-        println!("  ❌ {error}");
-        all_ok = false;
-        has_errors = true;
-    }
+    check.ok.extend(report.ok);
+    check.warnings.extend(report.warnings);
+    check.errors.extend(report.errors);
 
-    // Check ports
-    for port_section in ["port_rpc_admin_local", "port_ws_public"] {
-        if content.contains(port_section) {
-            println!("  ✅ [{port_section}]");
+    let config = parse_basic_config_text(&content);
+    let node_db = config.section("node_db");
+    if let Some(db_path) = optional_string(node_db, "path").filter(|p| !p.is_empty()) {
+        if Path::new(&db_path).exists() {
+            check.ok.push(format!("node_db path exists: {db_path}"));
+        } else {
+            check.warnings.push(format!(
+                "node_db path does not exist yet (it will be created): {db_path}"
+            ));
         }
     }
+    check
+}
 
-    // Check node_db path
-    if let Some(line) = content.lines().find(|l| l.starts_with("path")) {
-        let db_path = line.split('=').nth(1).unwrap_or("").trim();
-        if !db_path.is_empty() {
-            if Path::new(db_path).exists() {
-                println!("  ✅ DB path exists: {db_path}");
-            } else {
-                println!("  ⚠️  DB path does not exist (will be created): {db_path}");
-            }
-        }
-    }
-
-    println!("───────────────────────────────────");
-    if all_ok {
-        println!("✅ Config looks good");
-    } else if has_errors {
-        println!("❌ Config has errors — node may not start");
+/// `quaxar config`: exit 0 when there are no errors, 1 otherwise.
+pub fn run(conf_path: Option<&Path>) -> u8 {
+    let Some(path) = conf_path else {
+        return crate::report(
+            &crate::CliError::new("no config file found").with_hint(
+                "pass --conf <file>; looked for ./quaxar.cfg and /etc/quaxar/quaxar.cfg",
+            ),
+        );
+    };
+    let check = check_file(path);
+    if ui::json_mode() {
+        ui::print_json(&check.to_json());
     } else {
-        println!("⚠️  Config has warnings — node may still start");
+        ui::header_with("Config check", &check.path);
+        for line in &check.ok {
+            println!("{}{} {line}", ui::INDENT, ui::dot(Tone::Success));
+        }
+        for line in &check.warnings {
+            println!("{}{} {line}", ui::INDENT, ui::dot(Tone::Warning));
+        }
+        for line in &check.errors {
+            println!("{}{} {line}", ui::INDENT, ui::dot(Tone::Danger));
+        }
+        ui::gap();
+        if !check.passed() {
+            ui::status_line(Tone::Danger, "Errors found", "the node may not start");
+        } else if !check.warnings.is_empty() {
+            ui::status_line(Tone::Warning, "Warnings", "the node should start");
+        } else {
+            ui::status_line(Tone::Success, "Config looks good", "");
+        }
+    }
+    if check.passed() {
+        crate::EXIT_OK
+    } else {
+        crate::EXIT_FAILURE
     }
 }
 
@@ -242,7 +275,9 @@ fn validate_node_db_and_history(config: &BasicConfig, report: &mut ConfigValidat
             "[node_db] type = {db_type} is no longer supported; use type = fjall. \
              Migrate by exporting a snapshot and loading it into the fjall store."
         ));
-    } else if db_type_lower != "fjall" {
+    } else if !matches!(db_type_lower.as_str(), "fjall" | "memory" | "none") {
+        // The node store registers fjall, memory and none (nodestore
+        // ManagerImp); other names fail at startup.
         report
             .errors
             .push(format!("[node_db] type is invalid: {db_type}"));
@@ -593,7 +628,7 @@ fn parse_ledger_history(raw: &str) -> Result<LedgerHistory, String> {
     }
 }
 
-fn parse_basic_config_text(text: &str) -> BasicConfig {
+pub(crate) fn parse_basic_config_text(text: &str) -> BasicConfig {
     let mut sections = IniFileSections::new();
     let mut current_section = String::new();
 
@@ -623,6 +658,21 @@ fn parse_basic_config_text(text: &str) -> BasicConfig {
 #[cfg(test)]
 mod tests {
     use super::validate_config_content;
+
+    #[test]
+    fn memory_and_none_node_stores_are_valid_types() {
+        // The node accepts `type = Memory` (used for standalone testing); the
+        // check reported it as invalid.
+        for db_type in ["Memory", "memory", "none", "fjall"] {
+            let report = validate_config_content(&format!(
+                "[server]\nport_rpc\n[port_rpc]\nport = 5005\nip = 127.0.0.1\nprotocol = http\n[node_db]\ntype = {db_type}\npath = /tmp/q\n"
+            ));
+            let errors = report.errors.join("\n");
+            assert!(!errors.contains("type is invalid"), "{db_type}: {errors}");
+        }
+        let report = validate_config_content("[node_db]\ntype = bogus\npath = /tmp/q\n");
+        assert!(report.errors.iter().any(|e| e.contains("type is invalid")));
+    }
 
     #[test]
     fn rippled_strict_values_and_removed_keys_are_reported() {

@@ -4667,6 +4667,15 @@ fn attach_relational_database_if_configured(
         &[],
         WALLET_DB_INIT,
     )?);
+    // rippled AmendmentTableImpl: amendment votes live in wallet.db
+    // FeatureVotes, seeded once from [amendments] / [veto_amendments].
+    if let Err(error) = root.amendment_status().load_votes(
+        Arc::clone(&wallet_db),
+        config.section("amendments").lines(),
+        config.section("veto_amendments").lines(),
+    ) {
+        tracing::error!(target: "amendments", %error, "cannot load amendment votes from wallet.db");
+    }
     root.set_wallet_db(wallet_db, setup.data_dir.clone());
 
     // Open rdb::LedgerDb for header persistence (compatibility: the reference source Ledgers table).
@@ -6168,9 +6177,14 @@ fn parse_basic_config_text(text: &str) -> Result<BasicConfig, String> {
     Ok(config)
 }
 
+/// The node's startup flags (`quaxar run --help`).
+pub fn startup_usage() -> String {
+    usage()
+}
+
 fn usage() -> String {
     [
-        "usage: quaxar [options] <command> <params>",
+        "usage: quaxar [options]            start the node (see also `quaxar --help`)",
         "General Options:",
         "  --conf PATH         Specify the configuration file.",
         "  --debug             Enable normally suppressed debug logging",
