@@ -3143,7 +3143,9 @@ dependencies = [
  "bs58",
  "bytes",
  "dashmap",
+ "ed25519-dalek",
  "futures",
+ "getrandom 0.3.4",
  "http",
  "http-body",
  "hyper",
@@ -3167,6 +3169,7 @@ dependencies = [
  "tower",
  "tracing",
  "tx",
+ "webpki-roots 1.0.6",
 ]
 
 [[package]]

@@ -130,6 +130,8 @@ static HANDLER_MAP: phf::Map<&'static str, RpcHandlerSpec> = phf::phf_map! {
     "channel_verify"        => RpcHandlerSpec::new("channel_verify",        Role::User,  HandlerCondition::None,                1, u32::MAX),
     "get_aggregate_price"   => RpcHandlerSpec::new("get_aggregate_price",   Role::User,  HandlerCondition::None,                1, u32::MAX),
     "logrotate"             => RpcHandlerSpec::new("logrotate",             Role::Admin, HandlerCondition::None,                1, u32::MAX),
+    // quaxar-only: the node's public URL through the relay (admin only).
+    "public_url"            => RpcHandlerSpec::new("public_url",            Role::Admin, HandlerCondition::None,                1, u32::MAX),
     "noripple_check"        => RpcHandlerSpec::new("noripple_check",        Role::User,  HandlerCondition::None,                1, u32::MAX),
     "tx_reduce_relay"       => RpcHandlerSpec::new("tx_reduce_relay",       Role::User,  HandlerCondition::None,                1, u32::MAX),
     "vault_info"            => RpcHandlerSpec::new("vault_info",            Role::User,  HandlerCondition::None,                1, u32::MAX),
@@ -542,6 +544,13 @@ const HANDLERS: &[RpcHandlerSpec] = &[
         u32::MAX,
     ),
     RpcHandlerSpec::new(
+        "public_url",
+        Role::Admin,
+        HandlerCondition::None,
+        1,
+        u32::MAX,
+    ),
+    RpcHandlerSpec::new(
         "noripple_check",
         Role::User,
         HandlerCondition::None,
@@ -790,5 +799,34 @@ mod tests {
         assert_eq!(handler.required_role, Role::User);
         assert_eq!(handler.condition, HandlerCondition::None);
         assert_eq!(role_required(2, false, "ripple_path_find"), Role::User);
+    }
+
+    #[test]
+    fn public_url_is_admin_only() {
+        let runtime = FakeRuntime {
+            max_jobs: Cell::new(50),
+            ..FakeRuntime::default()
+        };
+        for api_version in [1, 2, 3] {
+            assert_eq!(role_required(api_version, false, "public_url"), Role::Admin);
+        }
+        assert!(
+            super::handler_specs()
+                .iter()
+                .any(|spec| spec.name == "public_url" && spec.required_role == Role::Admin)
+        );
+        let request = object([("command", JsonValue::String("public_url".to_owned()))]);
+        for role in [
+            Role::Guest,
+            Role::User,
+            Role::Identified,
+            Role::Proxy,
+            Role::Forbid,
+        ] {
+            let error = fill_handler(&request, role, 2, &runtime)
+                .expect_err("non-admin roles must be refused");
+            assert_eq!(error.error_code(), Some(RpcErrorCode::NoPermission));
+        }
+        assert!(fill_handler(&request, Role::Admin, 2, &runtime).is_ok());
     }
 }

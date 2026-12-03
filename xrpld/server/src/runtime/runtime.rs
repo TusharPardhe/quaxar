@@ -198,6 +198,9 @@ pub struct ServerRuntime<D> {
     /// `app_.getResourceManager()`), shared by every listener. `None` keeps
     /// the server's process-wide default.
     resource_manager: Option<Arc<rpc::resource::ResourceManager>>,
+    /// `[public_url]`: forwarded relay traffic, served by an in-process
+    /// router with the never-admin `public_url` port policy.
+    public_url: Arc<crate::tunnel::PublicUrl>,
 }
 
 pub struct ServerRuntimeBuildReport<D> {
@@ -284,7 +287,17 @@ where
             peer_handoff: None,
             peer_handoff_listener: None,
             resource_manager: None,
+            public_url: crate::tunnel::PublicUrl::new(crate::tunnel::PublicUrlConfig::default()),
         }
+    }
+
+    /// Apply `[public_url]` (validated by `PublicUrlConfig::from_basic_config`).
+    pub fn configure_public_url(&self, config: crate::tunnel::PublicUrlConfig) {
+        self.public_url.configure(config);
+    }
+
+    pub fn public_url(&self) -> &Arc<crate::tunnel::PublicUrl> {
+        &self.public_url
     }
 
     pub fn bound_listener_addrs(&self) -> Vec<SocketAddr> {
@@ -569,8 +582,10 @@ impl ServerRuntime<BuiltinDispatcher<ApplicationServerInfo<OwnedApplicationServe
                 });
         }
         let path_source: Arc<dyn rpc::PathFinderSource + Send + Sync> = Arc::new(source.clone());
-        let dispatcher = BuiltinDispatcher::new(source, (*shared_subs).clone())
+        let public_url = crate::tunnel::PublicUrl::new(crate::tunnel::PublicUrlConfig::default());
+        let mut dispatcher = BuiltinDispatcher::new(source, (*shared_subs).clone())
             .with_path_find(Arc::new(rpc::PathRequestManager::new()), path_source);
+        dispatcher.public_url = Some(public_url.handle());
         let mut runtime = Self::with_status_source(
             app.basic_app().handle(),
             dispatcher,
@@ -580,6 +595,7 @@ impl ServerRuntime<BuiltinDispatcher<ApplicationServerInfo<OwnedApplicationServe
             ))),
         );
         runtime.shared_subscriptions = shared_subs;
+        runtime.public_url = public_url;
         runtime.deferred_protocols = deferred_protocols.clone();
         // rippled `ServerHandler` charges RPC clients to
         // `app_.getResourceManager()`, the manager `blacklist` reports.
@@ -628,6 +644,10 @@ where
         if self.policies.is_empty() {
             return Err("server runtime needs at least one port policy".to_owned());
         }
+        // A bad public URL key file stops startup before any port opens.
+        if self.public_url.config().enabled {
+            self.public_url.prepare()?;
+        }
         self.state.mark_started()?;
 
         let mut bound = Vec::with_capacity(self.policies.len());
@@ -671,11 +691,24 @@ where
         }
 
         tracing::info!(target: "server", "Server started successfully");
+
+        // The relay's traffic reaches the same dispatcher, subscriptions,
+        // status page and resource manager as the listeners, but under the
+        // `public_url` policy (no admin networks, credentials or gateways).
+        self.public_url
+            .install_router(crate::tunnel::public_url_router(
+                self.dispatcher.clone(),
+                Arc::clone(&self.shared_subscriptions),
+                self.status_source.clone(),
+                self.resource_manager.clone(),
+            ));
+        self.public_url.boot();
         Ok(())
     }
 
     fn stop(&self) {
         tracing::info!(target: "server", "Server shutting down");
+        self.public_url.shutdown();
         self.state.notify_shutdown();
         self.state.wait_for_stop();
         self.join_listener_threads();

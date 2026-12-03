@@ -9,6 +9,13 @@ and this project adheres to [Conventional Commits](https://www.conventionalcommi
 
 ### Added
 
+- Public URLs: `[public_url]` and the admin-only `public_url` RPC give the
+  node's JSON-RPC/WebSocket API a `https://<name>.quaxar.xyz` URL through the
+  quaxar relay, with no open port. Forwarded traffic is served in-process by a
+  port policy with no admin networks, credentials or gateways, so it is never
+  admin; only five request headers pass; body/message 1 MiB, 256 streams and
+  30 s caps. The Ed25519 name key is `[database_path]/public_url.key` (0600,
+  never overwritten, refused if readable by others).
 - `[debug_logfile]` is honoured, as in rippled. A `quaxar-log-writer` thread
   writes the node log to that file through a bounded queue (lines are dropped
   and counted, never blocking) and rotates it at 256 MB, keeping 8 files.

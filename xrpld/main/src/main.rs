@@ -1574,11 +1574,14 @@ fn build_composed_runtime_from_path(
 ) -> Result<AppBootstrapRuntime, String> {
     options.config_path = path.as_ref().to_path_buf();
     let config = load_basic_config_file(&options.config_path)?;
+    // `[public_url]` errors (bad name, ws:// relay, unknown key) stop startup.
+    let public_url = server::tunnel::PublicUrlConfig::from_basic_config(&config)?;
     let bootstrap = build_bootstrap_root(&config, &options)?;
     let mut report = bootstrap.report;
     let mut root = bootstrap.root;
 
     if let Ok(server_build) = ServerRuntime::from_application_root_with_report(&root) {
+        server_build.runtime.configure_public_url(public_url);
         if let Some(overlay_runtime) = root.overlay_runtime() {
             let subscriptions = server_build.runtime.subscriptions();
             let subs_clone = subscriptions.clone();
