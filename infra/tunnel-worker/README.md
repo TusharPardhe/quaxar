@@ -30,10 +30,15 @@ Parts:
 - `src/tiers.ts`: token tiers and account limits.
 - `src/names.ts`, `src/words.ts`, `src/protocol.ts`, `src/crypto.ts`: name
   rules, word lists, frame validation, WebCrypto helpers.
-- `assets/`: dashboard CSS and JS, the logo (`logo-120.png` for the Google
-  consent screen, `logo-512.png`), and the Departure Mono font (SIL Open
-  Font License, copied from the quaxar.xyz site). Served by the Workers
-  static assets binding, only under `dashboard.quaxar.xyz/assets/`.
+- `assets/`: dashboard CSS and JS (design tokens copied from the quaxar.xyz
+  site), the star-and-orbit logo (`quaxar-mark.webp` in the header,
+  `logo-120.png` for the Google consent screen, `logo-512.png`), favicons
+  (`favicon.ico`, `favicon-16/32.png`, `apple-touch-icon.png`,
+  `icon-192/512.png`, `site.webmanifest`), the Google "G" for the sign-in
+  button, and the Departure Mono font (SIL Open Font License, copied from the
+  quaxar.xyz site). Served by the Workers static assets binding from an
+  allow-list in `src/dashboard.ts`, only on `dashboard.quaxar.xyz`
+  (`/assets/*` and `/favicon.ico`).
 
 No KV or D1: all three Durable Objects use their built-in SQLite storage.
 

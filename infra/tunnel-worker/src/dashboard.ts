@@ -56,6 +56,15 @@ const ASSET_FILES: ReadonlySet<string> = new Set([
   "dashboard.js",
   "logo-120.png",
   "logo-512.png",
+  "quaxar-mark.webp",
+  "google-g.svg",
+  "favicon.ico",
+  "favicon-16.png",
+  "favicon-32.png",
+  "apple-touch-icon.png",
+  "icon-192.png",
+  "icon-512.png",
+  "site.webmanifest",
   "DepartureMono-Regular.woff2",
 ]);
 
@@ -148,18 +157,64 @@ function view(c: Ctx, status: number, title: string, current: string, body: Html
   return htmlResponse(status, page({ title, user: nav(c), csrf: c.csrf, current, body }), cookies);
 }
 
+/** Short centred page for errors and confirmations. */
+function notice(kicker: string, title: string, body: Html | string, action: Html | string = ""): Html {
+  return html`<section class="notice">
+      <p class="kicker">${kicker}</p>
+      <h1>${title}</h1>
+      <p class="lede">${body}</p>
+      ${action ? html`<p class="action-row">${action}</p>` : ""}
+    </section>`;
+}
+
 function messagePage(c: Ctx, status: number, title: string, message: string, back = "/"): Response {
   return view(
     c,
     status,
     title,
     "",
-    html`<section class="card"><h1>${title}</h1><p>${message}</p><p><a href="${back}">Back</a></p></section>`,
+    notice(`Error ${status}`, title, message, html`<a class="action-link" href="${back}">Back</a>`),
   );
 }
 
 function csrfField(c: Ctx): Html {
   return html`<input type="hidden" name="csrf" value="${c.csrf}">`;
+}
+
+function pageHead(kicker: string, title: Html | string, lede: Html | string = ""): Html {
+  return html`<header class="page-head">
+      <p class="kicker">${kicker}</p>
+      <h1>${title}</h1>
+      ${lede ? html`<p class="lede">${lede}</p>` : ""}
+    </header>`;
+}
+
+/** Section heading in the site's "01 / Title" style. */
+function sectionTitle(id: string, n: number, title: string): Html {
+  return html`<h2 class="section-title" id="${id}"><span class="section-num" aria-hidden="true">${String(n).padStart(2, "0")} /</span> ${title}</h2>`;
+}
+
+/** Google's sign-in button: white, official "G" mark, plain label. */
+function googleButton(href: string): Html {
+  return html`<a class="btn-google" href="${href}"><img src="/assets/google-g.svg" alt="" width="18" height="18"><span>Sign in with Google</span></a>`;
+}
+
+/**
+ * A destructive POST behind a disclosure: the first click opens a short
+ * confirmation, the second submits. Works without JavaScript.
+ */
+function confirmAction(
+  c: Ctx,
+  o: { label: string; subject: string; question: Html | string; action: string; fields: Html; submit: string; danger?: boolean },
+): Html {
+  return html`<details class="confirm">
+      <summary class="btn-quiet">${o.label}<span class="sr-only"> ${o.subject}</span></summary>
+      <div class="confirm-panel">
+        <p>${o.question}</p>
+        <form method="post" action="${o.action}">${csrfField(c)}${o.fields}
+          <button type="submit" class="${o.danger === false ? "btn-secondary" : "btn-danger"} btn-small">${o.submit}</button></form>
+      </div>
+    </details>`;
 }
 
 const accounts = (env: Env) => env.ACCOUNTS.getByName(ACCOUNTS_INSTANCE);
@@ -171,7 +226,8 @@ export async function handleDashboard(request: Request, url: URL, env: Env): Pro
   const path = url.pathname;
   const method = request.method;
 
-  if (path.startsWith("/assets/")) return serveAsset(request, path, env);
+  if (path.startsWith("/assets/")) return serveAsset(request, path.slice("/assets/".length), env);
+  if (path === "/favicon.ico") return serveAsset(request, "favicon.ico", env);
   if (method !== "GET" && method !== "HEAD" && method !== "POST") {
     return new Response("method not allowed\n", { status: 405, headers: headers({ allow: "GET, POST" }) });
   }
@@ -187,9 +243,12 @@ export async function handleDashboard(request: Request, url: URL, env: Env): Pro
       page({
         title: "Sign-in is not configured",
         user: null,
-        body: html`<section class="card"><h1>Sign-in is not configured</h1>
-          <p>The dashboard needs its Google sign-in settings before anyone can use it.
-          Random public URLs keep working without an account.</p></section>`,
+        body: notice(
+          "Error 503",
+          "Sign-in is not configured",
+          "The dashboard needs its Google sign-in settings before anyone can use it. Random public URLs keep working without an account.",
+          html`<a class="action-link" href="https://quaxar.xyz/">quaxar.xyz</a>`,
+        ),
       }),
     );
   }
@@ -235,8 +294,7 @@ export async function handleDashboard(request: Request, url: URL, env: Env): Pro
   }
 }
 
-async function serveAsset(request: Request, path: string, env: Env): Promise<Response> {
-  const file = path.slice("/assets/".length);
+async function serveAsset(request: Request, file: string, env: Env): Promise<Response> {
   if ((request.method !== "GET" && request.method !== "HEAD") || !ASSET_FILES.has(file)) {
     return new Response("not found\n", { status: 404, headers: headers() });
   }
@@ -251,19 +309,28 @@ async function serveAsset(request: Request, path: string, env: Env): Promise<Res
 
 function signInPage(c: Ctx, next: string): Response {
   const href = next ? `/auth/start?next=${next}` : "/auth/start";
+  const base = c.env.BASE_DOMAIN;
   return view(
     c,
     200,
     "Sign in",
     "/",
-    html`<section class="hero">
-      <p class="kicker">quaxar public URLs</p>
-      <h1>Sign in to the quaxar dashboard</h1>
-      <p class="lede">Link your nodes, claim custom names like <code>my-node.quaxar.xyz</code>,
-      and create API tokens with higher limits. Random names stay free without an account.</p>
-      <p><a class="button" href="${href}">Sign in with Google</a></p>
-      <p class="muted">We only ask Google for your name, email address and profile picture.
-      See the <a href="/privacy">privacy notice</a>.</p>
+    html`<section class="signin">
+      <div class="signin-copy">
+        <p class="kicker">Dashboard</p>
+        <h1>Public URLs and API tokens for your quaxar node.</h1>
+        <p class="lede">Every quaxar node can get a public address like <code>my-node.${base}</code>.
+        Here you link your nodes to your account, claim custom names and create API tokens with higher limits.
+        Random names stay free without an account.</p>
+        <p class="signin-action">${googleButton(href)}</p>
+        <p class="fine">We only ask Google for your name, email address and profile picture.
+        See the <a href="/privacy">privacy notice</a>.</p>
+      </div>
+      <ol class="steps" aria-label="How linking works">
+        <li><span class="step-num" aria-hidden="true">01</span><div><strong>Run the CLI</strong><p>On your node, run <code>quaxar public-url login</code>.</p></div></li>
+        <li><span class="step-num" aria-hidden="true">02</span><div><strong>Sign in</strong><p>Open the link it prints and sign in with Google.</p></div></li>
+        <li><span class="step-num" aria-hidden="true">03</span><div><strong>Approve</strong><p>Check the code and key fingerprint, then approve.</p></div></li>
+      </ol>
     </section>`,
   );
 }
@@ -285,8 +352,7 @@ async function authCallback(c: Ctx): Promise<Response> {
       400,
       "Sign-in failed",
       "",
-      html`<section class="card"><h1>Sign-in failed</h1><p>${msg}</p>
-        <p><a class="button" href="/auth/start">Try again</a></p></section>`,
+      notice("Sign in", "Sign-in failed", msg, googleButton("/auth/start")),
       [clear],
     );
   const st = await readOAuthState(c.cfg, readCookie(c.request, OAUTH_COOKIE));
@@ -397,11 +463,19 @@ async function handlePost(c: Ctx, path: string): Promise<Response> {
         200,
         approve ? "Node linked" : "Link denied",
         "",
-        html`<section class="card"><h1>${approve ? "Node linked" : "Link denied"}</h1>
-          <p>${approve
-            ? html`The node with key <code>${fingerprint(res.pubkey)}</code> is now linked to your account. The CLI will notice within a few seconds.`
-            : "The node was not linked. The CLI will report that the request was denied."}</p>
-          <p><a href="/">Back to the overview</a></p></section>`,
+        approve
+          ? notice(
+              "Link a node",
+              "Node linked",
+              html`The node with key fingerprint <code>${fingerprint(res.pubkey)}</code> is now linked to your account. The CLI will notice within a few seconds.`,
+              html`<a class="action-link" href="/">Back to the overview</a>`,
+            )
+          : notice(
+              "Link a node",
+              "Link denied",
+              "The node was not linked. The CLI will report that the request was denied.",
+              html`<a class="action-link" href="/">Back to the overview</a>`,
+            ),
       );
     }
 
@@ -431,9 +505,12 @@ async function handlePost(c: Ctx, path: string): Promise<Response> {
         page({
           title: "Account deleted",
           user: null,
-          body: html`<section class="card"><h1>Account deleted</h1>
-            <p>Your account, sessions, API tokens, usage records and upgrade requests are gone,
-            your nodes are unlinked and your custom names are free again.</p></section>`,
+          body: notice(
+            "Account",
+            "Account deleted",
+            "Your account, sessions, API tokens, usage records and upgrade requests are gone, your nodes are unlinked and your custom names are free again.",
+            html`<a class="action-link" href="https://quaxar.xyz/">quaxar.xyz</a>`,
+          ),
         }),
         [clearCookie(SESSION_COOKIE)],
       );
@@ -489,6 +566,7 @@ async function overview(c: Ctx): Promise<Response> {
   const names = await registry(c.env).namesForKeys(keys.map((k) => k.pubkey));
   const byKey = new Map(names.map((n) => [n.key, n]));
   const rows: Html[] = [];
+  let onlineCount = 0;
   for (const k of keys) {
     const n = byKey.get(k.pubkey);
     let online = false;
@@ -499,14 +577,25 @@ async function overview(c: Ctx): Promise<Response> {
         online = false;
       }
     }
+    if (online) onlineCount++;
+    const fp = fingerprint(k.pubkey);
     rows.push(html`<tr>
-      <td><code>${fingerprint(k.pubkey)}</code></td>
-      <td>${n ? html`<a href="https://${n.name}.${c.env.BASE_DOMAIN}">${n.name}</a> <span class="tag">${n.custom ? "custom" : "random"}</span>` : html`<span class="muted">no name yet</span>`}</td>
-      <td>${n ? html`<span class="${online ? "ok" : "muted"}">${online ? "online" : "offline"}</span>` : ""}</td>
-      <td>${formatTime(k.linkedAt)}</td>
-      <td><form method="post" action="/nodes/unlink">${csrfField(c)}
-        <input type="hidden" name="key" value="${k.pubkey}">
-        <button type="submit" class="button-quiet" aria-label="Unlink node ${fingerprint(k.pubkey)}">Unlink</button></form></td>
+      <td data-label="Public URL">${n
+        ? html`<a class="host" href="https://${n.name}.${c.env.BASE_DOMAIN}">${n.name}<span class="host-base">.${c.env.BASE_DOMAIN}</span></a> <span class="tag">${n.custom ? "custom" : "random"}</span>`
+        : html`<span class="muted">No name yet</span>`}</td>
+      <td data-label="Key"><code class="fp">${fp}</code></td>
+      <td data-label="Status">${n
+        ? html`<span class="status ${online ? "status-online" : "status-offline"}">${online ? "online" : "offline"}</span>`
+        : html`<span class="status status-offline">no tunnel</span>`}</td>
+      <td data-label="Linked" class="time">${formatTime(k.linkedAt)}</td>
+      <td class="actions">${confirmAction(c, {
+        label: "Unlink",
+        subject: `node ${fp}`,
+        question: html`Unlink <code>${fp}</code>? The node is disconnected and loses its custom name.`,
+        action: "/nodes/unlink",
+        fields: html`<input type="hidden" name="key" value="${k.pubkey}">`,
+        submit: "Unlink node",
+      })}</td>
     </tr>`);
   }
   const custom = names.filter((n) => n.custom).length;
@@ -515,31 +604,39 @@ async function overview(c: Ctx): Promise<Response> {
     200,
     "Overview",
     "/",
-    html`${user.suspended ? html`<p class="banner" role="alert">This account is suspended. Its custom names are offline and its API tokens are refused. Contact tpardhe@gmail.com.</p>` : ""}
-    <section>
-      <p class="kicker">Overview</p>
-      <h1>Hello, ${user.name || user.email}</h1>
-      <p class="muted">Signed in as ${user.email}. Plan: ${TIER_LIMITS[user.tier].label}.
-      Custom names: ${custom} of ${MAX_CUSTOM_NAMES}. Linked nodes: ${keys.length} of ${MAX_LINKED_KEYS}.</p>
-    </section>
-    <section class="card">
-      <h2>Linked nodes</h2>
+    html`${user.suspended ? html`<p class="callout callout-danger" role="alert"><strong>This account is suspended.</strong> Its custom names are offline and its API tokens are refused. Contact tpardhe@gmail.com.</p>` : ""}
+    ${pageHead("Overview", html`Hello, ${user.name || user.email}`, html`Signed in as <span class="nowrap">${user.email}</span>.`)}
+    <dl class="ledger">
+      <div><dt>Plan</dt><dd>${TIER_LIMITS[user.tier].label}</dd></div>
+      <div><dt>Linked nodes</dt><dd>${keys.length}<span class="of"> / ${MAX_LINKED_KEYS}</span></dd></div>
+      <div><dt>Online now</dt><dd>${onlineCount}</dd></div>
+      <div><dt>Custom names</dt><dd>${custom}<span class="of"> / ${MAX_CUSTOM_NAMES}</span></dd></div>
+    </dl>
+    <section class="section" aria-labelledby="nodes-title">
+      ${sectionTitle("nodes-title", 1, "Linked nodes")}
       ${keys.length === 0
-        ? html`<p>No nodes yet. On your node, run <code>quaxar public-url login</code> and open the link it prints.</p>`
-        : html`<div class="table-wrap"><table>
+        ? html`<div class="empty">
+            <p>No nodes yet. On your node, run</p>
+            <pre><code>quaxar public-url login</code></pre>
+            <p>and open the link it prints.</p></div>`
+        : html`<div class="table-wrap"><table class="data-table stack">
           <caption class="sr-only">Linked nodes</caption>
-          <thead><tr><th scope="col">Key</th><th scope="col">Name</th><th scope="col">Status</th><th scope="col">Linked</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
+          <thead><tr><th scope="col">Public URL</th><th scope="col">Key</th><th scope="col">Status</th><th scope="col">Linked</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
           <tbody>${rows}</tbody></table></div>
-          <p class="muted">To link another node, run <code>quaxar public-url login</code> on it.</p>`}
+          <p class="fine">To link another node, run <code>quaxar public-url login</code> on it.</p>`}
     </section>
-    <section class="card danger">
-      <h2>Delete account</h2>
-      <p>Deletes your account, sessions, API tokens and usage, unlinks your nodes and frees your custom names. This cannot be undone.</p>
-      <form method="post" action="/account/delete" class="stack">${csrfField(c)}
-        <label for="confirm">Type <strong>delete</strong> to confirm</label>
-        <input id="confirm" name="confirm" type="text" autocomplete="off" required>
-        <button type="submit" class="button-danger">Delete my account</button>
-      </form>
+    <section class="section" aria-labelledby="delete-title">
+      ${sectionTitle("delete-title", 2, "Delete account")}
+      <div class="split">
+        <p class="split-copy">Deletes your account, sessions, API tokens and usage, unlinks your nodes and frees your custom names. This cannot be undone.</p>
+        <form method="post" action="/account/delete" class="form-line">${csrfField(c)}
+          <div class="field">
+            <label for="confirm">Type <strong>delete</strong> to confirm</label>
+            <input id="confirm" name="confirm" type="text" autocomplete="off" spellcheck="false" required>
+          </div>
+          <button type="submit" class="btn-danger">Delete my account</button>
+        </form>
+      </div>
     </section>`,
   );
 }
@@ -549,79 +646,147 @@ async function tokensPage(
   notice: { secret: string; name: string } | { error: string } | null,
 ): Promise<Response> {
   const tokens = await accounts(c.env).listTokens(c.user!.sub);
+  const active = tokens.filter((t) => t.revokedAt === null).length;
+  const max = TIER_LIMITS[c.user!.tier].maxTokens;
   const created =
     notice && "secret" in notice
-      ? html`<section class="card highlight" aria-live="polite">
-          <h2>Token "${notice.name}" created</h2>
-          <p>Copy it now. It is shown only once; we keep only a hash.</p>
-          <p><code id="new-token" class="secret">${notice.secret}</code>
-          <button type="button" class="button-quiet" data-copy="new-token">Copy</button></p>
-          <p class="muted">Send it as <code>x-quaxar-token: &lt;token&gt;</code> or <code>Authorization: Bearer &lt;token&gt;</code>.</p>
+      ? html`<section class="callout callout-accent secret-panel" aria-labelledby="secret-title">
+          <h2 id="secret-title">Token “${notice.name}” created</h2>
+          <p><strong>Copy it now. You will not see it again:</strong> we keep only a hash.</p>
+          <div class="secret-row">
+            <code id="new-token" class="secret">${notice.secret}</code>
+            <button type="button" class="btn-secondary" data-copy="new-token" data-copied="copy-status">Copy</button>
+          </div>
+          <p id="copy-status" class="copy-status" role="status" aria-live="polite"></p>
+          <p class="fine">Send it as <code>x-quaxar-token: &lt;token&gt;</code> or <code>Authorization: Bearer &lt;token&gt;</code>.</p>
         </section>`
       : "";
-  const error = notice && "error" in notice ? html`<p class="banner" role="alert">${notice.error}</p>` : "";
+  const error = notice && "error" in notice ? html`<p class="callout callout-danger" role="alert">${notice.error}</p>` : "";
   return view(
     c,
     notice && "error" in notice ? 400 : 200,
     "API tokens",
     "/tokens",
-    html`${created}${error}
-    <section>
-      <p class="kicker">API tokens</p>
-      <h1>API tokens</h1>
-      <p class="muted">Tokens raise your limits on any <code>&lt;name&gt;.${c.env.BASE_DOMAIN}</code> URL. The relay reads the header and never forwards it to the node.</p>
-    </section>
-    <section class="card">
-      <h2>Create a token</h2>
-      <form method="post" action="/tokens/create" class="row">${csrfField(c)}
-        <label for="token-name">Name</label>
-        <input id="token-name" name="name" type="text" maxlength="64" required placeholder="e.g. my explorer">
-        <button type="submit" class="button">Create token</button>
+    html`${pageHead(
+      "API tokens",
+      "API tokens",
+      html`Tokens raise your limits on any <code>&lt;name&gt;.${c.env.BASE_DOMAIN}</code> URL. The relay reads the header and never forwards it to the node.`,
+    )}
+    ${created}${error}
+    <section class="section" aria-labelledby="create-title">
+      ${sectionTitle("create-title", 1, "Create a token")}
+      <form method="post" action="/tokens/create" class="form-line">${csrfField(c)}
+        <div class="field field-grow">
+          <label for="token-name">Name</label>
+          <input id="token-name" name="name" type="text" maxlength="64" autocomplete="off" required placeholder="e.g. my explorer">
+        </div>
+        <button type="submit" class="btn">Create token</button>
       </form>
+      <p class="fine">${active} of ${max} active tokens on the ${TIER_LIMITS[c.user!.tier].label} plan.</p>
     </section>
-    <section class="card">
-      <h2>Your tokens</h2>
+    <section class="section" aria-labelledby="list-title">
+      ${sectionTitle("list-title", 2, "Your tokens")}
       ${tokens.length === 0
         ? html`<p class="muted">No tokens yet.</p>`
-        : html`<div class="table-wrap"><table>
-        <thead><tr><th scope="col">Name</th><th scope="col">Token</th><th scope="col">Created</th><th scope="col">Last used</th><th scope="col">Status</th></tr></thead>
+        : html`<div class="table-wrap"><table class="data-table stack">
+        <caption class="sr-only">Your API tokens</caption>
+        <thead><tr><th scope="col">Name</th><th scope="col">Token</th><th scope="col">Created</th><th scope="col">Last used</th><th scope="col" class="actions">Status</th></tr></thead>
         <tbody>${tokens.map(
-          (t) => html`<tr>
-            <td>${t.name}</td><td><code>${t.prefix}…</code></td><td>${formatTime(t.createdAt)}</td><td>${formatTime(t.lastUsed)}</td>
-            <td>${t.revokedAt !== null
-              ? html`<span class="muted">revoked</span>`
-              : html`<form method="post" action="/tokens/revoke">${csrfField(c)}<input type="hidden" name="id" value="${t.id}">
-                <button type="submit" class="button-quiet" aria-label="Revoke token ${t.name}">Revoke</button></form>`}</td>
+          (t) => html`<tr${t.revokedAt !== null ? raw(' class="is-revoked"') : ""}>
+            <td data-label="Name" class="strong">${t.name}</td>
+            <td data-label="Token"><code class="fp">${t.prefix}…</code></td>
+            <td data-label="Created" class="time">${formatTime(t.createdAt)}</td>
+            <td data-label="Last used" class="time">${formatTime(t.lastUsed)}</td>
+            <td data-label="Status" class="actions">${t.revokedAt !== null
+              ? html`<span class="status status-offline">revoked</span>`
+              : confirmAction(c, {
+                  label: "Revoke",
+                  subject: `token ${t.name}`,
+                  question: html`Revoke “${t.name}”? Requests with it are refused at once.`,
+                  action: "/tokens/revoke",
+                  fields: html`<input type="hidden" name="id" value="${t.id}">`,
+                  submit: "Revoke token",
+                })}</td>
           </tr>`,
         )}</tbody></table></div>`}
     </section>`,
   );
 }
 
+const DAY_MS = 24 * 3600 * 1000;
+/** Bar heights are quantised to 5 % steps (CSS classes, no inline style). */
+function barClass(count: number, max: number): string {
+  if (count <= 0 || max <= 0) return "bar-0";
+  return `bar-${Math.max(5, Math.round((count / max) * 20) * 5)}`;
+}
+
 async function usagePage(c: Ctx): Promise<Response> {
   const rows = await accounts(c.env).usage(c.user!.sub);
-  const today = utcDay(Date.now());
+  const now = Date.now();
+  const today = utcDay(now);
   const limits = TIER_LIMITS[c.user!.tier];
+
+  // Per-day totals for the chart (oldest first) and a day x token grid for the table.
+  const days: string[] = [];
+  for (let i = 29; i >= 0; i--) days.push(utcDay(now - i * DAY_MS));
+  const totals = new Map<string, number>();
+  const tokenNames = new Map<string, string>();
+  const cell = new Map<string, number>();
+  for (const r of rows) {
+    totals.set(r.day, (totals.get(r.day) ?? 0) + r.count);
+    tokenNames.set(r.tokenId, r.tokenName);
+    cell.set(`${r.day}|${r.tokenId}`, r.count);
+  }
+  const tokenIds = [...tokenNames.keys()].sort((a, b) => tokenNames.get(a)!.localeCompare(tokenNames.get(b)!));
+  const max = Math.max(0, ...totals.values());
+  const sum = [...totals.values()].reduce((a, b) => a + b, 0);
+  const peakDay = days.find((d) => (totals.get(d) ?? 0) === max && max > 0);
+  const usedDays = days.filter((d) => totals.has(d)).reverse();
+  const todayCount = totals.get(today) ?? 0;
+
+  const chart = html`<figure class="chart">
+      <div class="chart-plot">
+        <div class="chart-scale" aria-hidden="true"><span>${formatNumber(max)}</span><span>0</span></div>
+        <ol class="bars" aria-hidden="true">${days.map(
+          (d) => html`<li class="${barClass(totals.get(d) ?? 0, max)}${d === today ? " is-today" : ""}" title="${d}: ${formatNumber(totals.get(d) ?? 0)} requests"><span></span></li>`,
+        )}</ol>
+      </div>
+      <div class="chart-axis" aria-hidden="true"><span>${days[0]}</span><span>${today}</span></div>
+      <figcaption>Requests per UTC day, all tokens together. ${formatNumber(sum)} in the last 30 days${peakDay ? `, peak ${formatNumber(max)} on ${peakDay}` : ""}.</figcaption>
+    </figure>`;
+
   return view(
     c,
     200,
     "Usage",
     "/usage",
-    html`<section>
-      <p class="kicker">Usage</p>
-      <h1>Requests per day</h1>
-      <p class="muted">Last 30 days, per token, UTC days. Counts are flushed about once a minute, so today's numbers can lag a little.
-      Your plan allows ${formatNumber(limits.perDay)} requests per day for the whole account (all tokens together).</p>
+    html`${pageHead(
+      "Usage",
+      "Requests per day",
+      "Last 30 days, per token, UTC days. Counts are flushed about once a minute, so today's numbers can lag a little.",
+    )}
+    <dl class="ledger ledger-3">
+      <div><dt>Today</dt><dd>${formatNumber(todayCount)}</dd></div>
+      <div><dt>Daily limit (${limits.label}, whole account)</dt><dd>${formatNumber(limits.perDay)}</dd></div>
+      <div><dt>Last 30 days</dt><dd>${formatNumber(sum)}</dd></div>
+    </dl>
+    ${rows.length === 0
+      ? html`<section class="section"><p class="muted">No token requests yet.</p></section>`
+      : html`<section class="section" aria-labelledby="chart-title">
+      ${sectionTitle("chart-title", 1, "Daily total")}
+      ${chart}
     </section>
-    <section class="card">
-      ${rows.length === 0
-        ? html`<p class="muted">No token requests yet.</p>`
-        : html`<div class="table-wrap"><table>
-        <thead><tr><th scope="col">Day</th><th scope="col">Token</th><th scope="col" class="num">Requests</th></tr></thead>
-        <tbody>${rows.map(
-          (r) => html`<tr${r.day === today ? raw(' class="today"') : ""}><td>${r.day}</td><td>${r.tokenName}</td><td class="num">${formatNumber(r.count)}</td></tr>`,
-        )}</tbody></table></div>`}
-    </section>`,
+    <section class="section" aria-labelledby="table-title">
+      ${sectionTitle("table-title", 2, "Per token")}
+      <div class="table-wrap"><table class="data-table numeric">
+        <caption class="sr-only">Requests per day and token</caption>
+        <thead><tr><th scope="col">Day</th>${tokenIds.map((id) => html`<th scope="col" class="num">${tokenNames.get(id)}</th>`)}${tokenIds.length > 1 ? html`<th scope="col" class="num">Total</th>` : ""}</tr></thead>
+        <tbody>${usedDays.map(
+          (d) => html`<tr${d === today ? raw(' class="today"') : ""}><th scope="row" class="day">${d}${d === today ? html` <span class="tag">today</span>` : ""}</th>${tokenIds.map(
+            (id) => html`<td class="num" data-label="${tokenNames.get(id)}">${formatNumber(cell.get(`${d}|${id}`) ?? 0)}</td>`,
+          )}${tokenIds.length > 1 ? html`<td class="num total" data-label="Total">${formatNumber(totals.get(d) ?? 0)}</td>` : ""}</tr>`,
+        )}</tbody></table></div>
+    </section>`}`,
   );
 }
 
@@ -629,52 +794,66 @@ async function planPage(c: Ctx, error: string | null): Promise<Response> {
   const user = c.user!;
   const requests = await accounts(c.env).myUpgrades(user.sub);
   const pending = requests.some((r) => r.status === "pending");
-  const tierRow = (t: Tier) => {
+  const column = (_key: string, label: string, price: string, rps: string, perDay: string, tokens: string, current: boolean) =>
+    html`<div class="tier${current ? " is-current" : ""}"${current ? raw(' aria-current="true"') : ""}>
+      <div class="tier-head"><h3>${label}</h3>${current ? html`<span class="tag tag-accent">Current plan</span>` : ""}</div>
+      <p class="tier-price">${price}</p>
+      <dl>
+        <div><dt>Requests/s per token</dt><dd>${rps}</dd></div>
+        <div><dt>Requests/day per account</dt><dd>${perDay}</dd></div>
+        <div><dt>API tokens</dt><dd>${tokens}</dd></div>
+      </dl>
+    </div>`;
+  const tierCol = (t: Tier) => {
     const l = TIER_LIMITS[t];
-    return html`<tr${t === user.tier ? raw(' class="today"') : ""}><td>${l.label}${t === user.tier ? " (current)" : ""}</td>
-      <td class="num">${formatNumber(l.rps)}</td><td class="num">${formatNumber(l.perDay)}</td><td class="num">${l.maxTokens}</td><td>${t === "free" ? "free" : "on request"}</td></tr>`;
+    return column(t, l.label, t === "free" ? "free" : "on request", formatNumber(l.rps), formatNumber(l.perDay), String(l.maxTokens), t === user.tier);
   };
   return view(
     c,
     error ? 400 : 200,
     "Plan",
     "/plan",
-    html`${error ? html`<p class="banner" role="alert">${error}</p>` : ""}
-    <section>
-      <p class="kicker">Plan</p>
-      <h1>Your plan: ${TIER_LIMITS[user.tier].label}</h1>
+    html`${error ? html`<p class="callout callout-danger" role="alert">${error}</p>` : ""}
+    ${pageHead("Plan", html`Your plan: ${TIER_LIMITS[user.tier].label}`, "Paid tiers are granted on request. There is no automatic billing.")}
+    <section class="section" aria-labelledby="tiers-title">
+      ${sectionTitle("tiers-title", 1, "Tiers")}
+      <div class="tiers">
+        ${column("anonymous", "Anonymous", "free, no token", "10 per IP per name", "none", "0", false)}
+        ${tierCol("free")}${tierCol("standard")}${tierCol("pro")}
+      </div>
+      <p class="fine">Per-name limits (50 requests/s, 200 WebSockets) apply on top.</p>
     </section>
-    <section class="card">
-      <h2>Tiers</h2>
-      <div class="table-wrap"><table>
-        <thead><tr><th scope="col">Tier</th><th scope="col" class="num">Requests/s per token</th><th scope="col" class="num">Requests/day per account</th><th scope="col" class="num">API tokens</th><th scope="col">Price</th></tr></thead>
-        <tbody><tr><td>Anonymous (no token)</td><td class="num">10 per IP per name</td><td class="num">none</td><td class="num">0</td><td>free</td></tr>
-        ${tierRow("free")}${tierRow("standard")}${tierRow("pro")}</tbody>
-      </table></div>
-      <p class="muted">Per-name limits (50 requests/s, 200 WebSockets) apply on top.</p>
-    </section>
-    <section class="card">
-      <h2>Request an upgrade</h2>
+    <section class="section" aria-labelledby="upgrade-title">
+      ${sectionTitle("upgrade-title", 2, "Request an upgrade")}
       ${pending
-        ? html`<p>You have a pending request. We will look at it soon.</p>`
-        : html`<form method="post" action="/plan/upgrade" class="stack">${csrfField(c)}
-          <label for="tier">Tier</label>
-          <select id="tier" name="tier" required>
-            <option value="standard">Standard</option>
-            <option value="pro">Pro</option>
-          </select>
-          <label for="reason">What do you need it for? (up to ${REASON_MAX} characters)</label>
-          <textarea id="reason" name="reason" maxlength="${REASON_MAX}" rows="5" required></textarea>
-          <button type="submit" class="button">Send request</button>
+        ? html`<p class="callout">You have a pending request. We will look at it soon.</p>`
+        : html`<form method="post" action="/plan/upgrade" class="form-stack">${csrfField(c)}
+          <div class="field">
+            <label for="tier">Tier</label>
+            <select id="tier" name="tier" required>
+              <option value="standard">Standard</option>
+              <option value="pro">Pro</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="reason">What do you need it for?</label>
+            <textarea id="reason" name="reason" maxlength="${REASON_MAX}" rows="5" required aria-describedby="reason-hint"></textarea>
+            <p class="hint" id="reason-hint">Up to ${REASON_MAX} characters.</p>
+          </div>
+          <div><button type="submit" class="btn">Send request</button></div>
         </form>`}
       ${requests.length > 0
-        ? html`<h3>Your requests</h3><ul class="plain">${requests.map(
-            (r) => html`<li>${formatTime(r.createdAt)}: ${TIER_LIMITS[r.tier].label}, <strong>${r.status}</strong><br><span class="muted">${r.reason}</span></li>`,
+        ? html`<h3 class="subhead">Your requests</h3><ul class="record-list">${requests.map(
+            (r) => html`<li><div class="record-meta"><span class="time">${formatTime(r.createdAt)}</span> <span>${TIER_LIMITS[r.tier].label}</span> <span class="status status-${r.status}">${r.status}</span></div><p class="reason">${r.reason}</p></li>`,
           )}</ul>`
         : ""}
     </section>`,
   );
 }
+
+const LINK_WARNING = raw(
+  "Only approve if you just ran <code>quaxar public-url login</code> on your own machine.",
+);
 
 async function linkPage(c: Ctx, result?: LinkLookup): Promise<Response> {
   const typed = c.url.searchParams.get("code");
@@ -686,25 +865,32 @@ async function linkPage(c: Ctx, result?: LinkLookup): Promise<Response> {
       200,
       "Link a node",
       "",
-      html`<section class="hero"><p class="kicker">Link a node</p>
+      html`<section class="notice">
+        <p class="kicker">Link a node</p>
         <h1>Sign in to link your node</h1>
-        <p>Code <code>${code}</code>. Sign in with Google, then check the key and approve.</p>
-        <p><a class="button" href="/auth/start?next=${code}">Sign in with Google</a></p></section>`,
+        <p class="lede">Your code is <code class="code-chip">${code}</code>. Sign in with Google, then check the key and approve.</p>
+        <p class="action-row">${googleButton(`/auth/start?next=${code}`)}</p></section>`,
     );
   }
   // Entering a code is a POST with CSRF: only POSTs look a code up and count
   // wrong codes, so a cross-site link to /link?code=... cannot lock linking.
-  const enterForm = html`<form method="post" action="/link/review" class="row">${csrfField(c)}
-      <label for="code">Code from the CLI</label>
-      <input id="code" name="code" type="text" inputmode="text" autocomplete="off" maxlength="9" placeholder="ABCD-EFGH" required>
-      <button type="submit" class="button">Continue</button></form>`;
+  const enterForm = html`<form method="post" action="/link/review" class="form-line">${csrfField(c)}
+      <div class="field">
+        <label for="code">Code from the CLI</label>
+        <input id="code" name="code" type="text" inputmode="text" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="9" placeholder="ABCD-EFGH" class="input-code" required>
+      </div>
+      <button type="submit" class="btn">Continue</button></form>`;
   if (result && !result.ok) {
     return view(c, result.code === "rate_limited" ? 429 : 400, "Link a node", "",
-      html`<section class="card"><h1>Link a node</h1><p class="banner" role="alert">${result.message}</p>${enterForm}</section>`);
+      html`<section class="notice">
+        <p class="kicker">Link a node</p><h1>Link a node</h1>
+        <p class="callout callout-danger" role="alert">${result.message}</p>${enterForm}</section>`);
   }
   if (code === null) {
     return view(c, 200, "Link a node", "",
-      html`<section class="card"><h1>Link a node</h1><p>Run <code>quaxar public-url login</code> on the node and enter the code it prints.</p>${enterForm}</section>`);
+      html`<section class="notice">
+        <p class="kicker">Link a node</p><h1>Link a node</h1>
+        <p class="lede">Run <code>quaxar public-url login</code> on the node and enter the code it prints.</p>${enterForm}</section>`);
   }
   // GET with a code: show it and ask to continue. No lookup here.
   return view(
@@ -712,14 +898,14 @@ async function linkPage(c: Ctx, result?: LinkLookup): Promise<Response> {
     200,
     "Link a node",
     "",
-    html`<section class="card">
+    html`<section class="notice">
       <p class="kicker">Link a node</p>
       <h1>Link a node to your account</h1>
-      <p>Code <code class="big">${code}</code></p>
-      <p class="banner" role="alert">Only continue if you just ran <code>quaxar public-url login</code> on your own machine and it printed this code.</p>
-      <form method="post" action="/link/review" class="row">${csrfField(c)}
+      <p class="code-display"><span class="label">Code</span><code class="code-big">${code}</code></p>
+      <div class="callout callout-warning" role="note"><p>Only continue if you just ran <code>quaxar public-url login</code> on your own machine and it printed this code.</p></div>
+      <form method="post" action="/link/review" class="action-row">${csrfField(c)}
         <input type="hidden" name="code" value="${code}">
-        <button type="submit" class="button">Continue</button></form>
+        <button type="submit" class="btn">Continue</button></form>
     </section>`,
   );
 }
@@ -733,24 +919,26 @@ async function linkReview(c: Ctx, code: string): Promise<Response> {
     200,
     "Link a node",
     "",
-    html`<section class="card">
+    html`<section class="notice notice-wide">
       <p class="kicker">Link a node</p>
       <h1>Link this node to your account?</h1>
-      <p class="banner" role="alert">Only approve if you just ran <code>quaxar public-url login</code> on your own machine.
-      Someone who sent you this link or code could otherwise take over your account's custom names.</p>
+      <div class="callout callout-warning" role="alert">
+        <p><strong>${LINK_WARNING}</strong>
+        Someone who sent you this link or code could otherwise take over your account's custom names.</p>
+      </div>
       <dl class="facts">
-        <dt>Code</dt><dd><code>${found.userCode}</code></dd>
-        <dt>Node key fingerprint</dt><dd><code class="big">${fingerprint(found.pubkey)}</code></dd>
-        <dt>Requested from</dt><dd><code>${found.fromIp || "unknown"}</code>${found.country ? html` (${found.country})` : ""}</dd>
-        <dt>Requested at</dt><dd>${formatTime(found.createdAt)}</dd>
-        <dt>Expires</dt><dd>${formatTime(found.expiresAt)}</dd>
+        <div><dt>Code</dt><dd><code class="code-big">${found.userCode}</code></dd></div>
+        <div><dt>Node key fingerprint</dt><dd><code class="code-big">${fingerprint(found.pubkey)}</code></dd></div>
+        <div><dt>Requested from</dt><dd><code>${found.fromIp || "unknown"}</code>${found.country ? html` (${found.country})` : ""}</dd></div>
+        <div><dt>Requested at</dt><dd>${formatTime(found.createdAt)}</dd></div>
+        <div><dt>Expires</dt><dd>${formatTime(found.expiresAt)}</dd></div>
       </dl>
       <p>Check that the code and fingerprint match what <code>quaxar public-url login</code> printed, and that the address and country are yours. Approve only nodes you run.</p>
-      <div class="row">
+      <div class="action-row">
         <form method="post" action="/link/approve">${csrfField(c)}<input type="hidden" name="code" value="${found.userCode}">
-          <button type="submit" class="button">Approve</button></form>
+          <button type="submit" class="btn">Approve</button></form>
         <form method="post" action="/link/deny">${csrfField(c)}<input type="hidden" name="code" value="${found.userCode}">
-          <button type="submit" class="button-quiet">Deny</button></form>
+          <button type="submit" class="btn-secondary">Deny</button></form>
       </div>
     </section>`,
   );
@@ -772,37 +960,54 @@ async function adminPage(c: Ctx): Promise<Response> {
     200,
     "Admin",
     "/admin",
-    html`<section><p class="kicker">Admin</p><h1>Upgrade requests and accounts</h1></section>
-    <section class="card">
-      <h2>Pending upgrade requests</h2>
+    html`${pageHead("Admin", "Upgrade requests and accounts")}
+    <dl class="ledger ledger-3">
+      <div><dt>Pending requests</dt><dd>${pending.length}</dd></div>
+      <div><dt>Accounts</dt><dd>${users.length}</dd></div>
+      <div><dt>Suspended</dt><dd>${users.filter((u) => u.suspended).length}</dd></div>
+    </dl>
+    <section class="section" aria-labelledby="pending-title">
+      ${sectionTitle("pending-title", 1, "Pending upgrade requests")}
       ${pending.length === 0
         ? html`<p class="muted">None.</p>`
-        : html`<ul class="plain">${pending.map(
+        : html`<ul class="record-list">${pending.map(
             (r) => html`<li class="request">
-              <p><strong>${r.name || r.email}</strong> (${r.email}): ${TIER_LIMITS[r.currentTier].label} → ${TIER_LIMITS[r.tier].label}, ${formatTime(r.createdAt)}</p>
-              <p class="reason">${r.reason}</p>
-              <div class="row">
+              <div class="request-main">
+                <p class="record-meta"><strong>${r.name || r.email}</strong> <span class="muted">${r.email}</span></p>
+                <p class="record-meta"><span>${TIER_LIMITS[r.currentTier].label} → ${TIER_LIMITS[r.tier].label}</span> <span class="time">${formatTime(r.createdAt)}</span></p>
+                <p class="reason">${r.reason}</p>
+              </div>
+              <div class="action-row">
                 <form method="post" action="/admin/upgrade">${csrfField(c)}<input type="hidden" name="id" value="${r.id}"><input type="hidden" name="decision" value="approve">
-                  <button type="submit" class="button">Approve</button></form>
+                  <button type="submit" class="btn btn-small">Approve</button></form>
                 <form method="post" action="/admin/upgrade">${csrfField(c)}<input type="hidden" name="id" value="${r.id}"><input type="hidden" name="decision" value="deny">
-                  <button type="submit" class="button-quiet">Deny</button></form>
+                  <button type="submit" class="btn-secondary btn-small">Deny</button></form>
               </div></li>`,
           )}</ul>`}
       ${recent.length > 0
-        ? html`<h3>Recent decisions</h3><ul class="plain">${recent.map(
-            (r) => html`<li>${r.email}: ${TIER_LIMITS[r.tier].label} <strong>${r.status}</strong> ${formatTime(r.decidedAt)}</li>`,
+        ? html`<h3 class="subhead">Recent decisions</h3><ul class="record-list record-list-compact">${recent.map(
+            (r) => html`<li class="record-meta"><span>${r.email}</span> <span>${TIER_LIMITS[r.tier].label}</span> <span class="status status-${r.status}">${r.status}</span> <span class="time">${formatTime(r.decidedAt)}</span></li>`,
           )}</ul>`
         : ""}
     </section>
-    <section class="card">
-      <h2>Accounts</h2>
-      <div class="table-wrap"><table>
-        <thead><tr><th scope="col">Email</th><th scope="col">Name</th><th scope="col">Tier</th><th scope="col">Nodes</th><th scope="col">Created</th><th scope="col">State</th></tr></thead>
+    <section class="section" aria-labelledby="accounts-title">
+      ${sectionTitle("accounts-title", 2, "Accounts")}
+      <div class="table-wrap"><table class="data-table stack">
+        <caption class="sr-only">Accounts</caption>
+        <thead><tr><th scope="col">Email</th><th scope="col">Name</th><th scope="col">Tier</th><th scope="col" class="num">Nodes</th><th scope="col">Created</th><th scope="col" class="actions">State</th></tr></thead>
         <tbody>${users.map(
-          (u) => html`<tr><td>${u.email}</td><td>${u.name}</td><td>${TIER_LIMITS[u.tier].label}</td><td class="num">${u.keys}</td><td>${formatTime(u.createdAt)}</td>
-            <td><form method="post" action="/admin/suspend">${csrfField(c)}<input type="hidden" name="sub" value="${u.sub}">
-              <input type="hidden" name="action" value="${u.suspended ? "unsuspend" : "suspend"}">
-              <button type="submit" class="${u.suspended ? "button-quiet" : "button-danger"}" aria-label="${u.suspended ? "Unsuspend" : "Suspend"} ${u.email}">${u.suspended ? "Unsuspend" : "Suspend"}</button></form></td></tr>`,
+          (u) => html`<tr${u.suspended ? raw(' class="is-suspended"') : ""}><td data-label="Email" class="strong">${u.email}</td><td data-label="Name">${u.name}</td><td data-label="Tier">${TIER_LIMITS[u.tier].label}</td><td data-label="Nodes" class="num">${u.keys}</td><td data-label="Created" class="time">${formatTime(u.createdAt)}</td>
+            <td data-label="State" class="actions">${u.suspended ? html`<span class="status status-denied">suspended</span> ` : ""}${confirmAction(c, {
+              label: u.suspended ? "Unsuspend" : "Suspend",
+              subject: u.email,
+              question: u.suspended
+                ? html`Unsuspend ${u.email}? Their names and tokens work again.`
+                : html`Suspend ${u.email}? Their custom names go offline and their tokens are refused.`,
+              action: "/admin/suspend",
+              fields: html`<input type="hidden" name="sub" value="${u.sub}"><input type="hidden" name="action" value="${u.suspended ? "unsuspend" : "suspend"}">`,
+              submit: u.suspended ? "Unsuspend account" : "Suspend account",
+              danger: !u.suspended,
+            })}</td></tr>`,
         )}</tbody></table></div>
     </section>`,
   );
@@ -832,12 +1037,12 @@ async function adminPost(c: Ctx, path: string, form: URLSearchParams): Promise<R
 // ------------------------------------------------------------- legal
 
 function privacyBody(env: Env): Html {
-  return html`<article class="card prose">
+  return html`<article class="article">
   <p class="kicker">Privacy</p>
   <h1>Privacy notice</h1>
-  <p>This notice covers <code>${env.DASHBOARD_HOST}</code> and the public URL relay at <code>*.${env.BASE_DOMAIN}</code>, run by Tushar Pardhe for the quaxar project.</p>
+  <p class="lede">This notice covers <code>${env.DASHBOARD_HOST}</code> and the public URL relay at <code>*.${env.BASE_DOMAIN}</code>, run by Tushar Pardhe for the quaxar project.</p>
   <h2>What we store</h2>
-  <ul>
+  <ul class="plain-list">
     <li>From Google sign-in: your Google account id (<code>sub</code>), email address, name and profile picture URL. We do not get your password or access to your Google data.</li>
     <li>The public keys of the nodes you link, and the public URL names they hold.</li>
     <li>For sessions and API tokens, only a SHA-256 hash of the secret, never the secret itself.</li>
@@ -855,11 +1060,11 @@ function privacyBody(env: Env): Html {
 }
 
 function termsBody(env: Env): Html {
-  return html`<article class="card prose">
+  return html`<article class="article">
   <p class="kicker">Terms</p>
   <h1>Terms of use</h1>
-  <p>quaxar public URLs (<code>*.${env.BASE_DOMAIN}</code>) and this dashboard are a free service offered as is, without warranty or uptime guarantee. We may change or stop it.</p>
-  <ul>
+  <p class="lede">quaxar public URLs (<code>*.${env.BASE_DOMAIN}</code>) and this dashboard are a free service offered as is, without warranty or uptime guarantee. We may change or stop it.</p>
+  <ul class="plain-list">
     <li>Use it only for nodes you run and for lawful purposes. Do not use it to attack, spam, phish or impersonate anyone.</li>
     <li>Custom names are first come, first served. We may block or reclaim names that are misleading or abusive, and suspend accounts that break these terms.</li>
     <li>Limits and tiers can change. Paid tiers are granted on request; there is no automatic billing.</li>
