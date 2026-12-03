@@ -1,4 +1,6 @@
-import { exports } from "cloudflare:workers";
+import { env, exports } from "cloudflare:workers";
+import { runInDurableObject } from "cloudflare:test";
+import { ACCOUNTS_INSTANCE } from "../src/accounts";
 import { bytesToBase64Url, signedMessage } from "../src/protocol";
 
 export type Frame = Record<string, unknown> & { type?: string };
@@ -33,6 +35,41 @@ export async function newKeypair(): Promise<Keypair> {
 export async function sign(kp: Keypair, nonce: string, name: string | null): Promise<string> {
   const sig = await crypto.subtle.sign({ name: "Ed25519" }, kp.privateKey, signedMessage(nonce, name));
   return bytesToBase64Url(new Uint8Array(sig));
+}
+
+export const accountsStub = () => env.ACCOUNTS.getByName(ACCOUNTS_INSTANCE);
+
+let subCounter = 0;
+export function freshSub(): string {
+  subCounter++;
+  return `test-sub-${Date.now().toString(36)}-${subCounter}`;
+}
+
+/**
+ * Links a key to an account directly in the Accounts DO (the full device
+ * flow is tested in link.spec.ts). Creates the account if needed.
+ */
+export async function linkKey(kp: Keypair | string, sub = freshSub(), email = `${sub}@example.com`): Promise<string> {
+  const key = typeof kp === "string" ? kp : kp.publicKey;
+  await runInDurableObject(accountsStub(), (_i, state) => {
+    const now = Date.now();
+    state.storage.sql.exec(
+      `INSERT OR IGNORE INTO users (sub, email, email_verified, name, picture, created_at, last_login)
+       VALUES (?, ?, 1, ?, NULL, ?, ?)`,
+      sub,
+      email,
+      "Test User",
+      now,
+      now,
+    );
+    state.storage.sql.exec(
+      "INSERT OR REPLACE INTO linked_keys (pubkey, sub, linked_at) VALUES (?, ?, ?)",
+      key,
+      sub,
+      now,
+    );
+  });
+  return sub;
 }
 
 export function fetchWorker(url: string, init?: RequestInit): Promise<Response> {
@@ -103,11 +140,18 @@ export class Peer {
   }
 }
 
+const autoLinked = new Set<string>();
+
 export interface ConnectOptions {
   name?: string | null;
   ip?: string;
   /** Put ?key= in the URL (default true). */
   keyInUrl?: boolean;
+  /**
+   * Custom names need a linked account. By default a key that asks for a
+   * custom name is linked to a fresh account first; `false` skips that.
+   */
+  link?: boolean;
 }
 
 /** Opens the control WebSocket and returns the peer plus the challenge nonce. */
@@ -118,6 +162,10 @@ export async function openControl(
   const q = new URLSearchParams();
   if (opts.keyInUrl !== false) q.set("key", kp.publicKey);
   if (opts.name) q.set("name", opts.name);
+  if (opts.name && opts.link !== false && !autoLinked.has(kp.publicKey)) {
+    autoLinked.add(kp.publicKey);
+    await linkKey(kp);
+  }
   const res = await fetchWorker(`https://tunnel.quaxar.xyz/v1/connect?${q}`, {
     headers: { upgrade: "websocket", "cf-connecting-ip": opts.ip ?? freshIp() },
   });

@@ -34,18 +34,46 @@
     // Stream timeouts from the spec (HTTP 30 s -> 504, ws_open 10 s -> 504).
     // Vars only so the tests can shorten them; keep the defaults in production.
     "HTTP_TIMEOUT_MS": "30000",
-    "WS_OPEN_TIMEOUT_MS": "10000"
+    "WS_OPEN_TIMEOUT_MS": "10000",
+    // Accounts dashboard (served by this Worker; "dashboard" is a reserved
+    // name, so no tunnel can take it). Google redirects to
+    // https://${DASHBOARD_HOST}/auth/callback.
+    "DASHBOARD_HOST": "dashboard.quaxar.xyz",
+    // OAuth client id of the Google Cloud project "Quaxar" (public value).
+    "GOOGLE_CLIENT_ID": "677843868561-b2mpab6qilt85jj6jj3kedsdsmpeph3f.apps.googleusercontent.com",
+    // Comma-separated. Admin = signed in with one of these emails AND
+    // Google says email_verified.
+    "ADMIN_EMAILS": "tpardhe@gmail.com"
+  },
+
+  // Set with `wrangler secret put` (never in this file). Without them the
+  // dashboard shows "Sign-in is not configured"; the relay keeps working.
+  "secrets": {
+    "required": ["GOOGLE_CLIENT_SECRET", "SESSION_SECRET"]
+  },
+
+  // Dashboard CSS/JS, logo and font. run_worker_first: every request goes
+  // to the Worker, which serves /assets/* only on the dashboard host, so a
+  // file name can never shadow a path on <name>.quaxar.xyz.
+  "assets": {
+    "directory": "./assets",
+    "binding": "ASSETS",
+    "run_worker_first": true
   },
 
   "durable_objects": {
     "bindings": [
       { "name": "REGISTRY", "class_name": "Registry" },
-      { "name": "TUNNEL", "class_name": "Tunnel" }
+      { "name": "TUNNEL", "class_name": "Tunnel" },
+      { "name": "ACCOUNTS", "class_name": "Accounts" }
     ]
   },
 
   // SQLite-backed Durable Objects: the only kind available on Workers Free.
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Registry", "Tunnel"] }],
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["Registry", "Tunnel"] },
+    { "tag": "v2", "new_sqlite_classes": ["Accounts"] }
+  ],
 
   "observability": {
     "enabled": true,

@@ -38,6 +38,7 @@ export const SECURITY_HEADERS: Readonly<Record<string, string>> = {
   "referrer-policy": "no-referrer",
   "access-control-allow-origin": "*",
   "cache-control": "no-store",
+  "access-control-expose-headers": "retry-after, x-quaxar-quota-limit, x-quaxar-quota-remaining",
 };
 
 /** Response headers from the node that are never passed to the client. */
@@ -78,7 +79,8 @@ export function buildResponseHeaders(pairs: readonly HeaderPair[]): Headers {
   const h = new Headers();
   for (const [name, value] of pairs) {
     const lower = name.toLowerCase();
-    if (DROPPED_RESPONSE_HEADERS.has(lower)) continue;
+    // x-quaxar-* (quota headers) are the relay's; a node cannot fake them.
+    if (DROPPED_RESPONSE_HEADERS.has(lower) || lower.startsWith("x-quaxar-")) continue;
     try {
       h.append(lower, value);
     } catch {
@@ -98,6 +100,34 @@ export function textResponse(
   const h = new Headers({ "content-type": "text/plain; charset=utf-8", ...extra });
   for (const [k, v] of Object.entries(SECURITY_HEADERS)) h.set(k, v);
   return new Response(body, { status, headers: h });
+}
+
+/** Reads at most `max` bytes. Returns null if the body is larger. */
+export async function readBounded(
+  body: ReadableStream<Uint8Array> | null,
+  max: number,
+): Promise<Uint8Array | null> {
+  if (body === null) return new Uint8Array(0);
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > max) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.byteLength;
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------- base64

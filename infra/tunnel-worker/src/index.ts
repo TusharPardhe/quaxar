@@ -2,8 +2,13 @@
 //   tunnel.<base>/            plain-text status
 //   tunnel.<base>/v1/connect  node control WebSocket -> Tunnel DO
 //   <name>.<base>/*           client HTTP / WebSocket -> Tunnel DO(name)
+//   tunnel.<base>/v1/link/*   device linking (start, poll, remove)
+//   DASHBOARD_HOST/*          accounts dashboard (src/dashboard.ts)
 // Everything else (apex, www, reserved and invalid names, deeper labels) is 404.
 
+import { TOKEN_RE, sha256Hex } from "./crypto";
+import { handleDashboard } from "./dashboard";
+import { handleLink } from "./link";
 import { checkName, parseBlocked } from "./names";
 import {
   FORWARDED_REQUEST_HEADERS,
@@ -12,11 +17,13 @@ import {
   SECURITY_HEADERS,
   isPublicKey,
   pickHeaders,
+  readBounded,
   textResponse,
 } from "./protocol";
 import { REGISTRY_INSTANCE, type ErrorCode } from "./registry";
-import { H_IP, H_KEY, H_METHOD, H_NAME, H_OP, H_PATH, H_REQUESTED } from "./tunnel";
+import { H_IP, H_KEY, H_METHOD, H_NAME, H_OP, H_PATH, H_REQUESTED, H_TOKEN } from "./tunnel";
 
+export { Accounts } from "./accounts";
 export { Registry } from "./registry";
 export { Tunnel } from "./tunnel";
 
@@ -45,34 +52,6 @@ function wsError(code: ErrorCode, message: string): Response {
   server.send(JSON.stringify({ type: "error", code, message }));
   server.close(1008, code);
   return new Response(null, { status: 101, webSocket: client });
-}
-
-/** Reads at most `max` bytes. Returns null if the body is larger. */
-async function readBounded(
-  body: ReadableStream<Uint8Array> | null,
-  max: number,
-): Promise<Uint8Array | null> {
-  if (body === null) return new Uint8Array(0);
-  const reader = body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > max) {
-      await reader.cancel();
-      return null;
-    }
-    chunks.push(value);
-  }
-  const out = new Uint8Array(total);
-  let off = 0;
-  for (const c of chunks) {
-    out.set(c, off);
-    off += c.byteLength;
-  }
-  return out;
 }
 
 async function handleConnect(request: Request, url: URL, env: Env): Promise<Response> {
@@ -117,11 +96,31 @@ async function handleConnect(request: Request, url: URL, env: Env): Promise<Resp
 function corsPreflight(): Response {
   const h = new Headers({
     "access-control-allow-methods": ALLOWED_METHODS,
-    "access-control-allow-headers": "content-type, accept",
+    "access-control-allow-headers": "content-type, accept, x-quaxar-token, authorization",
     "access-control-max-age": "86400",
   });
   for (const [k, v] of Object.entries(SECURITY_HEADERS)) h.set(k, v);
   return new Response(null, { status: 204, headers: h });
+}
+
+/**
+ * The client's API token: `x-quaxar-token`, or `Authorization: Bearer qx_...`.
+ * Returns undefined when there is none, null when one is present but malformed.
+ * Other Authorization schemes are ignored (and, like every header outside the
+ * allow-list, never forwarded).
+ */
+export function clientToken(h: Headers): string | null | undefined {
+  const x = h.get("x-quaxar-token");
+  if (x !== null) return TOKEN_RE.test(x.trim()) ? x.trim() : null;
+  const auth = h.get("authorization");
+  if (auth === null) return undefined;
+  const m = /^Bearer\s+(\S+)\s*$/i.exec(auth);
+  if (!m || !m[1]!.startsWith("qx_")) return undefined;
+  return TOKEN_RE.test(m[1]!) ? m[1]! : null;
+}
+
+function unauthorized(): Response {
+  return textResponse(401, "invalid or revoked API token\n", { "www-authenticate": 'Bearer realm="quaxar"' });
 }
 
 async function handleClient(request: Request, url: URL, name: string, env: Env): Promise<Response> {
@@ -133,6 +132,10 @@ async function handleClient(request: Request, url: URL, name: string, env: Env):
   const stub = env.TUNNEL.getByName(name);
   const path = url.pathname + url.search;
   const ip = clientIp(request);
+  const token = clientToken(request.headers);
+  if (token === null) return unauthorized();
+  // Only the hash crosses into the Durable Object; the token is never forwarded.
+  const tokenHash = token === undefined ? null : await sha256Hex(token);
 
   if (isWebSocketUpgrade(request)) {
     if (method !== "GET") return textResponse(405, "method not allowed\n", { allow: ALLOWED_METHODS });
@@ -143,6 +146,7 @@ async function handleClient(request: Request, url: URL, name: string, env: Env):
     headers.set(H_NAME, name);
     headers.set(H_IP, ip);
     headers.set(H_PATH, path);
+    if (tokenHash) headers.set(H_TOKEN, tokenHash);
     return stub.fetch("https://tunnel.internal/ws", { headers });
   }
 
@@ -159,6 +163,7 @@ async function handleClient(request: Request, url: URL, name: string, env: Env):
   headers.set(H_IP, ip);
   headers.set(H_METHOD, method);
   headers.set(H_PATH, path);
+  if (tokenHash) headers.set(H_TOKEN, tokenHash);
   return stub.fetch("https://tunnel.internal/http", { method: "POST", headers, body });
 }
 
@@ -170,8 +175,13 @@ export async function route(request: Request, env: Env): Promise<Response> {
   const label = host.slice(0, -suffix.length);
   if (label === "" || label.includes(".")) return textResponse(404, "not found\n");
 
+  if (host === env.DASHBOARD_HOST.toLowerCase()) return handleDashboard(request, url, env);
+
   if (label === "tunnel") {
     if (url.pathname === "/v1/connect") return handleConnect(request, url, env);
+    if (url.pathname.startsWith("/v1/link/")) {
+      return handleLink(request, url.pathname, env, clientIp(request));
+    }
     if (url.pathname === "/" && (request.method === "GET" || request.method === "HEAD")) {
       return textResponse(200, STATUS_TEXT.replaceAll("<base>", env.BASE_DOMAIN));
     }

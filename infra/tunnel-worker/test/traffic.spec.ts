@@ -175,17 +175,17 @@ describe("HTTP relay", () => {
     peer.ws.close();
   });
 
-  it("rate limits per client IP (20/s) with 429 and Retry-After", async () => {
+  it("rate limits anonymous clients per IP (10/s) with 429 and Retry-After", async () => {
     const { peer, base } = await liveNode();
     const stop = autoRespond(peer, (f) => ({ type: "response", id: f.id, status: 200, headers: [], body: "" }));
     const ip = freshIp();
     const results = await Promise.all(
-      Array.from({ length: 30 }, () => fetchWorker(`${base}/`, { headers: { "cf-connecting-ip": ip } })),
+      Array.from({ length: 20 }, () => fetchWorker(`${base}/`, { headers: { "cf-connecting-ip": ip } })),
     );
     const limited = results.filter((r) => r.status === 429);
     expect(limited.length).toBeGreaterThanOrEqual(10);
     expect(limited[0]!.headers.get("retry-after")).toBe("1");
-    expect(results.filter((r) => r.status === 200).length).toBeLessThanOrEqual(20);
+    expect(results.filter((r) => r.status === 200).length).toBeLessThanOrEqual(10);
     // Another IP still gets through.
     const other = await fetchWorker(`${base}/`, { headers: { "cf-connecting-ip": freshIp() } });
     expect(other.status).toBe(200);
@@ -196,10 +196,10 @@ describe("HTTP relay", () => {
   it("rate limits per name (50/s)", async () => {
     const { peer, base } = await liveNode();
     const stop = autoRespond(peer, (f) => ({ type: "response", id: f.id, status: 200, headers: [], body: "" }));
-    const ips = Array.from({ length: 5 }, () => freshIp());
+    const ips = Array.from({ length: 10 }, () => freshIp());
     const results = await Promise.all(
       Array.from({ length: 80 }, (_, i) =>
-        fetchWorker(`${base}/`, { headers: { "cf-connecting-ip": ips[i % 5]! } }),
+        fetchWorker(`${base}/`, { headers: { "cf-connecting-ip": ips[i % 10]! } }),
       ),
     );
     const ok = results.filter((r) => r.status === 200).length;

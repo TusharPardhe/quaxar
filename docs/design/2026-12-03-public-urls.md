@@ -162,7 +162,8 @@ Relay side:
 - Client requests: only `GET`, `POST`, `OPTIONS`; body over 1 MiB → 413;
   30 s timeout → 504; no tunnel → 502 with a plain message.
 - Per-name rate limit 50 requests/s and 200 concurrent WebSockets; per client
-  IP 20 requests/s per name. Over → 429.
+  IP 10 requests/s per name for anonymous traffic (20 before the accounts
+  addendum; see "API tokens and tiers"). Over → 429.
 - Responses: `Set-Cookie` removed; added
   `Content-Security-Policy: default-src 'none'; sandbox`,
   `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`,
@@ -182,3 +183,146 @@ Relay side:
   `ws_open` carries `sec-websocket-protocol`; the relay does not negotiate
   a subprotocol on the client's 101. At most 256 HTTP requests in flight
   per name (else 429).
+
+## Accounts, dashboard and API tokens (addendum, 2026-12-04)
+
+Random names stay free and need no account. **Custom names need a quaxar
+account**: a Google sign-in, linked to the node's public URL key. The same
+account gets a dashboard and API tokens with usage tiers (like Bithomp's
+`x-bithomp-token`).
+
+### Dashboard
+
+`https://dashboard.quaxar.xyz` is served by the Worker itself (the name is
+reserved, so no tunnel can take it). Pages: sign in, overview (linked nodes,
+their names and status), API tokens (create, name, revoke; the secret is shown
+once), usage (requests per day per token for the last 30 days), plan (current
+tier, "request an upgrade" form with a reason), link-a-node approval page, and
+an admin page (only for emails in `ADMIN_EMAILS`) listing upgrade requests
+with approve/deny and a way to suspend an account.
+
+### Google sign-in
+
+OpenID Connect authorization code flow with PKCE (S256), `state` and `nonce`,
+scopes `openid email profile`, redirect URI
+`https://dashboard.quaxar.xyz/auth/callback`. The Worker exchanges the code at
+Google's token endpoint and verifies the ID token signature against Google's
+JWKS (RS256, cached by `kid`), `iss` (`https://accounts.google.com` or
+`accounts.google.com`), `aud` = client id, `exp`, `nonce`, and
+`email_verified = true`. The account key is the Google `sub`, not the email.
+`GOOGLE_CLIENT_ID` is a var; `GOOGLE_CLIENT_SECRET` and `SESSION_SECRET` are
+Worker secrets.
+
+Sessions: random 32-byte id, only its SHA-256 stored, 30-day expiry, cookie
+`__Host-qx_session` (`Secure; HttpOnly; SameSite=Lax; Path=/`, no `Domain`,
+so sibling `<name>.quaxar.xyz` hosts can neither read nor set it). Every
+state-changing request is a POST with a CSRF token bound to the session and
+a same-origin `Origin` check. Pages send `Content-Security-Policy` with
+`default-src 'self'`, no inline script, `frame-ancestors 'none'`. Sign-out
+deletes the session row.
+
+### Linking a node (device flow, used by the CLI)
+
+1. `quaxar public-url login` calls the admin-only `public_url` RPC with
+   `{"action":"login"}`. The node posts to
+   `https://tunnel.quaxar.xyz/v1/link/start`
+   `{"public_key":"<b64url>","timestamp":<unix s>,"signature":"<b64url>"}`,
+   signed over `quaxar-link-v1:<public_key>:<timestamp>` (timestamp within
+   300 s of the relay clock).
+2. The relay answers `{"link_code":"<secret, 32 bytes b64url>","user_code":"ABCD-EFGH","url":"https://dashboard.quaxar.xyz/link?code=ABCD-EFGH","expires_in":600,"interval":5}`.
+   `user_code` uses `BCDFGHJKLMNPQRSTVWXZ` (no vowels, no 0/O/1/I).
+3. The CLI prints the URL and the code. The user opens it, signs in with
+   Google, sees the node's key fingerprint (first 8 characters of the public
+   key) and the code, and presses Approve (POST with CSRF).
+4. The node polls `POST /v1/link/poll {"link_code":"..."}` every `interval`
+   s: `{"status":"pending"}`, `{"status":"linked","email":"a***@gmail.com"}`
+   (masked), `{"status":"expired"}` or `{"status":"denied"}`. The RPC action
+   `login_status` returns the latest state; the CLI polls it.
+5. `public_url {"action":"logout"}` posts a signed
+   `/v1/link/remove` (same signature scheme, message
+   `quaxar-unlink-v1:<public_key>:<timestamp>`) and the dashboard can also
+   unlink a node.
+
+Limits: a link code is single-use and expires after 10 minutes; at most 5
+wrong user codes per session per hour; at most 10 link starts per IP per
+hour; at most 10 linked keys per account (more on request).
+
+Relay details (implementation, 2026-12-04):
+- Errors from `/v1/link/*` are `{"error":"<code>","message":"..."}` with
+  HTTP 400 `bad_request` or `stale_timestamp`, 401 `bad_signature`, 409
+  `replayed`, 413 `bad_request` (body over 4 KiB), 429 `rate_limited`.
+  Success bodies are exactly as above; `/v1/link/remove` answers
+  `{"status":"unlinked"}` or `{"status":"not_linked"}`.
+- A signed `start` or `remove` body is accepted once (its signature is
+  remembered for 10 minutes); Ed25519 is deterministic, so a retry needs a
+  new timestamp.
+- After `linked` or `denied`, `poll` keeps returning that status until the
+  code expires (then `expired`), so a lost poll answer can be retried.
+- Viewing `/link?code=` with an unknown code counts as a wrong code, so
+  the page is not a guessing oracle. Wrong codes are also limited to 10 per
+  account per hour.
+- Approving a key that was linked to another account moves it; its custom
+  name is detached from the old account and its live tunnel is dropped.
+- Unlinking a key (CLI `logout`, dashboard, or account deletion) detaches
+  its custom name from the account and drops the live tunnel. The name stays
+  with the key (first come first served, 30-day expiry), but the next hello
+  for it needs a linked account again (`login_required`), also when the node
+  asks for `"name": null`.
+
+### Custom names
+
+A hello asking for a custom name from a key that is not linked to an active
+account gets `{"type":"error","code":"login_required","message":"custom names need a quaxar account: run quaxar public-url login"}`
+and close 1008. `login_required` is terminal for the node client (it stops
+and reports it, like `name_taken`). Random names are unchanged. An account can
+hold at most 3 custom names on the free plan (`name_limit` error code beyond
+that). Suspending an account takes its custom names offline (404) until
+unsuspended; the names stay reserved for it.
+
+Relay details (implementation): `name_limit` is
+`{"type":"error","code":"name_limit","message":"an account can hold at most 3 custom names on the free plan"}`
+and close 1008. A hello for a custom name of a suspended account gets
+`login_required` with the message `this quaxar account is suspended`;
+suspending also sends that frame to the live node and closes it (1008).
+Names held before this addendum count as random.
+
+### API tokens and tiers
+
+Clients may send `x-quaxar-token: <token>` (or `Authorization: Bearer
+<token>`) on requests to any `<name>.quaxar.xyz`. The relay consumes the
+header and never forwards it to the node. Tokens are `qx_` + 32 random bytes
+base64url, stored as SHA-256 only, scoped to the account, revocable.
+
+| Tier | Requests/s per token | Requests/day per token | Price |
+|---|---|---|---|
+| anonymous (no token) | 10 per client IP per name | none (subject to name limits) | free |
+| free (signed in) | 20 | 50,000 | free |
+| standard | 50 | 1,000,000 | on request |
+| pro | 200 | 10,000,000 | on request |
+
+An invalid or revoked token gets 401; an over-quota token 429 with
+`Retry-After` and `x-quaxar-quota-*` headers. Upgrades are requests that an
+admin approves on the admin page; there is no payment integration.
+Per-name limits from the earlier section still apply on top.
+
+Relay details (implementation):
+- Headers: `x-quaxar-quota-limit` (requests/day of the tier) and
+  `x-quaxar-quota-remaining` on every token response and on its 429s.
+  A daily-quota 429 has `Retry-After` = seconds to 00:00 UTC; a per-second
+  429 has `Retry-After: 1`. The node cannot set `x-quaxar-*` response headers.
+- `Authorization` is only read as a token when it is `Bearer qx_...`; other
+  schemes are ignored (and never forwarded). A malformed token is a 401.
+  A token of a suspended account is a 401. If the token check itself is
+  unavailable the relay answers 503 (fail closed).
+- The per-second limit is enforced per token per name (in that name's
+  `Tunnel` object), and the per-name 50 requests/s still caps it, so Pro's
+  200/s only applies across several names.
+- Each `Tunnel` caches a token lookup for 60 s and counts token requests in
+  memory, flushing aggregated counts to the `Accounts` object at most once a
+  minute. Daily quotas use the flushed total plus the local count, so they
+  are approximate: traffic spread over many names can exceed a quota by up
+  to about a minute of requests, and counts not yet flushed are lost if the
+  object is restarted. Revocations, suspensions and tier changes take effect
+  within 60 s.
+- A token lookup that is not cached is charged to the client IP's anonymous
+  bucket (10/s), so random tokens cannot flood `Accounts`.

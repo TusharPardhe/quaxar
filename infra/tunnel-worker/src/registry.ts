@@ -4,6 +4,7 @@
 
 import { DurableObject } from "cloudflare:workers";
 import { checkName, parseBlocked, randomName } from "./names";
+import { MAX_CUSTOM_NAMES } from "./tiers";
 
 export const REGISTRY_INSTANCE = "registry";
 
@@ -25,7 +26,12 @@ export type ErrorCode =
   | "name_reserved"
   | "bad_signature"
   | "rate_limited"
-  | "version";
+  | "version"
+  | "login_required"
+  | "name_limit";
+
+export const LOGIN_REQUIRED_MESSAGE =
+  "custom names need a quaxar account: run quaxar public-url login";
 
 export type CandidateResult = { ok: true; name: string } | { ok: false; code: ErrorCode; message: string };
 
@@ -42,9 +48,18 @@ export interface ClaimRequest {
   target: string;
   /** Source IP of the node connection ("" if unknown). */
   ip: string;
+  /** Account the key is linked to (looked up by the Tunnel DO), or null. */
+  account?: { sub: string; suspended: boolean } | null;
 }
 
-type NameRow = { name: string; pubkey: string; last_seen: number };
+type NameRow = { name: string; pubkey: string; last_seen: number; custom: number; account: string | null };
+
+export interface KeyName {
+  key: string;
+  name: string;
+  custom: boolean;
+  lastSeen: number;
+}
 
 export class Registry extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
@@ -72,6 +87,19 @@ export class Registry extends DurableObject<Env> {
           PRIMARY KEY (ip, pubkey)
         );
       `);
+      // Accounts addendum: custom names belong to an account. Rows from
+      // before the addendum count as random (custom = 0).
+      const cols = new Set(
+        this.ctx.storage.sql
+          .exec<{ name: string }>("SELECT name FROM pragma_table_info('names')")
+          .toArray()
+          .map((r) => r.name),
+      );
+      if (!cols.has("custom")) {
+        this.ctx.storage.sql.exec("ALTER TABLE names ADD COLUMN custom INTEGER NOT NULL DEFAULT 0");
+      }
+      if (!cols.has("account")) this.ctx.storage.sql.exec("ALTER TABLE names ADD COLUMN account TEXT");
+      this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS names_account ON names(account)");
     });
   }
 
@@ -86,7 +114,7 @@ export class Registry extends DurableObject<Env> {
   private rowByName(name: string): NameRow | null {
     return (
       this.sql
-        .exec<NameRow>("SELECT name, pubkey, last_seen FROM names WHERE name = ?", name)
+        .exec<NameRow>("SELECT name, pubkey, last_seen, custom, account FROM names WHERE name = ?", name)
         .toArray()[0] ?? null
     );
   }
@@ -94,7 +122,10 @@ export class Registry extends DurableObject<Env> {
   private rowByKey(key: string): NameRow | null {
     return (
       this.sql
-        .exec<NameRow>("SELECT name, pubkey, last_seen FROM names WHERE pubkey = ?", key)
+        .exec<NameRow>(
+          "SELECT name, pubkey, last_seen, custom, account FROM names WHERE pubkey = ?",
+          key,
+        )
         .toArray()[0] ?? null
     );
   }
@@ -185,8 +216,41 @@ export class Registry extends DurableObject<Env> {
     }
 
     const existing = this.rowByKey(key);
+    // A custom name is one the hello asked for, or one this key already holds
+    // as custom and gets back with `"name": null`. Custom names need a linked,
+    // active account and count against its limit; random names do not.
+    const custom = requested !== null || (existing !== null && existing.name === name && existing.custom === 1);
+    let account: string | null = null;
+    if (custom) {
+      const acc = req.account ?? null;
+      if (acc === null) return { ok: false, code: "login_required", message: LOGIN_REQUIRED_MESSAGE };
+      if (acc.suspended) {
+        return { ok: false, code: "login_required", message: "this quaxar account is suspended" };
+      }
+      const held = this.sql
+        .exec<{ n: number }>(
+          "SELECT COUNT(*) AS n FROM names WHERE account = ? AND custom = 1 AND pubkey != ?",
+          acc.sub,
+          key,
+        )
+        .one().n;
+      if (held >= MAX_CUSTOM_NAMES) {
+        return {
+          ok: false,
+          code: "name_limit",
+          message: `an account can hold at most ${MAX_CUSTOM_NAMES} custom names on the free plan`,
+        };
+      }
+      account = acc.sub;
+    }
     if (existing && existing.name === name) {
-      this.sql.exec("UPDATE names SET last_seen = ? WHERE name = ?", now, name);
+      this.sql.exec(
+        "UPDATE names SET last_seen = ?, custom = ?, account = ? WHERE name = ?",
+        now,
+        custom ? 1 : 0,
+        account,
+        name,
+      );
       this.sql.exec("DELETE FROM pending WHERE pubkey = ?", key);
       await this.ensureAlarm();
       return { ok: true, name, released: null };
@@ -233,11 +297,13 @@ export class Registry extends DurableObject<Env> {
       this.sql.exec("DELETE FROM names WHERE pubkey = ?", key);
     }
     this.sql.exec(
-      "INSERT INTO names (name, pubkey, created_at, last_seen) VALUES (?, ?, ?, ?)",
+      "INSERT INTO names (name, pubkey, created_at, last_seen, custom, account) VALUES (?, ?, ?, ?, ?, ?)",
       name,
       key,
       now,
       now,
+      custom ? 1 : 0,
+      account,
     );
     this.sql.exec("DELETE FROM pending WHERE pubkey = ? OR name = ?", key, name);
     await this.ensureAlarm();
@@ -261,9 +327,54 @@ export class Registry extends DurableObject<Env> {
   }
 
   /** Owner of a name (expired owners included), for admin and tests. */
-  async ownerOf(name: string): Promise<{ key: string; lastSeen: number } | null> {
+  async ownerOf(
+    name: string,
+  ): Promise<{ key: string; lastSeen: number; custom: boolean; account: string | null } | null> {
     const row = this.rowByName(name);
-    return row ? { key: row.pubkey, lastSeen: row.last_seen } : null;
+    return row
+      ? { key: row.pubkey, lastSeen: row.last_seen, custom: row.custom === 1, account: row.account }
+      : null;
+  }
+
+  /** Names held by these keys (dashboard overview). */
+  async namesForKeys(keys: string[]): Promise<KeyName[]> {
+    const out: KeyName[] = [];
+    for (const key of keys.slice(0, 100)) {
+      const r = this.rowByKey(key);
+      if (r) out.push({ key, name: r.name, custom: r.custom === 1, lastSeen: r.last_seen });
+    }
+    return out;
+  }
+
+  /**
+   * The key was unlinked or moved to another account: its custom name no
+   * longer counts for (or belongs to) the old account. The name stays with
+   * the key, but the next hello needs a linked account again. Returns the
+   * custom name, if any, so the caller can drop the live tunnel.
+   */
+  async detachKey(key: string): Promise<string | null> {
+    const r = this.rowByKey(key);
+    if (!r || r.custom !== 1) return null;
+    this.sql.exec("UPDATE names SET account = NULL WHERE pubkey = ?", key);
+    return r.name;
+  }
+
+  /** Custom names that belong to an account (for suspension). */
+  async customNamesOf(sub: string): Promise<{ name: string; key: string }[]> {
+    return this.sql
+      .exec<{ name: string; pubkey: string }>(
+        "SELECT name, pubkey FROM names WHERE account = ? AND custom = 1",
+        sub,
+      )
+      .toArray()
+      .map((r) => ({ name: r.name, key: r.pubkey }));
+  }
+
+  /** Account deletion: frees every custom name of the account. */
+  async releaseAccount(sub: string): Promise<{ name: string; key: string }[]> {
+    const rows = await this.customNamesOf(sub);
+    this.sql.exec("DELETE FROM names WHERE account = ? AND custom = 1", sub);
+    return rows;
   }
 
   private async ensureAlarm(): Promise<void> {

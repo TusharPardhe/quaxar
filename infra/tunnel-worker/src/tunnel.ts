@@ -33,7 +33,9 @@ import {
   verifyHello,
   type ResponseFrame,
 } from "./protocol";
+import { ACCOUNTS_INSTANCE, type TokenCheck } from "./accounts";
 import { REGISTRY_INSTANCE, type ErrorCode } from "./registry";
+import { TIER_LIMITS, secondsToUtcMidnight, utcDay, type Tier } from "./tiers";
 
 /** Internal headers set by the Worker on requests to this object. */
 export const H_OP = "x-quaxar-op";
@@ -43,9 +45,16 @@ export const H_KEY = "x-quaxar-key";
 export const H_REQUESTED = "x-quaxar-requested";
 export const H_METHOD = "x-quaxar-method";
 export const H_PATH = "x-quaxar-path";
+/** SHA-256 (hex) of the client's API token, set by the Worker. */
+export const H_TOKEN = "x-quaxar-token-hash";
 
 export const NAME_RPS = 50;
-export const IP_RPS = 20;
+/** Anonymous requests per client IP per name (tier table: 10/s). */
+export const IP_RPS = 10;
+/** Token lookups are cached this long; usage is flushed at most this often. */
+export const TOKEN_CACHE_MS = 60_000;
+export const USAGE_FLUSH_MS = 60_000;
+const MAX_TOKEN_ENTRIES = 10_000;
 export const MAX_CLIENT_WEBSOCKETS = 200;
 /** In-flight HTTP requests per name (the node caps streams at 256). */
 export const MAX_PENDING_HTTP = 256;
@@ -87,7 +96,7 @@ interface Waiter<T> {
 class TokenBucket {
   private tokens: number;
   private last: number;
-  constructor(private readonly rate: number) {
+  constructor(readonly rate: number) {
     this.tokens = rate;
     this.last = Date.now();
   }
@@ -101,6 +110,30 @@ class TokenBucket {
   idle(now: number): boolean {
     return now - this.last > 2000;
   }
+}
+
+interface TokenEntry {
+  fetchedAt: number;
+  info: { id: string; tier: Tier } | null;
+  /** UTC day the counts below are for. */
+  day: string;
+  /** Requests today according to Accounts when fetched. */
+  base: number;
+  /** Requests counted here since the fetch (flushed or not). */
+  local: number;
+  bucket: TokenBucket | null;
+}
+
+interface Quota {
+  limit: number;
+  remaining: number;
+}
+
+function quotaHeaders(q: Quota): Record<string, string> {
+  return {
+    "x-quaxar-quota-limit": String(q.limit),
+    "x-quaxar-quota-remaining": String(Math.max(0, q.remaining)),
+  };
 }
 
 function utf8Length(s: string): number {
@@ -119,6 +152,13 @@ export class Tunnel extends DurableObject<Env> {
   private readonly pendingWs = new Map<number, Waiter<WsOpenResult>>();
   private nameBucket = new TokenBucket(NAME_RPS);
   private readonly ipBuckets = new Map<string, TokenBucket>();
+  private readonly tokens = new Map<string, TokenEntry>();
+  /** In-flight Accounts lookups, so a burst with one new token costs one lookup. */
+  private readonly tokenLookups = new Map<string, Promise<TokenEntry | "error">>();
+  /** Unflushed request counts, keyed `<token id>|<day>`. */
+  private readonly unflushed = new Map<string, number>();
+  private lastFlush = Date.now();
+  private suspended: boolean | null = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -248,12 +288,22 @@ export class Tunnel extends DurableObject<Env> {
     const name = await this.myName();
     if (name === null) return this.fail(ws, att, "name_invalid", "no name");
 
+    let account: { sub: string; suspended: boolean } | null = null;
+    try {
+      account = await this.env.ACCOUNTS.getByName(ACCOUNTS_INSTANCE).accountForKey(key);
+    } catch (e) {
+      // Fail closed: without the account a custom name gets login_required.
+      log("account_lookup_failed", { name, error: String(e) });
+    }
     const registry = this.env.REGISTRY.getByName(REGISTRY_INSTANCE);
-    const res = await registry.claim({ key, requested, target: name, ip: att.ip });
+    const res = await registry.claim({ key, requested, target: name, ip: att.ip, account });
     // The socket may have closed or timed out while we awaited.
     const now = ws.deserializeAttachment() as ControlAttachment | null;
     if (!now || now.state !== "verifying") return;
     if (!res.ok) return this.fail(ws, att, res.code, res.message);
+    // The Registry only grants a custom name to an active account, so a
+    // successful claim means the name is not (or no longer) suspended.
+    if (await this.isSuspended()) await this.setSuspended(false);
 
     // Replace any older node connection (same key after a network change).
     for (const c of this.controlSockets()) {
@@ -302,6 +352,35 @@ export class Tunnel extends DurableObject<Env> {
     if ((await this.ctx.storage.get<string>("owner")) === key) await this.ctx.storage.delete("owner");
   }
 
+  /**
+   * RPC from the dashboard: the owner account was suspended (or restored).
+   * A suspended name answers 404 and its node is disconnected; the name
+   * stays registered.
+   */
+  async setSuspended(suspended: boolean): Promise<void> {
+    this.suspended = suspended;
+    if (suspended) {
+      await this.ctx.storage.put("suspended", true);
+      for (const c of this.controlSockets()) {
+        if (c.att.state !== "closed") {
+          this.fail(c.ws, c.att, "login_required", "this quaxar account is suspended");
+          if (c.att.key !== null) this.nodeGone();
+        }
+      }
+    } else {
+      await this.ctx.storage.delete("suspended");
+    }
+  }
+
+  /** RPC for the dashboard overview. */
+  async status(): Promise<{ online: boolean }> {
+    return { online: this.node() !== null };
+  }
+
+  private async isSuspended(): Promise<boolean> {
+    if (this.suspended === null) this.suspended = (await this.ctx.storage.get<boolean>("suspended")) === true;
+    return this.suspended;
+  }
   /** Fails every stream of the node connection that just went away. */
   private nodeGone(): void {
     for (const w of this.pendingHttp.values()) w.resolve(null);
@@ -513,6 +592,7 @@ export class Tunnel extends DurableObject<Env> {
         next = Math.min(next, c.att.deadline);
       }
     }
+    if (this.unflushed.size > 0) next = Math.min(next, this.lastFlush + USAGE_FLUSH_MS);
     if (this.node()) {
       const ping = this.pingIntervalMs();
       if (ping > 0) next = Math.min(next, now + ping);
@@ -525,6 +605,7 @@ export class Tunnel extends DurableObject<Env> {
 
   override async alarm(): Promise<void> {
     const now = Date.now();
+    if (this.unflushed.size > 0 && now - this.lastFlush >= USAGE_FLUSH_MS) await this.flushUsage();
     for (const c of this.controlSockets()) {
       if ((c.att.state === "pending" || c.att.state === "verifying") && c.att.deadline <= now) {
         this.closeControl(c.ws, c.att, 1008, "hello timeout");
@@ -545,8 +626,7 @@ export class Tunnel extends DurableObject<Env> {
 
   // ------------------------------------------------------ client traffic
 
-  private rateLimited(ip: string): Response | null {
-    const now = Date.now();
+  private ipBucket(ip: string, now: number): TokenBucket {
     let b = this.ipBuckets.get(ip);
     if (!b) {
       if (this.ipBuckets.size >= MAX_IP_BUCKETS) {
@@ -556,11 +636,127 @@ export class Tunnel extends DurableObject<Env> {
       b = new TokenBucket(IP_RPS);
       this.ipBuckets.set(ip, b);
     }
-    // Check the IP first so one noisy client does not drain the name's budget.
-    if (!b.take(now) || !this.nameBucket.take(now)) {
-      return textResponse(429, "too many requests\n", { "retry-after": "1" });
+    return b;
+  }
+
+  /** Ages every cached token lookup past the cache TTL (tests, and ops via RPC). */
+  async expireTokenCache(): Promise<void> {
+    for (const e of this.tokens.values()) e.fetchedAt = 0;
+  }
+
+  /** Sends aggregated token usage to Accounts (at most once a minute). */
+  async flushUsage(): Promise<void> {
+    if (this.unflushed.size === 0) return;
+    const rows: { id: string; day: string; n: number }[] = [];
+    for (const [k, n] of this.unflushed) {
+      const bar = k.lastIndexOf("|");
+      rows.push({ id: k.slice(0, bar), day: k.slice(bar + 1), n });
     }
-    return null;
+    this.unflushed.clear();
+    this.lastFlush = Date.now();
+    try {
+      await this.env.ACCOUNTS.getByName(ACCOUNTS_INSTANCE).addUsage(rows);
+    } catch (e) {
+      // Put the counts back; the next flush retries.
+      for (const r of rows) {
+        const k = `${r.id}|${r.day}`;
+        this.unflushed.set(k, (this.unflushed.get(k) ?? 0) + r.n);
+      }
+      log("usage_flush_failed", { name: this.name, error: String(e) });
+    }
+  }
+
+  private async lookupToken(hash: string, now: number): Promise<TokenEntry | "error"> {
+    const cached = this.tokens.get(hash);
+    let check: TokenCheck;
+    try {
+      check = await this.env.ACCOUNTS.getByName(ACCOUNTS_INSTANCE).checkToken(hash);
+    } catch (e) {
+      log("token_lookup_failed", { name: this.name, error: String(e) });
+      return "error";
+    }
+    if (this.tokens.size >= MAX_TOKEN_ENTRIES) {
+      for (const [k, v] of this.tokens) if (now - v.fetchedAt >= TOKEN_CACHE_MS) this.tokens.delete(k);
+      if (this.tokens.size >= MAX_TOKEN_ENTRIES) this.tokens.clear();
+    }
+    const day = check.ok ? check.day : utcDay(now);
+    const pending = check.ok ? (this.unflushed.get(`${check.id}|${day}`) ?? 0) : 0;
+    const entry: TokenEntry = {
+      fetchedAt: now,
+      info: check.ok ? { id: check.id, tier: check.tier } : null,
+      day,
+      base: check.ok ? check.usedToday : 0,
+      local: pending,
+      bucket: cached?.bucket ?? null,
+    };
+    this.tokens.set(hash, entry);
+    return entry;
+  }
+
+  /**
+   * Rate limits and quotas for one client request. Anonymous: per client IP
+   * and per name. With a token: the token's tier (per second here, per day
+   * from the flushed totals plus the local count) and per name.
+   */
+  private async admit(request: Request, ip: string): Promise<Response | { quota: Quota | null }> {
+    const now = Date.now();
+    const hash = request.headers.get(H_TOKEN);
+    if (!hash) {
+      // Check the IP first so one noisy client does not drain the name's budget.
+      if (!this.ipBucket(ip, now).take(now) || !this.nameBucket.take(now)) {
+        return textResponse(429, "too many requests\n", { "retry-after": "1" });
+      }
+      return { quota: null };
+    }
+    const cached = this.tokens.get(hash);
+    let entry: TokenEntry | "error";
+    if (cached && now - cached.fetchedAt < TOKEN_CACHE_MS) {
+      entry = cached;
+    } else {
+      let lookup = this.tokenLookups.get(hash);
+      if (!lookup) {
+        // A lookup costs an Accounts request: charge it to the client IP so
+        // random tokens cannot flood Accounts.
+        if (!this.ipBucket(ip, now).take(now)) {
+          return textResponse(429, "too many requests\n", { "retry-after": "1" });
+        }
+        lookup = this.lookupToken(hash, now).finally(() => this.tokenLookups.delete(hash));
+        this.tokenLookups.set(hash, lookup);
+      }
+      entry = await lookup;
+    }
+    if (entry === "error") return textResponse(503, "token check unavailable, try again\n", { "retry-after": "5" });
+    if (entry.info === null) {
+      return textResponse(401, "invalid or revoked API token\n", { "www-authenticate": 'Bearer realm="quaxar"' });
+    }
+    const today = utcDay(now);
+    if (entry.day !== today) {
+      entry.day = today;
+      entry.base = 0;
+      entry.local = 0;
+    }
+    const limits = TIER_LIMITS[entry.info.tier];
+    const used = entry.base + entry.local;
+    if (used >= limits.perDay) {
+      return textResponse(429, "daily request quota exceeded\n", {
+        "retry-after": String(secondsToUtcMidnight(now)),
+        ...quotaHeaders({ limit: limits.perDay, remaining: 0 }),
+      });
+    }
+    if (entry.bucket === null || entry.bucket.rate !== limits.rps) entry.bucket = new TokenBucket(limits.rps);
+    if (!entry.bucket.take(now) || !this.nameBucket.take(now)) {
+      return textResponse(429, "too many requests\n", {
+        "retry-after": "1",
+        ...quotaHeaders({ limit: limits.perDay, remaining: limits.perDay - used }),
+      });
+    }
+    entry.local++;
+    const key = `${entry.info.id}|${today}`;
+    const first = this.unflushed.size === 0;
+    this.unflushed.set(key, (this.unflushed.get(key) ?? 0) + 1);
+    if (now - this.lastFlush >= USAGE_FLUSH_MS) this.ctx.waitUntil(this.flushUsage());
+    else if (first) await this.scheduleAlarm();
+    return { quota: { limit: limits.perDay, remaining: limits.perDay - used - 1 } };
   }
 
   private newStreamId(): number {
@@ -575,11 +771,12 @@ export class Tunnel extends DurableObject<Env> {
   }
 
   private async relayHttp(request: Request): Promise<Response> {
+    if (await this.isSuspended()) return textResponse(404, "not found\n");
     const node = this.node();
     if (!node) return textResponse(502, "this node is offline\n");
     const ip = request.headers.get(H_IP) ?? "0.0.0.0";
-    const limited = this.rateLimited(ip);
-    if (limited) return limited;
+    const gate = await this.admit(request, ip);
+    if (gate instanceof Response) return gate;
     if (this.pendingHttp.size >= MAX_PENDING_HTTP) {
       return textResponse(429, "too many requests in flight\n", { "retry-after": "1" });
     }
@@ -616,18 +813,18 @@ export class Tunnel extends DurableObject<Env> {
     if (r === null) return textResponse(502, "this node is offline\n");
     if (r.status < 200) return textResponse(502, "invalid response from the node\n");
     const nullBody = r.status === 204 || r.status === 205 || r.status === 304;
-    return new Response(nullBody ? null : r.body, {
-      status: r.status,
-      headers: buildResponseHeaders(r.headers),
-    });
+    const headers = buildResponseHeaders(r.headers);
+    if (gate.quota) for (const [k, v] of Object.entries(quotaHeaders(gate.quota))) headers.set(k, v);
+    return new Response(nullBody ? null : r.body, { status: r.status, headers });
   }
 
   private async relayWebSocket(request: Request): Promise<Response> {
+    if (await this.isSuspended()) return textResponse(404, "not found\n");
     const node = this.node();
     if (!node) return textResponse(502, "this node is offline\n");
     const ip = request.headers.get(H_IP) ?? "0.0.0.0";
-    const limited = this.rateLimited(ip);
-    if (limited) return limited;
+    const gate = await this.admit(request, ip);
+    if (gate instanceof Response) return gate;
     if (this.ctx.getWebSockets("client").length >= MAX_CLIENT_WEBSOCKETS) {
       return textResponse(429, "too many WebSocket connections\n", { "retry-after": "10" });
     }

@@ -16,10 +16,23 @@ Parts:
 - `src/tunnel.ts`: `Tunnel` Durable Object (one per name). Challenge and
   Ed25519 hello check, the node socket and the client WebSockets (Hibernation
   API), request/response relay, rate limits, response header policy.
-- `src/names.ts`, `src/words.ts`, `src/protocol.ts`: name rules, word lists,
-  frame validation and helpers.
+- `src/accounts.ts`: `Accounts` Durable Object (one instance). Users (Google
+  `sub`), sessions and API tokens (SHA-256 hashes only), linked node keys,
+  link codes, usage counters, upgrade requests.
+- `src/dashboard.ts`: `dashboard.quaxar.xyz` (sign-in, overview, tokens,
+  usage, plan, link approval, admin, privacy, terms). `src/html.ts`: the
+  escaping template and page layout. `src/oidc.ts`: Google OpenID Connect
+  (PKCE, signed state cookie, JWKS, ID token checks).
+- `src/link.ts`: `/v1/link/start|poll|remove` on `tunnel.quaxar.xyz`.
+- `src/tiers.ts`: token tiers and account limits.
+- `src/names.ts`, `src/words.ts`, `src/protocol.ts`, `src/crypto.ts`: name
+  rules, word lists, frame validation, WebCrypto helpers.
+- `assets/`: dashboard CSS and JS, the logo (`logo-120.png` for the Google
+  consent screen, `logo-512.png`), and the Departure Mono font (SIL Open
+  Font License, copied from the quaxar.xyz site). Served by the Workers
+  static assets binding, only under `dashboard.quaxar.xyz/assets/`.
 
-No KV or D1: both Durable Objects use their built-in SQLite storage.
+No KV or D1: all three Durable Objects use their built-in SQLite storage.
 
 ## Develop and test
 
@@ -36,12 +49,13 @@ After changing `wrangler.jsonc`, run `npm run types` to regenerate
 
 ## Deploy
 
-1. DNS in the `quaxar.xyz` zone (both **proxied**, orange cloud):
+1. DNS in the `quaxar.xyz` zone (all **proxied**, orange cloud):
 
-   | Type | Name     | Content | Proxy   |
-   |------|----------|---------|---------|
-   | AAAA | `*`      | `100::` | proxied |
-   | AAAA | `tunnel` | `100::` | proxied |
+   | Type | Name        | Content | Proxy   |
+   |------|-------------|---------|---------|
+   | AAAA | `*`         | `100::` | proxied |
+   | AAAA | `tunnel`    | `100::` | proxied |
+   | AAAA | `dashboard` | `100::` | proxied |
 
    `100::` is a discard address; the records only exist so Cloudflare
    answers for the hostnames and runs the Worker route. Universal SSL
@@ -49,11 +63,79 @@ After changing `wrangler.jsonc`, run `npm run types` to regenerate
    relay uses. The apex is not on the route (`*.quaxar.xyz/*`), so it can
    host a normal site.
 
-2. `npx wrangler deploy`. This creates the Worker `quaxar-tunnel`, the route
-   and the two SQLite-backed Durable Object classes (migration `v1`).
+2. Secrets (once; never put them in `wrangler.jsonc` or the shell history):
 
-3. Recommended: a WAF rate limiting rule on `tunnel.quaxar.xyz/v1/connect`
-   (the free plan includes one rule), e.g. 10 requests per 10 s per IP.
+   ```sh
+   # Google OAuth client secret of the "Quaxar dashboard" client. It was
+   # saved to this file (mode 0600) when the client was created:
+   npx wrangler secret put GOOGLE_CLIENT_SECRET < ~/.config/quaxar/google_client_secret
+   # 48 random bytes for session CSRF tokens and the signed sign-in cookie:
+   openssl rand -base64 48 | tr -d '\n' | npx wrangler secret put SESSION_SECRET
+   ```
+
+   Then delete `~/.config/quaxar/google_client_secret` (or keep it in a
+   password manager). Without both secrets the dashboard shows "Sign-in is
+   not configured" and custom names cannot be linked; the relay and random
+   names keep working. Rotating `SESSION_SECRET` invalidates CSRF tokens of
+   open pages and pending sign-ins, not sessions.
+
+   Vars in `wrangler.jsonc`: `GOOGLE_CLIENT_ID` (public), `DASHBOARD_HOST`
+   (`dashboard.quaxar.xyz`), `ADMIN_EMAILS` (`tpardhe@gmail.com`).
+
+3. `npx wrangler deploy`. This creates the Worker `quaxar-tunnel`, the route
+   and the SQLite-backed Durable Object classes (migrations `v1`: Registry
+   and Tunnel, `v2`: Accounts), and uploads `assets/`.
+
+4. Recommended: a WAF rate limiting rule on `tunnel.quaxar.xyz/v1/*`
+   (the free plan includes one rule), e.g. 20 requests per 10 s per IP. It
+   covers connects and the link endpoints.
+
+5. Publish the Google app (checklist below) once `/privacy` and `/terms`
+   answer on the live dashboard.
+
+## Google OAuth app
+
+Status: created on 2026-12-03 with `tpardhe@gmail.com`: project **Quaxar**
+(`quaxar-516618`), branding, data access scopes and the web client
+**Quaxar dashboard** (client id in `wrangler.jsonc`), External audience in
+*Testing* with test user `tpardhe@gmail.com`. Not done yet: **Publish app**
+and brand verification (step 3), after the dashboard is deployed.
+
+Checklist (for reference or to recreate it), in
+[Google Cloud console](https://console.cloud.google.com/) signed in as
+tpardhe@gmail.com:
+
+1. Create a project (Quaxar). Open **Google Auth Platform** and press
+   **Get started**.
+2. **Branding**
+   - App name: `Quaxar`
+   - User support email: `tpardhe@gmail.com`
+   - App logo: `infra/tunnel-worker/assets/logo-120.png` (120x120 PNG)
+   - Application home page: `https://quaxar.xyz`
+   - Privacy policy: `https://dashboard.quaxar.xyz/privacy`
+   - Terms of service: `https://dashboard.quaxar.xyz/terms`
+   - Authorised domains: `quaxar.xyz`
+   - Developer contact: `tpardhe@gmail.com`
+3. **Audience**: User type **External**. While the app is in *Testing*, only
+   the listed test users (add `tpardhe@gmail.com`) can sign in, and their
+   grants expire after 7 days. Press **Publish app** to move it to
+   *In production*. The basic scopes (`openid`, `email`, `profile`) need no
+   Google verification, but the consent screen only shows the app name and
+   logo after **brand verification** (Verification centre). It asks you to
+   verify ownership of `quaxar.xyz` in Google Search Console and checks that
+   the home page and privacy policy are live, so deploy first. Until then
+   users see the consent screen without the logo.
+4. **Clients** → Create client → **Web application**, name
+   `Quaxar dashboard`
+   - Authorised JavaScript origins: `https://dashboard.quaxar.xyz`
+   - Authorised redirect URIs: `https://dashboard.quaxar.xyz/auth/callback`
+     (must match exactly; the Worker sends this URI)
+   - Copy the client id into `GOOGLE_CLIENT_ID` and store the client secret
+     with `wrangler secret put GOOGLE_CLIENT_SECRET`. Google shows the secret
+     only once.
+5. **Data access** → Add or remove scopes: `openid`,
+   `.../auth/userinfo.email`, `.../auth/userinfo.profile`. Save.
+6. Add test users (Audience) or publish (step 3).
 
 A deploy restarts the Durable Objects and closes every WebSocket. Nodes
 reconnect on their own (backoff 1 to 60 s) and keep their names.
@@ -88,6 +170,47 @@ for current values):
   client that sends exactly `{"type":"ping"}` gets `{"type":"pong"}` from
   the relay instead of the node. rippled-style APIs never send that frame.
 
+## Accounts, dashboard and API tokens
+
+See "Accounts, dashboard and API tokens" in the spec. Summary:
+
+- `https://dashboard.quaxar.xyz`: Google sign-in, linked nodes (unlink),
+  API tokens (secret shown once), usage per token per day (30 days), plan
+  and upgrade requests, link approval (`/link?code=ABCD-EFGH`), admin,
+  `/privacy`, `/terms`, and account deletion (deletes the user, sessions,
+  tokens, usage and upgrade requests, unlinks keys, frees custom names).
+- Admin = signed in with an email in `ADMIN_EMAILS` that Google reports as
+  verified. The admin page lists upgrade requests (approve sets the tier,
+  deny records it) and accounts (suspend/unsuspend). Every admin action is a
+  POST with CSRF and the admin check. There are no admin HTTP endpoints
+  outside the signed-in dashboard.
+- Custom names need a linked account (`login_required`), at most 3 per
+  account (`name_limit`); suspended accounts' names answer 404. Random names
+  need nothing.
+- Tokens: `x-quaxar-token: qx_...` or `Authorization: Bearer qx_...` on any
+  `<name>.quaxar.xyz` request. Never forwarded to the node. Tiers: free 20/s
+  and 50,000/day, standard 50/s and 1,000,000/day, pro 200/s and
+  10,000,000/day, per token; anonymous 10/s per IP per name. 401 for an
+  invalid or revoked token, 429 with `Retry-After`, `x-quaxar-quota-limit`
+  and `x-quaxar-quota-remaining` over a limit.
+- Approximate by design (free plan write budget): each tunnel caches token
+  lookups for 60 s and flushes aggregated counts to `Accounts` at most once
+  a minute. Revocation, suspension and tier changes take up to 60 s; daily
+  quotas can be exceeded by about a minute of traffic spread across names;
+  counts not yet flushed are lost if a tunnel object restarts. Per-second
+  limits are per token per name.
+- Security: sessions are random 32-byte ids in `__Host-qx_session`
+  (`Secure; HttpOnly; SameSite=Lax; Path=/`, no `Domain`), stored as SHA-256,
+  30 days. CSRF token = HMAC(`SESSION_SECRET`, session id) plus a
+  same-origin `Origin` check on every POST. Strict CSP without inline script
+  or style, HSTS, `X-Frame-Options: DENY`, `Cache-Control: no-store`.
+  Redirects only go to fixed paths.
+
+Free plan cost of accounts: a page view is one `Accounts` request (session
+lookup) plus a few more; a token's first request on a name per minute is one
+`Accounts` request; each active tunnel flushes usage at most once a minute
+(one request, one row write per token). Rows are cleaned by a daily alarm.
+
 ## Blocking an abusive name
 
 There is no admin HTTP endpoint. Block names in config and redeploy:
@@ -110,8 +233,9 @@ Variables), which creates a new deployment the same way.
   `tunnel.quaxar.xyz/v1/connect` is the node control WebSocket; other paths 404.
 - `<name>.quaxar.xyz`: `GET`/`POST` proxied, `OPTIONS` answered with CORS,
   others 405. Body over 1 MiB: 413. No node: 502 `this node is offline`.
-  No answer in 30 s: 504. Over 50 req/s per name, 20 req/s per client IP per
-  name, or 256 in-flight requests: 429 with `Retry-After`. Over 200 client
+  No answer in 30 s: 504. Over 50 req/s per name, 10 req/s per client IP per
+  name (anonymous), the token's tier limit, or 256 in-flight requests: 429
+  with `Retry-After`. Over 200 client
   WebSockets per name: 429.
 - Apex, `www`, reserved, invalid and blocked names, and `a.b.quaxar.xyz`:
   404, never proxied.
