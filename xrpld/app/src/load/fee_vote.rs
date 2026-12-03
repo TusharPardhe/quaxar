@@ -60,12 +60,12 @@ pub struct FeeSetup {
 impl Default for FeeSetup {
     fn default() -> Self {
         Self {
+            // rippled `FeeSetup` (#8292): 10 drops, 1 XRP and 0.2 XRP. The
+            // genesis ledger uses the same values, so the automatic vote does
+            // not move the reserves after bootstrap.
             reference_fee: XRPAmount::from_drops(10),
-            // Keep the automatic vote aligned with the genesis/default
-            // FeeSettings schedule. Otherwise the first flag ledger lowers
-            // the account-creation reserve after bootstrap.
-            account_reserve: XRPAmount::from_drops(10_000_000), // 10 XRP
-            owner_reserve: XRPAmount::from_drops(2_000_000),    // 2 XRP
+            account_reserve: XRPAmount::from_drops(1_000_000), // 1 XRP
+            owner_reserve: XRPAmount::from_drops(200_000),     // 0.2 XRP
         }
     }
 }
@@ -322,8 +322,8 @@ mod tests {
         let setup = FeeSetup::default();
 
         assert_eq!(setup.reference_fee, XRPAmount::from_drops(10));
-        assert_eq!(setup.account_reserve, XRPAmount::from_drops(10_000_000));
-        assert_eq!(setup.owner_reserve, XRPAmount::from_drops(2_000_000));
+        assert_eq!(setup.account_reserve, XRPAmount::from_drops(1_000_000));
+        assert_eq!(setup.owner_reserve, XRPAmount::from_drops(200_000));
         assert_eq!(setup.to_fees(), ledger::CURRENT_DEFAULT_FEES);
     }
 

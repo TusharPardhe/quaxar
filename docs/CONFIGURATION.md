@@ -308,9 +308,11 @@ revocation.
 ### `[voting]`
 
 Fee and reserve values this validator votes for, in drops: `reference_fee`
-(default `10`), `account_reserve` (default `10000000`, 10 XRP) and
-`owner_reserve` (default `2000000`, 2 XRP). A validator without this section
-votes for the defaults, so set the values your network currently uses.
+(default `10`), `account_reserve` (default `1000000`, 1 XRP) and
+`owner_reserve` (default `200000`, 0.2 XRP), as in rippled. A validator
+without this section votes for the defaults, so set the values your network
+currently uses. A new network started with `--start` uses these values for
+its genesis ledger.
 
 ## Peers
 

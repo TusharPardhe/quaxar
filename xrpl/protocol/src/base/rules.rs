@@ -5,7 +5,9 @@
 
 use basics::base_uint::Uint256;
 use basics::local_value::LocalValue;
-use basics::number::{MantissaScale, set_mantissa_scale};
+use basics::number::{
+    MantissaScale, NumberMantissaScaleGuard, get_mantissa_scale, set_mantissa_scale,
+};
 use basics::unordered_containers::{HardenedHashSet, HashSet};
 use std::sync::OnceLock;
 
@@ -121,13 +123,22 @@ pub fn is_feature_enabled_or(feature: &Uint256, result_if_no_rules: bool) -> boo
 #[derive(Debug)]
 pub struct CurrentTransactionRulesGuard {
     saved: Option<Rules>,
+    /// rippled #8724: restoring the saved rules also sets the mantissa
+    /// scale (to the large scale when there were none). This guard drops
+    /// after `Drop::drop` runs and puts back the scale that was active
+    /// before, which an outer `NumberMantissaScaleGuard` may have chosen.
+    _scale: NumberMantissaScaleGuard,
 }
 
 impl CurrentTransactionRulesGuard {
     pub fn new(rules: Rules) -> Self {
         let saved = get_current_transaction_rules();
+        let scale = NumberMantissaScaleGuard::new(get_mantissa_scale());
         set_current_transaction_rules(Some(rules));
-        Self { saved }
+        Self {
+            saved,
+            _scale: scale,
+        }
     }
 }
 
@@ -312,6 +323,23 @@ mod tests {
         assert_eq!(rules, Rules::from_ledger([preset], digest, [amendment]));
         assert!(rules.enabled(&preset));
         assert!(rules.enabled(&amendment));
+    }
+
+    /// rippled #8724 `CurrentTransactionRulesGuard.restores_mantissa_scale`.
+    #[test]
+    fn current_transaction_rules_guard_restores_mantissa_scale() {
+        set_current_transaction_rules(None);
+        let _outer = basics::number::NumberMantissaScaleGuard::new(MantissaScale::Small);
+        assert_eq!(get_mantissa_scale(), MantissaScale::Small);
+        {
+            // Rules with MPTokensV2 enabled select a large mantissa scale.
+            let _guard = CurrentTransactionRulesGuard::new(Rules::new([feature_id("MPTokensV2")]));
+            assert_ne!(get_mantissa_scale(), MantissaScale::Small);
+        }
+        // The scale active before the guard, not the one the (empty) saved
+        // rules imply.
+        assert_eq!(get_mantissa_scale(), MantissaScale::Small);
+        assert_eq!(get_current_transaction_rules(), None);
     }
 
     #[test]

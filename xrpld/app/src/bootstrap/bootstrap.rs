@@ -5686,8 +5686,10 @@ fn seed_startup_ledger_state(
             // create a proper genesis ledger with state tree and computed hash.
             let preset_features = configured_feature_ids(config);
             let genesis_amendments = amendments_from_config(config, options.start_type);
+            // rippled startGenesisLedger: the genesis FeeSettings come from
+            // `config.FEES`, the [voting] values or their defaults.
             let genesis_config = LedgerConfig {
-                fees: ledger::CURRENT_DEFAULT_FEES,
+                fees: config_fee_setup(config).to_fees(),
                 features: protocol::FeatureSet::new(preset_features),
             };
             Ledger::create_genesis(backed, &genesis_config, genesis_amendments)
@@ -5947,8 +5949,8 @@ fn config_ledger_history(config: &BasicConfig, standalone: bool) -> Result<u32, 
 /// rippled `setupFeeVote(section(Sections::kVoting))`: each value overrides
 /// the built-in default only when present and parseable (`reference_fee` as
 /// u64 within the XRPAmount range, the reserves as u32). A validator without
-/// `[voting]` votes the 10/10 XRP/2 XRP defaults, so operators set the
-/// current network values here.
+/// `[voting]` votes the defaults (10 drops, 1 XRP, 0.2 XRP), which also set
+/// the genesis ledger's fees.
 fn config_fee_setup(config: &BasicConfig) -> crate::load::fee_vote::FeeSetup {
     let mut setup = crate::load::fee_vote::FeeSetup::default();
     let voting = config.section("voting");
@@ -6536,25 +6538,25 @@ mod tests {
         let mut config = basics::basic_config::BasicConfig::new();
         let defaults = super::config_fee_setup(&config);
         assert_eq!(defaults.reference_fee, XRPAmount::from_drops(10));
-        assert_eq!(defaults.account_reserve, XRPAmount::from_drops(10_000_000));
-        assert_eq!(defaults.owner_reserve, XRPAmount::from_drops(2_000_000));
+        assert_eq!(defaults.account_reserve, XRPAmount::from_drops(1_000_000));
+        assert_eq!(defaults.owner_reserve, XRPAmount::from_drops(200_000));
 
         let voting = config.section_mut("voting");
         voting.set("reference_fee", "10");
-        voting.set("account_reserve", "1000000");
-        voting.set("owner_reserve", "200000");
+        voting.set("account_reserve", "10000000");
+        voting.set("owner_reserve", "2000000");
         let set = super::config_fee_setup(&config);
         assert_eq!(set.reference_fee, XRPAmount::from_drops(10));
-        assert_eq!(set.account_reserve, XRPAmount::from_drops(1_000_000));
-        assert_eq!(set.owner_reserve, XRPAmount::from_drops(200_000));
+        assert_eq!(set.account_reserve, XRPAmount::from_drops(10_000_000));
+        assert_eq!(set.owner_reserve, XRPAmount::from_drops(2_000_000));
 
         let mut bad = basics::basic_config::BasicConfig::new();
         let voting = bad.section_mut("voting");
         voting.set("account_reserve", "5000000000"); // over u32
         voting.set("owner_reserve", "lots");
         let kept = super::config_fee_setup(&bad);
-        assert_eq!(kept.account_reserve, XRPAmount::from_drops(10_000_000));
-        assert_eq!(kept.owner_reserve, XRPAmount::from_drops(2_000_000));
+        assert_eq!(kept.account_reserve, XRPAmount::from_drops(1_000_000));
+        assert_eq!(kept.owner_reserve, XRPAmount::from_drops(200_000));
     }
 
     /// online_delete 0 keeps every ledger: no pruning driver is built, so the

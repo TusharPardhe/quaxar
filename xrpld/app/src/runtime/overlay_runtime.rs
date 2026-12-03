@@ -54,9 +54,8 @@ const PEERFINDER_DNS_MAX_CONCURRENT: usize = 4;
 const BOOTCACHE_STATIC_VALENCE: i32 = 32;
 const DEFAULT_PEER_PORT: u16 = 51235;
 const FIXED_CONNECTION_BACKOFF_MINUTES: [u64; 10] = [1, 1, 2, 3, 5, 8, 13, 21, 34, 55];
-const DEFAULT_BOOTSTRAP_PEER_ENDPOINTS: [&str; 4] = [
+const DEFAULT_BOOTSTRAP_PEER_ENDPOINTS: [&str; 3] = [
     "r.ripple.com:51235",
-    "sahyadri.isrdc.in:51235",
     "hubs.xrpkuwait.com:51235",
     "hub.xrpl-commons.org:51235",
 ];
@@ -2569,8 +2568,15 @@ tx_min_peers = 9
         );
 
         let defaults = parse_bootstrap_peer_endpoints(&config(""), &[]).expect("defaults");
-        assert_eq!(defaults.len(), 4);
-        assert_eq!(defaults[0], "r.ripple.com:51235");
+        // rippled kDefaultBootstrapIps (#6956 removed sahyadri.isrdc.in).
+        assert_eq!(
+            defaults,
+            vec![
+                "r.ripple.com:51235".to_owned(),
+                "hubs.xrpkuwait.com:51235".to_owned(),
+                "hub.xrpl-commons.org:51235".to_owned(),
+            ]
+        );
     }
 
     #[test]

@@ -169,6 +169,16 @@ and this project adheres to [Conventional Commits](https://www.conventionalcommi
 
 ### Fixed
 
+- rippled sync to `7057cff334` (Dec 1 2026,
+  [notes](docs/incidents/2026-12-03-rippled-dec-2026-sync.md)):
+  - The default fee vote is 10 drops, 1 XRP and 0.2 XRP, as rippled #8292
+    (was 10 XRP and 2 XRP). Only validators without `[voting]` vote
+    differently.
+  - A genesis ledger takes its fees from `[voting]` or those defaults, as
+    rippled `startGenesisLedger` does. It used fixed 10 XRP/2 XRP reserves.
+  - `CurrentTransactionRulesGuard` restores the Number mantissa scale active
+    before it (rippled #8724).
+  - sahyadri.isrdc.in is no longer a default bootstrap hub (rippled #6956).
 - The wallet database is `[database_path]/wallet.db`, as in rippled (temporary
   in standalone mode). It was a new temporary database on every start, so the
   node identity, peer reservations and saved manifests were lost on restart.
