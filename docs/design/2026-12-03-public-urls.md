@@ -17,7 +17,8 @@ certificate, and with no admin access ever reachable through it.
 2. **Node client**: inside the quaxar server process
    (`xrpld/server/src/tunnel/`). It dials the relay, and serves forwarded
    traffic through a dedicated RPC port policy that can never be admin.
-3. **CLI**: `quaxar public-url start|status|stop|release`, which calls the
+3. **CLI**: `quaxar public-url start|status|stop|release|login|logout` (and
+   `quaxar login`), which calls the
    admin-only `public_url` RPC on the local node. `[public_url]` in the config
    starts it at boot.
 
@@ -232,4 +233,126 @@ Details and deviations:
   node is not online it connects once (up to 3 attempts) just to release.
   `connected_since` is Unix seconds. A name passed to `start` is not written
   to the config; it lasts until restart.
+- Account link (`link.rs`, addendum below): `public_url` actions `login`,
+  `login_status`, `logout`. The relay HTTPS base is the relay URL's host and
+  port with `https` (`https://tunnel.quaxar.xyz` by default). Requests are
+  HTTP/1.1 over hyper + rustls (webpki roots, verification on), 10 s for the
+  whole call, response body capped at 64 KiB, parsed with serde into typed
+  structs (`link_code` must decode to 32 bytes, `user_code` must match
+  `XXXX-XXXX` over `BCDFGHJKLMNPQRSTVWXZ`, `url` must be `https://`,
+  `expires_in` 1-3600, `interval` clamped to 1-60, poll `status` one of the
+  four values; unknown extra fields are ignored). Plain `http://` only
+  follows from a loopback `ws://` relay (test builds).
+- `login` returns `{user_code, url, expires_in}` and keeps `link_code` in
+  the controller only (not in any RPC output or `Debug`). A second `login`
+  while a link is still pending returns the same code without a new
+  `link/start`. The node polls `/v1/link/poll` every `interval` s until
+  `linked`, `expired` or `denied`, a local expiry, or a terminal error (an
+  HTTP 4xx other than 408/429, or a malformed answer); network errors, 5xx
+  and 429 are retried at the next interval and shown in `last_error`. An
+  unmasked email from the relay is masked by the node (`a***@domain`).
+- `login_status`: `{login, email, url, user_code, expires_at, last_error}`;
+  `status` gains `login` (same states) and `relay`. The login state is
+  in memory only: after a restart it reads `none` until the next `login`
+  (the link at the relay is unaffected).
+- `logout` posts the signed `/v1/link/remove` and expects an empty body or a
+  JSON object; it cancels a pending login. On failure a linked state is
+  kept with `last_error` set.
+- Relay errors `login_required` and `name_limit` are terminal like
+  `name_taken` for a requested name (`state: "error"`, `last_error` carries
+  the relay message).
+- HTTP errors from the link endpoints: the node reads `error` (or `code`)
+  and `message` from a JSON body when present, else reports the HTTP status.
 
+
+## Accounts, dashboard and API tokens (addendum, 2026-12-04)
+
+Random names stay free and need no account. **Custom names need a quaxar
+account**: a Google sign-in, linked to the node's public URL key. The same
+account gets a dashboard and API tokens with usage tiers (like Bithomp's
+`x-bithomp-token`).
+
+### Dashboard
+
+`https://dashboard.quaxar.xyz` is served by the Worker itself (the name is
+reserved, so no tunnel can take it). Pages: sign in, overview (linked nodes,
+their names and status), API tokens (create, name, revoke; the secret is shown
+once), usage (requests per day per token for the last 30 days), plan (current
+tier, "request an upgrade" form with a reason), link-a-node approval page, and
+an admin page (only for emails in `ADMIN_EMAILS`) listing upgrade requests
+with approve/deny and a way to suspend an account.
+
+### Google sign-in
+
+OpenID Connect authorization code flow with PKCE (S256), `state` and `nonce`,
+scopes `openid email profile`, redirect URI
+`https://dashboard.quaxar.xyz/auth/callback`. The Worker exchanges the code at
+Google's token endpoint and verifies the ID token signature against Google's
+JWKS (RS256, cached by `kid`), `iss` (`https://accounts.google.com` or
+`accounts.google.com`), `aud` = client id, `exp`, `nonce`, and
+`email_verified = true`. The account key is the Google `sub`, not the email.
+`GOOGLE_CLIENT_ID` is a var; `GOOGLE_CLIENT_SECRET` and `SESSION_SECRET` are
+Worker secrets.
+
+Sessions: random 32-byte id, only its SHA-256 stored, 30-day expiry, cookie
+`__Host-qx_session` (`Secure; HttpOnly; SameSite=Lax; Path=/`, no `Domain`,
+so sibling `<name>.quaxar.xyz` hosts can neither read nor set it). Every
+state-changing request is a POST with a CSRF token bound to the session and
+a same-origin `Origin` check. Pages send `Content-Security-Policy` with
+`default-src 'self'`, no inline script, `frame-ancestors 'none'`. Sign-out
+deletes the session row.
+
+### Linking a node (device flow, used by the CLI)
+
+1. `quaxar public-url login` calls the admin-only `public_url` RPC with
+   `{"action":"login"}`. The node posts to
+   `https://tunnel.quaxar.xyz/v1/link/start`
+   `{"public_key":"<b64url>","timestamp":<unix s>,"signature":"<b64url>"}`,
+   signed over `quaxar-link-v1:<public_key>:<timestamp>` (timestamp within
+   300 s of the relay clock).
+2. The relay answers `{"link_code":"<secret, 32 bytes b64url>","user_code":"ABCD-EFGH","url":"https://dashboard.quaxar.xyz/link?code=ABCD-EFGH","expires_in":600,"interval":5}`.
+   `user_code` uses `BCDFGHJKLMNPQRSTVWXZ` (no vowels, no 0/O/1/I).
+3. The CLI prints the URL and the code. The user opens it, signs in with
+   Google, sees the node's key fingerprint (first 8 characters of the public
+   key) and the code, and presses Approve (POST with CSRF).
+4. The node polls `POST /v1/link/poll {"link_code":"..."}` every `interval`
+   s: `{"status":"pending"}`, `{"status":"linked","email":"a***@gmail.com"}`
+   (masked), `{"status":"expired"}` or `{"status":"denied"}`. The RPC action
+   `login_status` returns the latest state; the CLI polls it.
+5. `public_url {"action":"logout"}` posts a signed
+   `/v1/link/remove` (same signature scheme, message
+   `quaxar-unlink-v1:<public_key>:<timestamp>`) and the dashboard can also
+   unlink a node.
+
+Limits: a link code is single-use and expires after 10 minutes; at most 5
+wrong user codes per session per hour; at most 10 link starts per IP per
+hour; at most 10 linked keys per account (more on request).
+
+### Custom names
+
+A hello asking for a custom name from a key that is not linked to an active
+account gets `{"type":"error","code":"login_required","message":"custom names need a quaxar account: run quaxar public-url login"}`
+and close 1008. `login_required` is terminal for the node client (it stops
+and reports it, like `name_taken`). Random names are unchanged. An account can
+hold at most 3 custom names on the free plan (`name_limit` error code beyond
+that). Suspending an account takes its custom names offline (404) until
+unsuspended; the names stay reserved for it.
+
+### API tokens and tiers
+
+Clients may send `x-quaxar-token: <token>` (or `Authorization: Bearer
+<token>`) on requests to any `<name>.quaxar.xyz`. The relay consumes the
+header and never forwards it to the node. Tokens are `qx_` + 32 random bytes
+base64url, stored as SHA-256 only, scoped to the account, revocable.
+
+| Tier | Requests/s per token | Requests/day per token | Price |
+|---|---|---|---|
+| anonymous (no token) | 10 per client IP per name | none (subject to name limits) | free |
+| free (signed in) | 20 | 50,000 | free |
+| standard | 50 | 1,000,000 | on request |
+| pro | 200 | 10,000,000 | on request |
+
+An invalid or revoked token gets 401; an over-quota token 429 with
+`Retry-After` and `x-quaxar-quota-*` headers. Upgrades are requests that an
+admin approves on the admin page; there is no payment integration.
+Per-name limits from the earlier section still apply on top.

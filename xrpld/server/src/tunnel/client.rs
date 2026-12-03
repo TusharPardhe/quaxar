@@ -205,7 +205,7 @@ async fn dial(relay: &RelayUrl, url: &str, limits: &Limits) -> Result<RelaySocke
 
 /// TLS to the relay, verified against the webpki roots. Verification is
 /// never disabled.
-fn tls_connector() -> Result<tokio_rustls::TlsConnector, String> {
+pub(crate) fn tls_connector() -> Result<tokio_rustls::TlsConnector, String> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
@@ -600,7 +600,14 @@ mod tests {
             relay_error("name_taken", "", false),
             Outcome::Retry { .. }
         ));
-        for code in ["name_invalid", "name_reserved", "bad_signature", "version"] {
+        for code in [
+            "name_invalid",
+            "name_reserved",
+            "bad_signature",
+            "version",
+            "login_required",
+            "name_limit",
+        ] {
             assert!(
                 matches!(relay_error(code, "", false), Outcome::Fatal(_)),
                 "{code}"

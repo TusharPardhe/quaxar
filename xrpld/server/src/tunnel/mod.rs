@@ -13,6 +13,7 @@
 mod client;
 pub mod config;
 pub mod key;
+pub mod link;
 pub mod protocol;
 mod serve;
 #[cfg(test)]
@@ -37,6 +38,7 @@ use crate::transport::RpcDispatcher;
 
 pub use config::PublicUrlConfig;
 pub use key::{KeyLocation, PublicUrlKey};
+pub use link::{LoginState, LoginStatus};
 pub use protocol::{RelayUrl, validate_name};
 
 use client::{ClientParams, Command};
@@ -47,6 +49,8 @@ pub const POLICY_NAME: &str = "public_url";
 
 const STOP_WAIT: Duration = Duration::from_secs(5);
 const RELEASE_WAIT: Duration = Duration::from_secs(20);
+/// `login` / `logout` wait for the relay's answer (10 s HTTP timeout).
+const LOGIN_WAIT: Duration = Duration::from_secs(12);
 
 /// The port policy for forwarded traffic. It can never yield the admin
 /// role: `is_admin` needs a remote address inside `admin_nets_*` (empty
@@ -140,6 +144,8 @@ pub struct PublicUrlStatus {
     pub connected_since: Option<u64>,
     pub streams_active: usize,
     pub requests_served: u64,
+    /// Account link state of the key (see `login_status`).
+    pub login: LoginState,
 }
 
 impl PublicUrlStatus {
@@ -178,6 +184,10 @@ impl PublicUrlStatus {
             (
                 "requests_served".to_owned(),
                 JsonValue::Unsigned(self.requests_served),
+            ),
+            (
+                "login".to_owned(),
+                JsonValue::String(self.login.as_str().to_owned()),
             ),
         ]))
     }
@@ -231,6 +241,7 @@ pub struct PublicUrl {
     shared: Arc<Shared>,
     generation: AtomicU64,
     limits: Mutex<Limits>,
+    login: Arc<link::Login>,
 }
 
 impl std::fmt::Debug for PublicUrl {
@@ -259,6 +270,7 @@ impl PublicUrl {
             }),
             generation: AtomicU64::new(0),
             limits: Mutex::new(Limits::default()),
+            login: Arc::new(link::Login::default()),
         })
     }
 
@@ -331,7 +343,83 @@ impl PublicUrl {
         let mut status = self.shared.lock().1.clone();
         status.streams_active = self.shared.counters.streams_active.load(Ordering::Relaxed);
         status.requests_served = self.shared.counters.requests_served.load(Ordering::Relaxed);
+        status.login = self.login.status().state;
         status
+    }
+
+    /// The account link state (`public_url login_status`).
+    pub fn login_status(&self) -> LoginStatus {
+        self.login.status()
+    }
+
+    /// Start linking this key to a quaxar account: signed
+    /// `POST /v1/link/start`, then poll `/v1/link/poll` in the background
+    /// until linked, expired or denied. Returns `(user_code, url,
+    /// expires_in)`. A link still pending is returned again instead of
+    /// starting a new one. The link code stays inside the controller.
+    pub fn login(&self) -> Result<(String, String, u64), String> {
+        if let Some(pending) = self.login.live_pending() {
+            return Ok(pending);
+        }
+        let key = self.key()?;
+        let handle = self.runtime_handle()?;
+        let relay = lock(&self.config).relay.clone();
+        let generation = self.login.reset();
+        let login = Arc::clone(&self.login);
+        let (reply, answer) = std::sync::mpsc::channel();
+        handle.spawn(async move {
+            let result = match link::start(&relay, &key).await {
+                Ok(started) => {
+                    if let Some(cancel) = login.set_pending(generation, &started) {
+                        tokio::spawn(link::poll_until_done(
+                            Arc::clone(&login),
+                            generation,
+                            relay,
+                            started.link_code.clone(),
+                            Duration::from_secs(started.interval),
+                            cancel,
+                        ));
+                    }
+                    Ok((started.user_code, started.url, started.expires_in))
+                }
+                Err(error) => {
+                    tracing::warn!(target: "server", error = %error.message, "Public URL login failed");
+                    login.set_error(generation, error.message.clone());
+                    Err(error.message)
+                }
+            };
+            let _ = reply.send(result);
+        });
+        answer
+            .recv_timeout(LOGIN_WAIT)
+            .unwrap_or_else(|_| Err("the relay did not answer in time".to_owned()))
+    }
+
+    /// Unlink this key from its account: signed `POST /v1/link/remove`.
+    /// A pending login is abandoned.
+    pub fn logout(&self) -> Result<(), String> {
+        let key = self.key()?;
+        let handle = self.runtime_handle()?;
+        let relay = lock(&self.config).relay.clone();
+        let generation = self.login.reset();
+        let login = Arc::clone(&self.login);
+        let (reply, answer) = std::sync::mpsc::channel();
+        handle.spawn(async move {
+            let result = match link::remove(&relay, &key).await {
+                Ok(()) => {
+                    login.set_none(generation);
+                    Ok(())
+                }
+                Err(error) => {
+                    login.logout_failed(generation, error.message.clone());
+                    Err(error.message)
+                }
+            };
+            let _ = reply.send(result);
+        });
+        answer
+            .recv_timeout(LOGIN_WAIT)
+            .unwrap_or_else(|_| Err("the relay did not answer in time".to_owned()))
     }
 
     /// Start at boot when `[public_url] enabled = true`.
@@ -454,6 +542,7 @@ impl PublicUrl {
     /// Stop the client and drop the router (server shutdown).
     pub fn shutdown(&self) {
         self.stop();
+        self.login.reset();
         *lock(&self.service) = None;
     }
 }
@@ -480,8 +569,8 @@ fn invalid_params(message: impl Into<String>) -> rpc::RpcStatus {
 }
 
 impl PublicUrlHandle {
-    /// `public_url` RPC: `{"action": "status"|"start"|"stop"|"release",
-    /// "name": optional}`. The caller has already been checked to be admin
+    /// `public_url` RPC: `{"action": "status"|"start"|"stop"|"release"|
+    /// "login"|"login_status"|"logout", "name": optional}`. The caller has already been checked to be admin
     /// (the method is registered `Role::Admin`).
     pub fn rpc(&self, params: &JsonValue) -> Result<JsonValue, rpc::RpcStatus> {
         let Some(public_url) = self.0.upgrade() else {
@@ -508,8 +597,27 @@ impl PublicUrlHandle {
             return Err(invalid_params("name is only used with action start"));
         }
         let mut released = None;
+        let relay_error =
+            |error: String| rpc::RpcStatus::with_message(rpc::RpcErrorCode::Internal, error);
         match action {
             "status" => {}
+            "login" => {
+                let (user_code, url, expires_in) = public_url.login().map_err(relay_error)?;
+                return Ok(JsonValue::Object(BTreeMap::from([
+                    ("user_code".to_owned(), JsonValue::String(user_code)),
+                    ("url".to_owned(), JsonValue::String(url)),
+                    ("expires_in".to_owned(), JsonValue::Unsigned(expires_in)),
+                ])));
+            }
+            "login_status" => return Ok(public_url.login_status().to_json()),
+            "logout" => {
+                public_url.logout().map_err(relay_error)?;
+                let mut result = public_url.login_status().to_json();
+                if let JsonValue::Object(result) = &mut result {
+                    result.insert("logged_out".to_owned(), JsonValue::Bool(true));
+                }
+                return Ok(result);
+            }
             "start" => public_url.start(name).map_err(|error| {
                 if error.contains("public URL name") {
                     invalid_params(error)
@@ -525,13 +633,20 @@ impl PublicUrlHandle {
             }
             _ => {
                 return Err(invalid_params(
-                    "action must be one of status, start, stop, release",
+                    "action must be one of status, start, stop, release, login, login_status, logout",
                 ));
             }
         }
         let mut result = public_url.status().to_json();
-        if let (Some(released), JsonValue::Object(result)) = (released, &mut result) {
-            result.insert("released".to_owned(), JsonValue::Bool(released));
+        if let JsonValue::Object(result) = &mut result {
+            // The CLI derives the dashboard host it may open from this.
+            result.insert(
+                "relay".to_owned(),
+                JsonValue::String(public_url.config().relay.as_str().to_owned()),
+            );
+            if let Some(released) = released {
+                result.insert("released".to_owned(), JsonValue::Bool(released));
+            }
         }
         Ok(result)
     }

@@ -456,7 +456,7 @@ webpki roots) and serves the traffic the relay forwards. Off unless enabled.
 ```
 [public_url]
 enabled = true            # default false; start at boot
-name = brave-otter-42     # optional; otherwise the relay picks a random name
+name = brave-otter-42     # optional; a custom name needs `quaxar public-url login`
 relay = wss://tunnel.quaxar.xyz/v1/connect   # optional; must be wss://
 key_file = /var/lib/quaxar/db/public_url.key  # optional
 ```
@@ -482,13 +482,28 @@ key_file = /var/lib/quaxar/db/public_url.key  # optional
   in memory and the name does not survive a restart. The key is separate from
   the node and validator keys.
 - A bad `name`, a `ws://` relay or an unknown setting fails startup.
+- **Random names need no account.** Without `name`, the relay hands out a
+  random name (`<adjective>-<noun>-<2 digits>`) that the key keeps.
+- **Custom names need a quaxar account.** Run `quaxar public-url login` (or
+  `quaxar login`) once: it prints a dashboard URL and a code, you sign in with
+  Google and approve, and the node's key is linked to your account. Until
+  then the relay refuses a custom name with `login_required`, and the node
+  stops with `state: "error"` instead of retrying. The free plan holds at most
+  3 custom names (`name_limit`, also terminal). `quaxar public-url logout`
+  unlinks the key.
 - Control it at runtime with the admin-only `public_url` RPC:
-  `{"action": "status" | "start" | "stop" | "release", "name": "..."}`.
+  `{"action": "status" | "start" | "stop" | "release" | "login" |
+  "login_status" | "logout", "name": "..."}` (`name` with `start` only).
   `start` with a name claims it (first come, first served); `release` frees
   the name at the relay and stops. `status` returns `enabled`, `state`
   (`off`, `connecting`, `online`, `error`), `name`, `url`, `public_key`,
-  `last_error`, `connected_since` (Unix seconds), `streams_active` and
-  `requests_served`.
+  `last_error`, `connected_since` (Unix seconds), `streams_active`,
+  `requests_served`, `login` and `relay`. `login` returns `user_code`, `url`
+  and `expires_in`; `login_status` returns `login` (`none`, `pending`,
+  `linked`, `expired`, `denied`, `error`), `email` (masked), `url`,
+  `user_code`, `expires_at` (Unix seconds) and `last_error`. The relay calls
+  go to the relay host over HTTPS (`https://tunnel.quaxar.xyz/v1/link/…` for
+  the default relay), verified against the webpki roots, 10 s timeout.
 
 ## Time, logs and TLS
 

@@ -246,6 +246,66 @@ quaxar amendments vote SomeAmendment reject
   the node logs that the sections are ignored. Use `amendments vote` to
   change votes later.
 
+### Public URL
+
+The node's public JSON-RPC/WebSocket API at `https://<name>.quaxar.xyz`
+through the quaxar relay (see `[public_url]` in docs/CONFIGURATION.md). Every
+command calls the admin-only `public_url` RPC, so it must reach an admin port.
+
+| Command | Description |
+|---------|-------------|
+| `public-url [status]` | State, URL, name, key fingerprint (first 8 characters of the public key), login state, active streams, requests served, last error. |
+| `public-url start [--name <name>]` | Connect and wait up to 20 s for the node to come online, then print the URL. Exit 1 if it fails or is still connecting. Without `--name`: the configured name, else the name this node's key owns, else a random one. |
+| `public-url stop` | Disconnect. The name stays reserved for this node's key. |
+| `public-url release [--yes]` | Free the name at the relay (anyone can claim it). Asks first unless `--yes`; without a terminal or with `--json`, `--yes` is required (exit 2 otherwise). |
+| `public-url login [--no-browser]` | Link this node to a quaxar account (Google sign-in). See below. |
+| `public-url logout` | Unlink this node's key from its account. |
+| `login [--no-browser]` | Same as `public-url login`. |
+
+Random names need no account. **Custom names need `quaxar public-url
+login`** first: the relay refuses a custom name from a key that is not linked
+(`login_required`), and the free plan holds at most 3 custom names
+(`name_limit`). `start --name` prints a hint when the node has no linked
+account, and on either error.
+
+#### Login flow
+
+```bash
+quaxar login
+```
+
+```
+  Sign in to quaxar
+
+  Open this URL to sign in with Google: https://dashboard.quaxar.xyz/link?code=BCDF-GHJK
+  Code: BCDF-GHJK
+
+  approve the code on the dashboard; Ctrl+C stops waiting (the code stays valid until it expires)
+  ● linked to a***@gmail.com
+  claim a custom name with `quaxar public-url start --name <name>`
+```
+
+1. The node posts a request signed with its public URL key to the relay and
+   gets a sign-in URL and a code (valid 10 minutes). The secret link code
+   stays inside the node; the RPC never returns it.
+2. The CLI prints the URL and the code. When stdout is a terminal and
+   `--no-browser` is not given, it opens the URL with `open` (macOS),
+   `xdg-open` (Linux) or `rundll32 url.dll,FileProtocolHandler` (Windows),
+   with the URL as a single argument and no shell, and only when the URL
+   starts with `https://dashboard.quaxar.xyz/` or the dashboard host of the
+   configured relay (`wss://tunnel.<domain>` → `https://dashboard.<domain>/`).
+3. Sign in with Google on the dashboard, check the key fingerprint and the
+   code, and approve. The node polls the relay until the link is linked,
+   expired or denied; the CLI polls the node every 2 s with a spinner.
+   Ctrl+C stops the CLI waiting; the node keeps polling until the code
+   expires, and `quaxar public-url status` shows the result.
+4. Exit 0 when linked, 1 when expired, denied or failed.
+
+With `--json`, `login` prints `{"user_code", "url", "expires_in"}` and exits
+at once; poll `quaxar public-url status --json` (field `login`) for the
+result. The login state is kept in memory: after a node restart it reads
+`none` until the next `login`, but the link at the relay stays.
+
 ### Snapshots
 
 `export-snapshot`, `load-snapshot`, `sign-snapshot` and `snapshot-keygen`,
@@ -307,7 +367,8 @@ arguments, for example `account rXXX`, `ledger 5 --transactions` or
   Enter runs.
 - ↑/↓ on an empty line, or after the first word, walk the history. History is
   kept in `~/.quaxar_history` (last 500 lines).
-- `stop` and `amendments vote` ask for confirmation.
+- `stop` and `amendments vote` ask for confirmation; `public-url release`
+  asks itself unless `--yes`.
 - rippled-style method names (`server_info`) work too.
 - `help` lists the commands; `exit`, `quit` or Ctrl+D leave; Ctrl+C clears
   the line or leaves when it is empty.

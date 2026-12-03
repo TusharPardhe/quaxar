@@ -258,11 +258,19 @@ impl NodeFrame {
 }
 
 /// Relay error codes after which retrying cannot succeed; the client stops
-/// and reports the error instead of reconnecting.
+/// and reports the error instead of reconnecting. `login_required` and
+/// `name_limit` (custom names need a linked account, at most 3 on the free
+/// plan) are terminal too.
 pub fn is_terminal_error(code: &str) -> bool {
     matches!(
         code,
-        "name_taken" | "name_invalid" | "name_reserved" | "bad_signature" | "version"
+        "name_taken"
+            | "name_invalid"
+            | "name_reserved"
+            | "bad_signature"
+            | "version"
+            | "login_required"
+            | "name_limit"
     )
 }
 

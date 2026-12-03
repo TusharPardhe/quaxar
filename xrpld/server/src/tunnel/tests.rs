@@ -984,9 +984,11 @@ fn tunnel_is_never_admin_on_a_wide_open_standalone_node() {
         assert_eq!(local["result"]["state"], "online", "{local}");
         assert_eq!(local["result"]["name"], "sec-test-1");
         assert_eq!(local["result"]["url"], "https://sec-test-1.quaxar.xyz");
-        // A non-admin port refuses the public_url RPC.
-        let (status, body) = local_rpc(public, "public_url", json!({"action": "status"})).await;
-        assert_eq!(status, 403, "{body}");
+        // A non-admin port refuses the public_url RPC, every action.
+        for action in ["status", "start", "stop", "release", "login", "login_status", "logout"] {
+            let (status, body) = local_rpc(public, "public_url", json!({"action": action})).await;
+            assert_eq!(status, 403, "{action}: {body}");
+        }
 
         // Through the tunnel every admin method is forbidden, whatever the
         // client address, credentials or headers claim.
@@ -996,7 +998,10 @@ fn tunnel_is_never_admin_on_a_wide_open_standalone_node() {
             ("peer_reservations_add", json!({"public_key": "n9KorY8QtTdRx7TVDpwnG9NvyxsDwHUKUEeDLY3AkiGncVaSXZi5"})),
             ("public_url", json!({"action": "stop"})),
             ("public_url", json!({"action": "release"})),
-            ("feature", json!({"feature": "fixUniversalNumber", "vetoed": true})),
+            ("public_url", json!({"action": "status"})),
+            ("public_url", json!({"action": "login"})),
+            ("public_url", json!({"action": "login_status"})),
+            ("public_url", json!({"action": "logout"})),
             ("connect", json!({"ip": "127.0.0.1"})),
             ("ledger_accept", json!({})),
             ("validation_create", json!({})),
@@ -1028,6 +1033,15 @@ fn tunnel_is_never_admin_on_a_wide_open_standalone_node() {
                 assert_eq!(String::from_utf8_lossy(&body).trim(), "Forbidden");
             }
         }
+        // `feature` is a user method (as in rippled) that refuses a vote from
+        // a non-admin caller inside the handler.
+        id += 1;
+        let (status, body) = conn
+            .rpc(id, "feature", json!({"feature": "fixUniversalNumber", "vetoed": true}), "127.0.0.1")
+            .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["result"]["error"], "noPermission", "{body}");
+
         // Batch entries are checked one by one.
         id += 1;
         let batch = json!([{"method": "stop"}, {"method": "log_level", "params": [{"severity": "trace"}]}]).to_string();
@@ -1138,4 +1152,374 @@ async fn startup_refuses_a_readable_key_file() {
     runtime.start().expect("starts with a private key file");
     runtime.stop();
     std::fs::remove_dir_all(dir).ok();
+}
+
+// ---------------------------------------------------------------------------
+// Account link (login / login_status / logout) against a fake HTTP relay
+// ---------------------------------------------------------------------------
+
+/// The secret link code the fake relay hands out (32 bytes, base64url).
+fn fake_link_code() -> String {
+    let mut code = [0_u8; 32];
+    getrandom::fill(&mut code).expect("randomness");
+    B64URL.encode(code)
+}
+
+#[derive(Default)]
+struct LinkRelayState {
+    link_code: String,
+    /// Answers to `/v1/link/poll`, in order; the last one repeats.
+    polls: VecDeque<Value>,
+    starts: Vec<Value>,
+    poll_bodies: Vec<Value>,
+    removes: Vec<Value>,
+}
+
+type LinkRelayShared = Arc<Mutex<LinkRelayState>>;
+
+/// Check a signed link body exactly as the relay must: Ed25519 over
+/// `<domain>:<public_key>:<timestamp>`, timestamp within 300 s.
+fn verify_link_body(body: &Value, domain: &str) -> bool {
+    let (Some(public_key), Some(timestamp), Some(signature)) = (
+        body["public_key"].as_str(),
+        body["timestamp"].as_u64(),
+        body["signature"].as_str(),
+    ) else {
+        return false;
+    };
+    if body.as_object().map(serde_json::Map::len) != Some(3) {
+        return false;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    if now.abs_diff(timestamp) > 300 {
+        return false;
+    }
+    let Some(public) = B64URL
+        .decode(public_key)
+        .ok()
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+    else {
+        return false;
+    };
+    let Some(signature) = B64URL
+        .decode(signature)
+        .ok()
+        .and_then(|bytes| <[u8; 64]>::try_from(bytes).ok())
+    else {
+        return false;
+    };
+    let message = format!("{domain}:{public_key}:{timestamp}");
+    ed25519_dalek::VerifyingKey::from_bytes(&public).is_ok_and(|key| {
+        key.verify_strict(
+            message.as_bytes(),
+            &ed25519_dalek::Signature::from_bytes(&signature),
+        )
+        .is_ok()
+    })
+}
+
+async fn start_link_relay(polls: Vec<Value>) -> (RelayUrl, LinkRelayShared) {
+    use axum::extract::State as AxumState;
+    use axum::http::StatusCode;
+    use axum::routing::post;
+
+    let shared: LinkRelayShared = Arc::new(Mutex::new(LinkRelayState {
+        link_code: fake_link_code(),
+        polls: polls.into(),
+        ..LinkRelayState::default()
+    }));
+    let start = |AxumState(shared): AxumState<LinkRelayShared>, body: String| async move {
+        let body: Value = serde_json::from_str(&body).expect("start body is JSON");
+        let ok = verify_link_body(&body, "quaxar-link-v1");
+        let mut state = shared.lock().expect("state");
+        state.starts.push(body);
+        if !ok {
+            return (
+                StatusCode::UNAUTHORIZED,
+                json!({"error": "bad_signature", "message": "bad"}).to_string(),
+            );
+        }
+        let reply = json!({
+            "link_code": state.link_code,
+            "user_code": "BCDF-GHJK",
+            "url": "https://dashboard.quaxar.xyz/link?code=BCDF-GHJK",
+            "expires_in": 600,
+            "interval": 1,
+        });
+        (StatusCode::OK, reply.to_string())
+    };
+    let poll = |AxumState(shared): AxumState<LinkRelayShared>, body: String| async move {
+        let body: Value = serde_json::from_str(&body).expect("poll body is JSON");
+        let mut state = shared.lock().expect("state");
+        let known = body == json!({"link_code": state.link_code});
+        state.poll_bodies.push(body);
+        if !known {
+            return (
+                StatusCode::NOT_FOUND,
+                json!({"error": "unknown_code"}).to_string(),
+            );
+        }
+        let reply = if state.polls.len() > 1 {
+            state.polls.pop_front().expect("poll answer")
+        } else {
+            state
+                .polls
+                .front()
+                .cloned()
+                .unwrap_or(json!({"status": "pending"}))
+        };
+        (StatusCode::OK, reply.to_string())
+    };
+    let remove = |AxumState(shared): AxumState<LinkRelayShared>, body: String| async move {
+        let body: Value = serde_json::from_str(&body).expect("remove body is JSON");
+        let ok = verify_link_body(&body, "quaxar-unlink-v1");
+        shared.lock().expect("state").removes.push(body);
+        if ok {
+            (StatusCode::OK, json!({"status": "removed"}).to_string())
+        } else {
+            (
+                StatusCode::UNAUTHORIZED,
+                json!({"error": "bad_signature"}).to_string(),
+            )
+        }
+    };
+    let router = axum::Router::new()
+        .route("/v1/link/start", post(start))
+        .route("/v1/link/poll", post(poll))
+        .route("/v1/link/remove", post(remove))
+        .with_state(Arc::clone(&shared));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let relay = RelayUrl::parse_loopback_for_tests(&format!("ws://127.0.0.1:{port}/v1/connect"))
+        .expect("loopback relay");
+    (relay, shared)
+}
+
+fn link_controller(relay: RelayUrl) -> Arc<PublicUrl> {
+    PublicUrl::new(PublicUrlConfig {
+        enabled: false,
+        name: None,
+        relay,
+        key: KeyLocation::Memory,
+    })
+}
+
+/// Call the `public_url` RPC (blocking, as the dispatcher does) and return
+/// the result as JSON text.
+async fn link_rpc(public_url: &Arc<PublicUrl>, params: Value) -> Result<Value, String> {
+    let handle = public_url.handle();
+    tokio::task::spawn_blocking(move || {
+        handle
+            .rpc(&::protocol::JsonValue::from(params))
+            .map(|value| serde_json::to_value(&value).expect("json"))
+            .map_err(|status| format!("{status:?}"))
+    })
+    .await
+    .expect("join")
+}
+
+async fn wait_for_login(public_url: &Arc<PublicUrl>, wanted: &str) -> Value {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let status = link_rpc(public_url, json!({"action": "login_status"}))
+            .await
+            .expect("login_status");
+        if status["login"] == wanted {
+            return status;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "login never became {wanted}: {status}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn login_goes_pending_then_linked_and_never_shows_the_link_code() {
+    let (relay, shared) = start_link_relay(vec![
+        json!({"status": "pending"}),
+        json!({"status": "linked", "email": "a***@gmail.com"}),
+    ])
+    .await;
+    let public_url = link_controller(relay);
+    let link_code = shared.lock().expect("state").link_code.clone();
+    let mut outputs = Vec::new();
+
+    let status = link_rpc(&public_url, json!({})).await.expect("status");
+    assert_eq!(status["login"], "none", "{status}");
+    let none = link_rpc(&public_url, json!({"action": "login_status"}))
+        .await
+        .expect("login_status");
+    assert_eq!(
+        none,
+        json!({"login": "none", "email": null, "url": null, "user_code": null, "expires_at": null, "last_error": null})
+    );
+
+    let login = link_rpc(&public_url, json!({"action": "login"}))
+        .await
+        .expect("login");
+    assert_eq!(
+        login,
+        json!({
+            "user_code": "BCDF-GHJK",
+            "url": "https://dashboard.quaxar.xyz/link?code=BCDF-GHJK",
+            "expires_in": 600,
+        })
+    );
+    outputs.push(login);
+    // The relay verified the signed start body (it answered 200).
+    {
+        let state = shared.lock().expect("state");
+        assert_eq!(state.starts.len(), 1);
+        assert_eq!(
+            state.starts[0]["public_key"].as_str(),
+            public_url.status().public_key.as_deref()
+        );
+    }
+
+    let pending = link_rpc(&public_url, json!({"action": "login_status"}))
+        .await
+        .expect("login_status");
+    assert_eq!(pending["login"], "pending", "{pending}");
+    assert_eq!(pending["user_code"], "BCDF-GHJK");
+    assert!(pending["expires_at"].as_u64().is_some());
+    outputs.push(pending);
+    // A second login while one is pending returns the same code.
+    let again = link_rpc(&public_url, json!({"action": "login"}))
+        .await
+        .expect("login");
+    assert_eq!(again["user_code"], "BCDF-GHJK");
+    assert_eq!(shared.lock().expect("state").starts.len(), 1);
+    outputs.push(again);
+
+    let linked = wait_for_login(&public_url, "linked").await;
+    assert_eq!(linked["email"], "a***@gmail.com", "{linked}");
+    outputs.push(linked);
+    let status = link_rpc(&public_url, json!({"action": "status"}))
+        .await
+        .expect("status");
+    assert_eq!(status["login"], "linked");
+    outputs.push(status);
+    {
+        let state = shared.lock().expect("state");
+        assert!(state.poll_bodies.len() >= 2, "polled until linked");
+        assert!(
+            state
+                .poll_bodies
+                .iter()
+                .all(|body| *body == json!({"link_code": link_code}))
+        );
+    }
+    // Polling stopped once linked.
+    let polls = shared.lock().expect("state").poll_bodies.len();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(shared.lock().expect("state").poll_bodies.len(), polls);
+
+    let logout = link_rpc(&public_url, json!({"action": "logout"}))
+        .await
+        .expect("logout");
+    assert_eq!(logout["login"], "none", "{logout}");
+    assert_eq!(logout["logged_out"], true);
+    outputs.push(logout);
+    assert_eq!(shared.lock().expect("state").removes.len(), 1);
+
+    for output in outputs {
+        assert!(
+            !output.to_string().contains(&link_code),
+            "link code leaked: {output}"
+        );
+        assert!(output.get("link_code").is_none());
+    }
+    assert!(!format!("{public_url:?}").contains(&link_code));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn login_expired_and_denied_stop_polling() {
+    for (answer, state) in [("expired", "expired"), ("denied", "denied")] {
+        let (relay, shared) = start_link_relay(vec![json!({"status": answer})]).await;
+        let public_url = link_controller(relay);
+        link_rpc(&public_url, json!({"action": "login"}))
+            .await
+            .expect("login");
+        let status = wait_for_login(&public_url, state).await;
+        assert_eq!(status["email"], Value::Null, "{status}");
+        let polls = shared.lock().expect("state").poll_bodies.len();
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert_eq!(
+            shared.lock().expect("state").poll_bodies.len(),
+            polls,
+            "{answer}: polling must stop"
+        );
+        // A new login starts a new link.
+        link_rpc(&public_url, json!({"action": "login"}))
+            .await
+            .expect("login again");
+        assert_eq!(shared.lock().expect("state").starts.len(), 2);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn login_against_an_unreachable_relay_reports_an_error() {
+    // Nothing listens on this port once the listener is dropped.
+    let port = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind")
+        .local_addr()
+        .expect("addr")
+        .port();
+    let relay = RelayUrl::parse_loopback_for_tests(&format!("ws://127.0.0.1:{port}/v1/connect"))
+        .expect("relay");
+    let public_url = link_controller(relay);
+    let error = link_rpc(&public_url, json!({"action": "login"}))
+        .await
+        .expect_err("unreachable");
+    assert!(error.contains("cannot connect"), "{error}");
+    let status = link_rpc(&public_url, json!({"action": "login_status"}))
+        .await
+        .expect("login_status");
+    assert_eq!(status["login"], "error");
+    assert!(
+        status["last_error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("cannot connect")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn login_required_and_name_limit_stop_the_client() {
+    let _lock = lane_counter_lock();
+    for code in ["login_required", "name_limit"] {
+        let mut relay = FakeRelay::start(Mode::Error(code)).await;
+        let public_url = PublicUrl::new(relay.config(None));
+        public_url.install_router(test_router(&TestDispatcher::default()));
+        public_url
+            .start(Some("my-custom-1".to_owned()))
+            .expect("start");
+        let conn = relay.next_conn().await;
+        assert_eq!(conn.hello["name"], "my-custom-1");
+        let status = wait_for(&public_url, |status| status.state == State::Error).await;
+        let error = status.last_error.unwrap_or_default();
+        assert!(error.contains(code), "{code}: {error}");
+        assert!(error.ends_with(": no"), "relay message kept: {error}");
+        relay.no_new_conn(Duration::from_secs(3)).await;
+    }
+}
+
+#[test]
+fn link_actions_reject_a_name() {
+    let public_url = link_controller(
+        RelayUrl::parse_loopback_for_tests("ws://127.0.0.1:9/v1/connect").expect("relay"),
+    );
+    for action in ["login", "login_status", "logout"] {
+        let params = ::protocol::JsonValue::from(json!({"action": action, "name": "x-y-z"}));
+        assert!(public_url.handle().rpc(&params).is_err(), "{action}");
+    }
 }
