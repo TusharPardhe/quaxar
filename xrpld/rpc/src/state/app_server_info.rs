@@ -3037,19 +3037,13 @@ impl<V: AppServerInfoView> crate::state::feature::FeatureSource for ApplicationS
         self.view.amendment_status().feature_json(feature, is_admin)
     }
     fn veto_feature(&self, feature: Uint256) {
-        self.view
-            .amendment_status()
-            .set_vote(feature, app::AmendmentVote::Down);
+        // rippled AmendmentTable::veto: saved to wallet.db FeatureVotes.
+        self.view.amendment_status().veto(feature);
     }
     fn unveto_feature(&self, feature: Uint256) {
-        if let Some(registered) = protocol::registered_feature(&feature) {
-            let vote = match registered.vote {
-                protocol::RegisteredFeatureVote::DefaultYes => app::AmendmentVote::Up,
-                protocol::RegisteredFeatureVote::DefaultNo => app::AmendmentVote::Down,
-                protocol::RegisteredFeatureVote::Obsolete => app::AmendmentVote::Obsolete,
-            };
-            self.view.amendment_status().set_vote(feature, vote);
-        }
+        // rippled AmendmentTable::unVeto: a rejected amendment becomes
+        // accepted (also for DefaultNo amendments), saved to wallet.db.
+        self.view.amendment_status().unveto(feature);
     }
     fn majority_timestamps(&self) -> BTreeMap<Uint256, i64> {
         self.view.amendment_status().majority_timestamps()

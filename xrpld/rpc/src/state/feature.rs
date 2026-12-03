@@ -126,7 +126,7 @@ pub fn do_feature<S: FeatureSource>(request: &FeatureRequest<'_>, source: &S) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use app::{AmendmentStatus, AmendmentVote};
+    use app::AmendmentStatus;
 
     impl FeatureSource for AmendmentStatus {
         fn feature_table_json(&self, is_admin: bool) -> JsonValue {
@@ -138,11 +138,11 @@ mod tests {
         }
 
         fn veto_feature(&self, feature: Uint256) {
-            self.set_vote(feature, AmendmentVote::Down);
+            self.veto(feature);
         }
 
         fn unveto_feature(&self, feature: Uint256) {
-            self.set_vote(feature, AmendmentVote::Up);
+            self.unveto(feature);
         }
 
         fn majority_timestamps(&self) -> BTreeMap<Uint256, i64> {

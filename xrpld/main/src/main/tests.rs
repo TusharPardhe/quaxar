@@ -72,6 +72,148 @@ fn cli_unknown_command_helpers_detect_command_and_suggest_close_matches() {
     assert_eq!(suggestions, vec!["log-level", "log-rotate"]);
 }
 
+fn strings(values: &[&str]) -> Vec<String> {
+    values.iter().map(|value| (*value).to_owned()).collect()
+}
+
+#[test]
+fn cli_suggestions_come_from_the_clap_definition() {
+    let names: Vec<String> = quaxar_cli::command_names()
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    // Snapshot and new commands are known (they used to be missing from a
+    // hard-coded list).
+    assert_eq!(
+        command_suggestions("export-snapshots", &names),
+        vec!["export-snapshot"]
+    );
+    assert!(command_suggestions("book-offer", &names).contains(&"book-offers"));
+    assert!(command_suggestions("amendment", &names).contains(&"amendments"));
+    // Underscore spelling of a dashed command.
+    assert!(command_suggestions("sync_status", &names).contains(&"sync-status"));
+    assert_eq!(command_suggestions("stauts", &names), vec!["status"]);
+    // Unrelated words get no suggestion.
+    assert!(command_suggestions("bogus", &names).is_empty());
+}
+
+#[test]
+fn cli_entry_routes_subcommands_positional_rpc_and_startup_flags() {
+    use super::cli_entry::{Startup, entry, is_rpc_method};
+    assert!(is_rpc_method("server_info"));
+    assert!(is_rpc_method("account_info"));
+    assert!(
+        is_rpc_method("ledger_data"),
+        "quaxar-registered methods pass through"
+    );
+    assert!(!is_rpc_method("status"));
+    assert!(!is_rpc_method("stauts"));
+
+    // Startup flags only: start the node.
+    let startup = strings(&["quaxar", "--conf", "q.cfg", "--standalone", "--start"]);
+    assert_eq!(entry(startup.clone()), Startup::Node(startup));
+    let conf_only = strings(&["quaxar", "--conf", "q.cfg"]);
+    assert_eq!(entry(conf_only.clone()), Startup::Node(conf_only));
+    // `run` strips itself and starts the node with the rest.
+    assert_eq!(
+        entry(strings(&["quaxar", "run", "--conf", "q.cfg", "--start"])),
+        Startup::Node(strings(&["quaxar", "--conf", "q.cfg", "--start"]))
+    );
+    // Unknown command and bad flags on a known command are usage errors (2).
+    assert_eq!(entry(strings(&["quaxar", "stauts"])), Startup::Exit(2));
+    assert_eq!(
+        entry(strings(&["quaxar", "export-snapshot", "--bogus"])),
+        Startup::Exit(2)
+    );
+    assert_eq!(
+        entry(strings(&["quaxar", "status", "--bogus"])),
+        Startup::Exit(2)
+    );
+    // Positional rippled-style call: bad parameters exit 2 without sending,
+    // an unreachable node exits 1.
+    assert_eq!(
+        entry(strings(&[
+            "quaxar",
+            "--rpc-url",
+            "http://127.0.0.1:9",
+            "account_tx"
+        ])),
+        Startup::Exit(2)
+    );
+    assert_eq!(
+        entry(strings(&[
+            "quaxar",
+            "--rpc-url",
+            "http://127.0.0.1:9",
+            "server_info"
+        ])),
+        Startup::Exit(1)
+    );
+    // The account_tx panic: fewer than five arguments used to panic.
+    assert_eq!(
+        entry(strings(&[
+            "quaxar",
+            "--rpc-url",
+            "http://127.0.0.1:9",
+            "account_tx",
+            "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+        ])),
+        Startup::Exit(1)
+    );
+}
+
+#[test]
+fn positional_rpc_keeps_negative_numbers_as_parameters() {
+    let (flags, params, rpc_url, _) = super::cli_entry::split_positional_args(&strings(&[
+        "quaxar",
+        "--conf",
+        "q.cfg",
+        "account_tx",
+        "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+        "-1",
+        "-1",
+        "--rpc_port",
+        "5006",
+        "--json",
+        "--rpc-url",
+        "http://h:1",
+    ]));
+    assert_eq!(
+        flags,
+        strings(&["quaxar", "--conf", "q.cfg", "--rpc_port", "5006"])
+    );
+    assert_eq!(
+        params,
+        strings(&[
+            "account_tx",
+            "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+            "-1",
+            "-1"
+        ])
+    );
+    assert_eq!(rpc_url.as_deref(), Some("http://h:1"));
+}
+
+#[test]
+fn positional_rpc_reads_endpoint_and_admin_credentials_from_config() {
+    let dir = TempDir::new().expect("tempdir");
+    let conf = dir.path().join("quaxar.cfg");
+    fs::write(
+        &conf,
+        "[server]\nport_rpc\n\n[port_rpc]\nport = 5999\nip = 127.0.0.1\nadmin = 127.0.0.1\nprotocol = http\nadmin_user = alice\nadmin_password = pw\n",
+    )
+    .expect("write config");
+    let rpc = super::cli_entry::rpc_from_config(&conf).expect("rpc target");
+    assert_eq!(rpc.url, "http://127.0.0.1:5999/");
+    assert_eq!(rpc.admin_user.as_deref(), Some("alice"));
+    assert_eq!(rpc.admin_password.as_deref(), Some("pw"));
+    // --rpc-url wins over the config.
+    assert_eq!(
+        super::cli_entry::build_rpc(Some("http://h:1"), Some(&conf)).url,
+        "http://h:1"
+    );
+}
+
 #[test]
 fn replay_values_are_not_treated_as_cli_subcommands() {
     let args = vec![

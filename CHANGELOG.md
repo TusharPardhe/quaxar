@@ -16,6 +16,30 @@ and this project adheres to [Conventional Commits](https://www.conventionalcommi
   admin; only five request headers pass; body/message 1 MiB, 256 streams and
   30 s caps. The Ed25519 name key is `[database_path]/public_url.key` (0600,
   never overwritten, refused if readable by others).
+- CLI overhaul (`quaxar-cli`). One output style for every command (2-space
+  layout, quaxar.xyz colours, borderless tables, `error:`/`hint:` messages
+  that name the URL), a QUAXAR banner, and `--json` / `--no-color` global
+  flags (`NO_COLOR` and non-terminal output also disable colour). Exit codes
+  are 0 ok, 1 failure, 2 usage error, 3 `health` degraded. See docs/CLI.md.
+- New commands: `account info|lines|offers|objects|nfts|channels|currencies|tx`,
+  `tx`, `submit` (blob, or sign-and-submit to a local node only), `sign`,
+  `simulate`, `wallet-propose`, `book-offers`, `amm-info`, `gateway-balances`,
+  `deposit-authorized`, `noripple-check`, `ledger-entry`, `ledger-accept`,
+  `ledger-request`, `peer-reservations add|del|list`, `manifest`, `logs [-f]`,
+  `completions <shell>`, `run` (start the node; `run --help` lists the
+  startup flags), `status --watch`, `amendments show` and
+  `amendments vote <name> accept|reject`. `server-info`, `get-counts`,
+  `fetch-info`, `consensus-info` and the other raw-JSON views are formatted;
+  `--raw` / `--json` give the JSON.
+- rippled-style positional commands: `quaxar server_info`,
+  `quaxar account_info <address>`, `quaxar feature <name> reject`, ...
+  `rpc_cmd_to_json` now parses every rippled `kCommandArray` method with
+  rippled's parameter positions and adds the config port's
+  `admin_user`/`admin_password`.
+- `quaxar cli` runs every command with arguments, keeps history in
+  `~/.quaxar_history`, and asks before `stop` and amendment votes.
+- `--limit N` on `peers`, `validators` and `amendments`.
+
 - `[debug_logfile]` is honoured, as in rippled. A `quaxar-log-writer` thread
   writes the node log to that file through a bounded queue (lines are dropped
   and counted, never blocking) and rotates it at 256 MB, keeping 8 files.
@@ -175,6 +199,31 @@ and this project adheres to [Conventional Commits](https://www.conventionalcommi
   target. (#123)
 
 ### Fixed
+
+- Amendment votes are saved in wallet.db (`FeatureVotes`) and survive
+  restarts, as in rippled's AmendmentTable. `[amendments]` and
+  `[veto_amendments]` (`<id> <name>` lines) are copied into wallet.db on the
+  first start; after that wallet.db wins. Before, votes changed with
+  `feature ... vetoed` were lost on restart and `[veto_amendments]` was
+  ignored.
+- `feature {"vetoed": false}` on a DefaultNo amendment now votes for it, as
+  rippled's `unVeto` does; it used to reset the vote to the default (still
+  reject). `feature` is a user method again (rippled Role::USER); vote
+  details and voting stay admin-only.
+- `quaxar account_tx <account>` with fewer than five arguments panicked.
+- Bad flags on `export-snapshot`, `load-snapshot`, `sign-snapshot` and
+  `snapshot-keygen` printed "Unknown command"; the command list for errors and
+  suggestions now comes from the clap definition.
+- `config`, `doctor`, `benchmark` and `validator-keys` exit 1 when they fail;
+  `health` exits 3 when the node is degraded (rippled `/health` rules).
+- `config` no longer rejects `[node_db] type = Memory` (or `none`), which the
+  node accepts.
+- `validators` and `amendments` no longer cut the list at 20 and 15 entries;
+  peer addresses and versions no longer panic on multi-byte text.
+- `benchmark` measured an XOR loop labelled SHA-512; it now times SHA-512-half
+  and secp256k1/ed25519 signing and verification.
+- `quaxar doctor` checked a hard-coded port 5055; it now checks the RPC URL in
+  use and that `[database_path]` is writable.
 
 - rippled sync to `7057cff334` (Dec 1 2026,
   [notes](docs/incidents/2026-12-03-rippled-dec-2026-sync.md)):

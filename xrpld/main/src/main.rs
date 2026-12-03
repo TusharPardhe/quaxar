@@ -9,7 +9,6 @@ use basics::base_uint::Uint256;
 use basics::basic_config::BasicConfig;
 use basics::uptime_clock::UptimeClock;
 use indicatif::{ProgressBar, ProgressStyle};
-use rpc::rpc_cmd_to_json;
 use server::{ServerRuntime, ServerRuntimeBuildReport};
 #[cfg(test)]
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -260,35 +259,6 @@ const STARTUP_VALUE_FLAGS: &[&str] = &[
     "--job-queue-threads",
 ];
 
-/// Try to parse CLI subcommands. Returns Some(ExitCode) if a subcommand was
-/// handled, None if the node should start normally.
-/// Resolve the RPC URL: if user passed --url explicitly, use it.
-/// Otherwise, try to parse the config file to find the HTTP admin port.
-fn resolve_rpc_url(parsed: &quaxar_cli::Cli) -> String {
-    // If user explicitly set --rpc-url (not the default), use it as-is
-    if parsed.rpc_url != "http://127.0.0.1:5005" {
-        return parsed.rpc_url.clone();
-    }
-
-    // Try to find config and extract the RPC port
-    let conf_path = parsed.conf.as_deref().unwrap_or_else(|| {
-        if std::path::Path::new("quaxar.cfg").exists() {
-            "quaxar.cfg"
-        } else {
-            ""
-        }
-    });
-
-    if !conf_path.is_empty()
-        && let Ok(content) = std::fs::read_to_string(conf_path)
-        && let Some(url) = parse_rpc_url_from_config(&content)
-    {
-        return url;
-    }
-
-    parsed.rpc_url.clone()
-}
-
 /// Parse config to find the first port with protocol = http
 fn parse_rpc_url_from_config(content: &str) -> Option<String> {
     let mut in_port_section = false;
@@ -359,280 +329,6 @@ fn parse_rpc_url_from_config(content: &str) -> Option<String> {
     None
 }
 
-fn try_cli_subcommand() -> Option<ExitCode> {
-    use clap::{CommandFactory, Parser, error::ErrorKind};
-
-    let args: Vec<String> = std::env::args().collect();
-    if args.len() < 2 {
-        let _ = quaxar_cli::Cli::command().print_help();
-        println!();
-        return Some(ExitCode::SUCCESS);
-    }
-
-    // Known subcommands
-    let subcommands = [
-        "status",
-        "health",
-        "peers",
-        "sync-status",
-        "rpc",
-        "ping",
-        "server-info",
-        "server-state",
-        "server-definitions",
-        "ledger-closed",
-        "ledger-current",
-        "ledger-header",
-        "fetch-info",
-        "get-counts",
-        "can-delete",
-        "log-rotate",
-        "random",
-        "validator-info",
-        "validator-list-sites",
-        "unl-list",
-        "consensus-info",
-        "tx-reduce-relay",
-        "db-stats",
-        "log-level",
-        "config",
-        "doctor",
-        "version",
-        "validators",
-        "amendments",
-        "fee",
-        "ledger",
-        "account",
-        "stop",
-        "connect",
-        "benchmark",
-        "validator-keys",
-        "cli",
-        "help",
-        "--help",
-        "-h",
-        "--version",
-        "-V",
-    ];
-
-    let parsed = match quaxar_cli::Cli::try_parse() {
-        Ok(parsed) => parsed,
-        Err(err)
-            if matches!(
-                err.kind(),
-                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
-            ) =>
-        {
-            let _ = err.print();
-            return Some(ExitCode::SUCCESS);
-        }
-        Err(err)
-            if args
-                .iter()
-                .skip(1)
-                .any(|arg| subcommands.contains(&arg.as_str())) =>
-        {
-            let _ = err.print();
-            return Some(ExitCode::FAILURE);
-        }
-        Err(err)
-            if matches!(
-                err.kind(),
-                ErrorKind::UnknownArgument | ErrorKind::InvalidSubcommand
-            ) =>
-        {
-            if let Some(command) = first_command_like_arg(&args, STARTUP_VALUE_FLAGS) {
-                print_unknown_command(command, &subcommands);
-                return Some(ExitCode::FAILURE);
-            }
-            // No subcommand found — likely node startup flags (--start, --valid, etc.)
-            // Fall through to the node startup path where parse_bootstrap_args handles them.
-            return None;
-        }
-        Err(err) => {
-            let _ = err.print();
-            return Some(ExitCode::FAILURE);
-        }
-    };
-    let url = resolve_rpc_url(&parsed);
-    let url = url.as_str();
-    let cmd = parsed.command?;
-
-    let ok = match cmd {
-        quaxar_cli::Command::Status => quaxar_cli::status::run(url),
-        quaxar_cli::Command::Health => {
-            if !quaxar_cli::health::run(url) {
-                return Some(ExitCode::FAILURE);
-            }
-            true
-        }
-        quaxar_cli::Command::Peers => quaxar_cli::peers::run(url),
-        quaxar_cli::Command::SyncStatus => quaxar_cli::sync_status::run(url),
-        quaxar_cli::Command::Rpc {
-            method,
-            params,
-            raw,
-        } => quaxar_cli::rpc_cmd::run(url, &method, params.as_deref(), raw),
-        quaxar_cli::Command::Ping => quaxar_cli::rpc_cmd::run_no_params(url, "ping"),
-        quaxar_cli::Command::ServerInfo => quaxar_cli::rpc_cmd::run_no_params(url, "server_info"),
-        quaxar_cli::Command::ServerState => quaxar_cli::rpc_cmd::run_no_params(url, "server_state"),
-        quaxar_cli::Command::ServerDefinitions => {
-            quaxar_cli::rpc_cmd::run_no_params(url, "server_definitions")
-        }
-        quaxar_cli::Command::LedgerClosed => {
-            quaxar_cli::rpc_cmd::run_no_params(url, "ledger_closed")
-        }
-        quaxar_cli::Command::LedgerCurrent => {
-            quaxar_cli::rpc_cmd::run_no_params(url, "ledger_current")
-        }
-        quaxar_cli::Command::LedgerHeader => {
-            quaxar_cli::rpc_cmd::run_no_params(url, "ledger_header")
-        }
-        quaxar_cli::Command::FetchInfo => quaxar_cli::rpc_cmd::run_no_params(url, "fetch_info"),
-        quaxar_cli::Command::GetCounts => quaxar_cli::rpc_cmd::run_no_params(url, "get_counts"),
-        quaxar_cli::Command::CanDelete { value } => {
-            quaxar_cli::rpc_cmd::run_can_delete(url, value.as_deref())
-        }
-        quaxar_cli::Command::LogRotate => quaxar_cli::rpc_cmd::run_logrotate(url),
-        quaxar_cli::Command::Random => quaxar_cli::rpc_cmd::run_no_params(url, "random"),
-        quaxar_cli::Command::ValidatorInfo => {
-            quaxar_cli::rpc_cmd::run_no_params(url, "validator_info")
-        }
-        quaxar_cli::Command::ValidatorListSites => {
-            quaxar_cli::rpc_cmd::run_no_params(url, "validator_list_sites")
-        }
-        quaxar_cli::Command::UnlList => quaxar_cli::rpc_cmd::run_no_params(url, "unl_list"),
-        quaxar_cli::Command::ConsensusInfo => {
-            quaxar_cli::rpc_cmd::run_no_params(url, "consensus_info")
-        }
-        quaxar_cli::Command::TxReduceRelay => {
-            quaxar_cli::rpc_cmd::run_no_params(url, "tx_reduce_relay")
-        }
-        quaxar_cli::Command::DbStats => quaxar_cli::db_stats::run(url, parsed.conf.as_deref()),
-        quaxar_cli::Command::LogLevel { level } => {
-            quaxar_cli::log_level::run(url, level.as_deref())
-        }
-        quaxar_cli::Command::ConfigCheck => {
-            quaxar_cli::config_check::run(parsed.conf.as_deref());
-            true
-        }
-        quaxar_cli::Command::Doctor => {
-            quaxar_cli::doctor::run(url, parsed.conf.as_deref());
-            true
-        }
-        quaxar_cli::Command::Version => {
-            quaxar_cli::version::run();
-            true
-        }
-        quaxar_cli::Command::Validators => quaxar_cli::validators::run(url),
-        quaxar_cli::Command::Amendments => quaxar_cli::amendments::run(url),
-        quaxar_cli::Command::Fee => quaxar_cli::fee::run(url),
-        quaxar_cli::Command::Ledger { seq } => quaxar_cli::ledger_cmd::run(url, seq),
-        quaxar_cli::Command::Account { address } => quaxar_cli::account::run(url, &address),
-        quaxar_cli::Command::Stop => quaxar_cli::stop::run(url),
-        quaxar_cli::Command::Connect { address } => {
-            let result = quaxar_cli::rpc_call(url, "connect", serde_json::json!({"ip": address}));
-            match result {
-                Ok(_) => {
-                    println!(
-                        "  {} Connect request sent to {}",
-                        console::Style::new().green().apply_to("●"),
-                        address
-                    );
-                    true
-                }
-                Err(e) => {
-                    eprintln!("  {} {}", console::Style::new().red().apply_to("●"), e);
-                    false
-                }
-            }
-        }
-        quaxar_cli::Command::Benchmark => {
-            quaxar_cli::benchmark::run();
-            true
-        }
-        quaxar_cli::Command::Cli => {
-            quaxar_cli::interactive::run(url);
-            true
-        }
-        quaxar_cli::Command::ValidatorKeys { action } => {
-            use quaxar_cli::ValidatorKeysAction;
-            match action {
-                ValidatorKeysAction::Generate => quaxar_cli::validator_keys::run_generate(),
-                ValidatorKeysAction::CreateToken { secret } => {
-                    quaxar_cli::validator_keys::run_create_token(secret.as_deref())
-                }
-                ValidatorKeysAction::Sign { data } => quaxar_cli::validator_keys::run_sign(&data),
-                ValidatorKeysAction::Revoke => quaxar_cli::validator_keys::run_revoke(),
-                ValidatorKeysAction::Show => quaxar_cli::validator_keys::run_show(),
-                ValidatorKeysAction::SetDomain { domain } => {
-                    quaxar_cli::validator_keys::run_set_domain(&domain)
-                }
-                ValidatorKeysAction::AttestDomain => quaxar_cli::validator_keys::run_attest_domain(),
-            }
-            true
-        }
-        quaxar_cli::Command::ExportSnapshot { output } => run_export_snapshot(url, &output),
-        quaxar_cli::Command::LoadSnapshot {
-            input,
-            trusted_keys,
-            require_signature,
-            check_ledger,
-        } => {
-            match snapshot_trust::verify_before_load(
-                std::path::Path::new(&input),
-                &trusted_keys,
-                require_signature,
-                check_ledger.as_deref(),
-            ) {
-                Ok(passed) => {
-                    for line in passed {
-                        println!("  ● verified: {line}");
-                    }
-                    run_load_snapshot(&input, parsed.conf.as_deref())
-                }
-                Err(error) => {
-                    eprintln!("  ● snapshot not loaded: {error}");
-                    false
-                }
-            }
-        }
-        quaxar_cli::Command::SignSnapshot { input, key_file } => {
-            match snapshot_trust::read_key_file(std::path::Path::new(&key_file)).and_then(|key| {
-                nodestore::snapshot::signature::sign_file(std::path::Path::new(&input), &key)
-                    .map_err(|e| e.to_string())
-            }) {
-                Ok(path) => {
-                    println!("  ● wrote {}", path.display());
-                    true
-                }
-                Err(error) => {
-                    eprintln!("  ● {error}");
-                    false
-                }
-            }
-        }
-        quaxar_cli::Command::SnapshotKeygen { output } => {
-            match snapshot_trust::keygen(std::path::Path::new(&output)) {
-                Ok(public) => {
-                    println!("  ● wrote {output} (keep it private)");
-                    println!("  ● public key: {public}");
-                    true
-                }
-                Err(error) => {
-                    eprintln!("  ● {error}");
-                    false
-                }
-            }
-        }
-    };
-    Some(if ok {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    })
-}
-
 fn first_command_like_arg<'a>(args: &'a [String], value_flags: &[&str]) -> Option<&'a str> {
     let mut index = 1;
     while index < args.len() {
@@ -654,38 +350,18 @@ fn first_command_like_arg<'a>(args: &'a [String], value_flags: &[&str]) -> Optio
     None
 }
 
-fn print_unknown_command(command: &str, subcommands: &[&str]) {
-    eprintln!(
-        "  {} Unknown command: {command}",
-        console::Style::new().red().apply_to("●")
-    );
-
-    let suggestions = command_suggestions(command, subcommands);
-    if !suggestions.is_empty() {
-        eprintln!(
-            "    Did you mean {}?",
-            suggestions
-                .iter()
-                .map(|suggestion| format!("`{suggestion}`"))
-                .collect::<Vec<_>>()
-                .join(" or ")
-        );
-    }
-
-    eprintln!("    Run `quaxar --help` to see available commands.");
-}
-
-fn command_suggestions<'a>(command: &str, subcommands: &'a [&str]) -> Vec<&'a str> {
-    let normalized = command.to_ascii_lowercase();
+fn command_suggestions<'a, S: AsRef<str>>(command: &str, subcommands: &'a [S]) -> Vec<&'a str> {
+    let normalized = command.to_ascii_lowercase().replace('_', "-");
     let singular = normalized.strip_suffix('s').unwrap_or(&normalized);
     let mut suggestions = subcommands
         .iter()
-        .copied()
+        .map(AsRef::as_ref)
         .filter(|candidate| {
             let candidate = candidate.to_ascii_lowercase();
             candidate.starts_with(singular)
                 || candidate.contains(singular)
-                || levenshtein_distance(&normalized, &candidate) <= 3
+                || levenshtein_distance(&normalized, &candidate)
+                    <= (normalized.len() / 3).clamp(1, 3)
         })
         .take(3)
         .collect::<Vec<_>>();
@@ -774,13 +450,13 @@ fn main() -> ExitCode {
     // Initialize structured logging
     // Check for CLI subcommands first (status, health, peers, etc.)
     // If a subcommand is present, run it and exit without starting the node.
-    if let Some(exit) = try_cli_subcommand() {
-        return exit;
-    }
+    let args = match cli_entry::entry(std::env::args().collect()) {
+        cli_entry::Startup::Exit(code) => return ExitCode::from(code),
+        cli_entry::Startup::Node(args) => args,
+    };
 
     use tracing_subscriber::prelude::*;
 
-    let args: Vec<String> = std::env::args().collect();
     let options = match parse_bootstrap_args(args) {
         Ok(options) => options,
         Err(error) => {
@@ -860,7 +536,12 @@ fn main() -> ExitCode {
     let start_time = Instant::now();
 
     if !options.rpc_parameters.is_empty() {
-        return run_rpc_client(options);
+        // Positional RPC commands are handled by cli_entry before logging
+        // starts; reaching here means e.g. `quaxar --conf x --rpc foo`.
+        return ExitCode::from(cli_entry::send_positional(
+            &cli_entry::build_rpc(None, Some(&options.config_path)),
+            &options.rpc_parameters,
+        ));
     }
 
     // Server mode
@@ -1672,108 +1353,12 @@ fn bind_server_runtime_into_root<D>(
     report.fd_required = root.fd_required();
 }
 
-fn run_rpc_client(options: AppBootstrapOptions) -> ExitCode {
-    let config = match load_basic_config_file(&options.config_path) {
-        Ok(config) => config,
-        Err(error) => {
-            tracing::error!(target: "main", %error, "Configuration error");
-            return ExitCode::from(1);
-        }
-    };
-
-    // rippled RPCCall: the client endpoint is the configured admin client
-    // port (ServerHandler setup_Client), overridden by --rpc_ip/--rpc_port.
-    let client_setup = app::ServerPortsSetup::from_config(&config, false)
-        .ok()
-        .and_then(|setup| setup.client);
-    let rpc_ip = options.rpc_ip.clone().unwrap_or_else(|| {
-        client_setup
-            .as_ref()
-            .map_or_else(|| "127.0.0.1".to_owned(), |client| client.ip.clone())
-    });
-    let rpc_port = options
-        .rpc_port
-        .unwrap_or_else(|| client_setup.as_ref().map_or(5005, |client| client.port));
-    let scheme = if client_setup.as_ref().is_some_and(|client| client.secure) {
-        "https"
-    } else {
-        "http"
-    };
-
-    let request_json = match rpc_cmd_to_json(&options.rpc_parameters, 1) {
-        Ok(json) => json,
-        Err(status) => {
-            tracing::error!(target: "main", message = status.message(), "RPC command error");
-            return ExitCode::from(1);
-        }
-    };
-
-    let mut request_json = request_json;
-    if let Some(client) = client_setup.as_ref() {
-        // rippled adds the client port's admin credentials to the request.
-        use protocol::JsonValue;
-        if let JsonValue::Object(request) = &mut request_json
-            && let Some(JsonValue::Array(params)) = request.get_mut("params")
-            && let Some(JsonValue::Object(params)) = params.get_mut(0)
-        {
-            if !client.admin_user.is_empty() {
-                params.insert(
-                    "admin_user".to_owned(),
-                    JsonValue::String(client.admin_user.clone()),
-                );
-            }
-            if !client.admin_password.is_empty() {
-                params.insert(
-                    "admin_password".to_owned(),
-                    JsonValue::String(client.admin_password.clone()),
-                );
-            }
-        }
-    }
-    // A self-signed admin port certificate is the norm; the CLI talks to its
-    // own node.
-    let client = reqwest::blocking::Client::builder()
-        .danger_accept_invalid_certs(true)
-        .build()
-        .unwrap_or_else(|_| reqwest::blocking::Client::new());
-    let url = format!("{scheme}://{rpc_ip}:{rpc_port}/");
-
-    let body = serde_json::to_string(&request_json).unwrap();
-
-    let mut request = client
-        .post(&url)
-        .header("Content-Type", "application/json")
-        .body(body);
-    if let Some(client) = client_setup.as_ref()
-        && !client.user.is_empty()
-    {
-        request = request.basic_auth(&client.user, Some(&client.password));
-    }
-    match request.send()
-    {
-        Ok(response) => {
-            let status = response.status();
-            let text = response.text().unwrap_or_default();
-            if status.is_success() {
-                println!("{}", text);
-                ExitCode::SUCCESS
-            } else {
-                tracing::error!(target: "main", %status, text, "RPC server error");
-                ExitCode::from(1)
-            }
-        }
-        Err(error) => {
-            tracing::error!(target: "main", %error, "Failed to connect to RPC server");
-            ExitCode::from(1)
-        }
-    }
-}
-
 #[cfg(test)]
 #[path = "main/tests.rs"]
 mod tests;
-mod snapshot_trust;
+mod cli_entry;
 mod log_file;
+mod snapshot_trust;
 
 // ─── Snapshot CLI handlers ───────────────────────────────────────────────────
 
