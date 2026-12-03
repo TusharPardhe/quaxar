@@ -113,9 +113,13 @@ After changing `wrangler.jsonc`, run `npm run types` to regenerate
 
 Status: created on 2026-12-03 with `tpardhe@gmail.com`: project **Quaxar**
 (`quaxar-516618`), branding, data access scopes and the web client
-**Quaxar dashboard** (client id in `wrangler.jsonc`), External audience in
-*Testing* with test user `tpardhe@gmail.com`. Not done yet: **Publish app**
-and brand verification (step 3), after the dashboard is deployed.
+**Quaxar dashboard** (client id in `wrangler.jsonc`), External audience.
+Published to production and brand-verified on 2026-12-03: any Google account
+can sign in, and the consent screen shows "Quaxar" with the logo. `quaxar.xyz`
+is a verified Search Console domain property (TXT
+`google-site-verification=...` on the apex; keep that record). The home page
+links the privacy notice and terms from its footer, which brand verification
+checks.
 
 Checklist (for reference or to recreate it), in
 [Google Cloud console](https://console.cloud.google.com/) signed in as
