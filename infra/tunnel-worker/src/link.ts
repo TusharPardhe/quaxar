@@ -72,7 +72,17 @@ async function checkSigned(f: Record<string, unknown>, context: string): Promise
   return { key, sigHash: await sha256Hex(`${context}:${sig}`) };
 }
 
-export async function handleLink(request: Request, path: string, env: Env, ip: string): Promise<Response> {
+/**
+ * `rk` is the caller's rate key (IPv4 address or IPv6 /64) and `country`
+ * its Cloudflare country; both are shown on the approval page.
+ */
+export async function handleLink(
+  request: Request,
+  path: string,
+  env: Env,
+  rk: string,
+  country: string | null,
+): Promise<Response> {
   const accounts = env.ACCOUNTS.getByName(ACCOUNTS_INSTANCE);
   const f = await readJson(request);
   if (f instanceof Response) return f;
@@ -83,7 +93,8 @@ export async function handleLink(request: Request, path: string, env: Env, ip: s
     const linkCode = randomId(32);
     const res = await accounts.linkStart({
       pubkey: s.key,
-      ip,
+      rateKey: rk,
+      country,
       codeHash: await sha256Hex(linkCode),
       sigHash: s.sigHash,
     });

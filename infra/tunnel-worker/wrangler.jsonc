@@ -28,8 +28,9 @@
     "BLOCKED_NAMES": "",
     // Seconds between relay -> node {"type":"ping"} frames. 30 per the spec.
     // Each ping is an alarm (one Durable Object request + one row write).
-    // Set to "0" to rely on node pings only (answered for free by the
-    // runtime auto-response); see README "Free plan".
+    // "0" relies on node pings only (answered for free by the runtime
+    // auto-response); safe once nodes run the version that pings every 30 s.
+    // See README "Free plan limits".
     "RELAY_PING_INTERVAL_S": "30",
     // Stream timeouts from the spec (HTTP 30 s -> 504, ws_open 10 s -> 504).
     // Vars only so the tests can shorten them; keep the defaults in production.

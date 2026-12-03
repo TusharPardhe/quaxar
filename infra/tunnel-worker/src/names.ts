@@ -19,7 +19,56 @@ export const RESERVED_SUBSTRINGS: readonly string[] = [
   "xrpl",
   "xrp-ledger",
   "official",
+  // Phishing look-alikes (audit L6), e.g. `quaxar-dashboard-login`.
+  "dashboard",
+  "login",
+  "signin",
+  "sign-in",
+  "google",
+  "wallet",
+  "support",
+  "admin",
+  "verify",
+  "secure",
 ];
+
+/** Names (or hyphen-separated parts of names) this close to "quaxar" are reserved. */
+export const LOOKALIKE_TARGET = "quaxar";
+export const LOOKALIKE_DISTANCE = 2;
+
+/**
+ * Damerau-Levenshtein distance (optimal string alignment: insertions,
+ * deletions, substitutions and adjacent transpositions, each 1).
+ */
+export function damerauLevenshtein(a: string, b: string): number {
+  const d: number[][] = [];
+  for (let i = 0; i <= a.length; i++) d.push(new Array<number>(b.length + 1).fill(0));
+  for (let i = 0; i <= a.length; i++) d[i]![0] = i;
+  for (let j = 0; j <= b.length; j++) d[0]![j] = j;
+  for (let i = 1; i <= a.length; i++) {
+    for (let j = 1; j <= b.length; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      let v = Math.min(d[i - 1]![j]! + 1, d[i]![j - 1]! + 1, d[i - 1]![j - 1]! + cost);
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
+        v = Math.min(v, d[i - 2]![j - 2]! + 1);
+      }
+      d[i]![j] = v;
+    }
+  }
+  return d[a.length]![b.length]!;
+}
+
+/**
+ * True if the name, any hyphen-separated part of it, or the name without
+ * hyphens is within LOOKALIKE_DISTANCE of "quaxar" (`quasar`, `quaxr`,
+ * `qu-axar`, `my-quaxxar`).
+ */
+export function looksLikeQuaxar(name: string): boolean {
+  const close = (s: string) =>
+    Math.abs(s.length - LOOKALIKE_TARGET.length) <= LOOKALIKE_DISTANCE &&
+    damerauLevenshtein(s, LOOKALIKE_TARGET) <= LOOKALIKE_DISTANCE;
+  return close(name) || close(name.replaceAll("-", "")) || name.split("-").some(close);
+}
 
 export type NameCheck = "ok" | "name_invalid" | "name_reserved";
 
@@ -30,6 +79,7 @@ export function checkName(name: string): NameCheck {
   for (const s of RESERVED_SUBSTRINGS) {
     if (name.includes(s)) return "name_reserved";
   }
+  if (looksLikeQuaxar(name)) return "name_reserved";
   return "ok";
 }
 

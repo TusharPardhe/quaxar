@@ -41,26 +41,21 @@ export const SECURITY_HEADERS: Readonly<Record<string, string>> = {
   "access-control-expose-headers": "retry-after, x-quaxar-quota-limit, x-quaxar-quota-remaining",
 };
 
-/** Response headers from the node that are never passed to the client. */
-const DROPPED_RESPONSE_HEADERS: ReadonlySet<string> = new Set([
-  "set-cookie",
-  "set-cookie2",
-  // hop-by-hop (RFC 9110 7.6.1) and framing headers the runtime owns
-  "connection",
-  "keep-alive",
-  "proxy-authenticate",
-  "proxy-authorization",
-  "proxy-connection",
-  "te",
-  "trailer",
-  "transfer-encoding",
-  "upgrade",
-  "content-length",
-  // the runtime would re-encode the body; the node sends identity bodies
-  "content-encoding",
-  // set by the relay
-  ...Object.keys(SECURITY_HEADERS),
-  "access-control-allow-credentials",
+/**
+ * Response headers from the node that reach the client (allow-list; every
+ * other header is dropped). `cache-control` is then overwritten with
+ * `no-store` by SECURITY_HEADERS. A block list would let a node send things
+ * like `Clear-Site-Data`, `Set-Cookie`, `Refresh` or `Link` to clients of
+ * `*.quaxar.xyz`; the node serves only JSON-RPC and has no redirects, so
+ * `Location` is not allowed either.
+ */
+export const ALLOWED_RESPONSE_HEADERS: ReadonlySet<string> = new Set([
+  "content-type",
+  "etag",
+  "cache-control",
+  "last-modified",
+  "vary",
+  "retry-after",
 ]);
 
 export type HeaderPair = [string, string];
@@ -79,8 +74,7 @@ export function buildResponseHeaders(pairs: readonly HeaderPair[]): Headers {
   const h = new Headers();
   for (const [name, value] of pairs) {
     const lower = name.toLowerCase();
-    // x-quaxar-* (quota headers) are the relay's; a node cannot fake them.
-    if (DROPPED_RESPONSE_HEADERS.has(lower) || lower.startsWith("x-quaxar-")) continue;
+    if (!ALLOWED_RESPONSE_HEADERS.has(lower)) continue;
     try {
       h.append(lower, value);
     } catch {
@@ -89,6 +83,19 @@ export function buildResponseHeaders(pairs: readonly HeaderPair[]): Headers {
   }
   for (const [k, v] of Object.entries(SECURITY_HEADERS)) h.set(k, v);
   return h;
+}
+
+/**
+ * Answers a WebSocket upgrade with one protocol `error` frame and a 1008
+ * close, on a socket that is never hibernated or stored.
+ */
+export function errorSocket(code: string, message: string): Response {
+  const pair = new WebSocketPair();
+  const [client, server] = [pair[0], pair[1]];
+  server.accept();
+  server.send(JSON.stringify({ type: "error", code, message }));
+  server.close(1008, code);
+  return new Response(null, { status: 101, webSocket: client });
 }
 
 /** Plain-text relay response with the security headers. */

@@ -7,15 +7,17 @@ export const TIERS: readonly Tier[] = ["free", "standard", "pro"];
 export interface TierLimits {
   /** Requests per second per token (enforced per name, in the Tunnel DO). */
   rps: number;
-  /** Requests per UTC day per token (approximate, see README). */
+  /** Requests per UTC day per account, over all its tokens (approximate, see README). */
   perDay: number;
+  /** Active (not revoked) API tokens per account. */
+  maxTokens: number;
   label: string;
 }
 
 export const TIER_LIMITS: Readonly<Record<Tier, TierLimits>> = {
-  free: { rps: 20, perDay: 50_000, label: "Free" },
-  standard: { rps: 50, perDay: 1_000_000, label: "Standard" },
-  pro: { rps: 200, perDay: 10_000_000, label: "Pro" },
+  free: { rps: 20, perDay: 50_000, maxTokens: 5, label: "Free" },
+  standard: { rps: 50, perDay: 1_000_000, maxTokens: 20, label: "Standard" },
+  pro: { rps: 200, perDay: 10_000_000, maxTokens: 20, label: "Pro" },
 };
 
 export function isTier(v: unknown): v is Tier {

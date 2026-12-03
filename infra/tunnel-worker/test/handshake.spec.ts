@@ -330,6 +330,10 @@ describe("name ownership", () => {
         name,
       );
     });
+    // The Tunnel keeps the same "last seen" for its connect cheap path.
+    await runInDurableObject(env.TUNNEL.getByName(name), async (_i, state) => {
+      await state.storage.put("last_touch", Date.now() - 31 * 24 * 3600 * 1000);
+    });
     const taken = await readyNode(b, { name });
     expect(taken.name).toBe(name);
     taken.peer.ws.close();

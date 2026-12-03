@@ -363,11 +363,22 @@ async function handlePost(c: Ctx, path: string): Promise<Response> {
     }
 
     case "/nodes/unlink": {
+      // A suspended account keeps its keys: unlinking (and relinking the key
+      // elsewhere) must not be a way out of the suspension.
+      if (user.suspended) {
+        return messagePage(c, 403, "Account suspended", "Suspended accounts cannot unlink nodes. Contact tpardhe@gmail.com.");
+      }
       const key = form.get("key") ?? "";
       if (isPublicKey(key) && (await accounts(c.env).unlinkForUser(user.sub, key))) {
         await detachAndEvict(c.env, key);
       }
       return redirect("/");
+    }
+
+    case "/link/review": {
+      const code = normalizeUserCode(form.get("code"));
+      if (code === null) return linkPage(c, { ok: false, code: "not_found", message: "Enter the code shown by the CLI." });
+      return linkReview(c, code);
     }
 
     case "/link/approve":
@@ -408,6 +419,9 @@ async function handlePost(c: Ctx, path: string): Promise<Response> {
     }
 
     case "/account/delete": {
+      if (user.suspended) {
+        return messagePage(c, 403, "Account suspended", "Suspended accounts cannot be deleted from the dashboard. Contact tpardhe@gmail.com.");
+      }
       if ((form.get("confirm") ?? "").trim().toLowerCase() !== "delete") {
         return messagePage(c, 400, "Not deleted", 'Type "delete" in the box to confirm.');
       }
@@ -434,25 +448,36 @@ async function handlePost(c: Ctx, path: string): Promise<Response> {
   }
 }
 
-/** Deletes the account and frees what it held. */
+/**
+ * Deletes the account and frees what it held. Never unsuspends anything:
+ * suspended names and keys stay suspended in the Registry (the dashboard
+ * refuses deletion of a suspended account anyway).
+ */
 export async function deleteAccount(env: Env, sub: string): Promise<void> {
   // Unlink first so a hello racing with the deletion gets login_required.
   const keys = await accounts(env).deleteUser(sub);
   const freed = await registry(env).releaseAccount(sub);
-  for (const { name, key } of freed) {
-    const t = env.TUNNEL.getByName(name);
-    await t.evict(key);
-    await t.setSuspended(false);
-  }
+  for (const { name, key } of freed) await env.TUNNEL.getByName(name).evict(key);
   for (const key of keys) await detachAndEvict(env, key);
 }
 
-/** Suspends or restores an account and its custom names. */
+/**
+ * Suspends or restores an account. Suspending also suspends, in the
+ * Registry, every key linked to the account and every name those keys hold
+ * (random names included) plus the account's custom names, so relinking a
+ * key to another account or deleting the account does not lift it.
+ * Unsuspending reverses exactly that.
+ */
 export async function setAccountSuspended(env: Env, sub: string, suspended: boolean): Promise<boolean> {
   if (!(await accounts(env).setSuspended(sub, suspended))) return false;
-  for (const { name } of await registry(env).customNamesOf(sub)) {
-    await env.TUNNEL.getByName(name).setSuspended(suspended);
+  let names: string[];
+  if (suspended) {
+    const keys = (await accounts(env).linkedKeys(sub)).map((k) => k.pubkey);
+    names = await registry(env).suspendAccount(sub, keys);
+  } else {
+    names = await registry(env).unsuspendAccount(sub);
   }
+  for (const name of names) await env.TUNNEL.getByName(name).setSuspended(suspended);
   return true;
 }
 
@@ -586,7 +611,7 @@ async function usagePage(c: Ctx): Promise<Response> {
       <p class="kicker">Usage</p>
       <h1>Requests per day</h1>
       <p class="muted">Last 30 days, per token, UTC days. Counts are flushed about once a minute, so today's numbers can lag a little.
-      Your plan allows ${formatNumber(limits.perDay)} requests per token per day.</p>
+      Your plan allows ${formatNumber(limits.perDay)} requests per day for the whole account (all tokens together).</p>
     </section>
     <section class="card">
       ${rows.length === 0
@@ -607,7 +632,7 @@ async function planPage(c: Ctx, error: string | null): Promise<Response> {
   const tierRow = (t: Tier) => {
     const l = TIER_LIMITS[t];
     return html`<tr${t === user.tier ? raw(' class="today"') : ""}><td>${l.label}${t === user.tier ? " (current)" : ""}</td>
-      <td class="num">${formatNumber(l.rps)}</td><td class="num">${formatNumber(l.perDay)}</td><td>${t === "free" ? "free" : "on request"}</td></tr>`;
+      <td class="num">${formatNumber(l.rps)}</td><td class="num">${formatNumber(l.perDay)}</td><td class="num">${l.maxTokens}</td><td>${t === "free" ? "free" : "on request"}</td></tr>`;
   };
   return view(
     c,
@@ -622,8 +647,8 @@ async function planPage(c: Ctx, error: string | null): Promise<Response> {
     <section class="card">
       <h2>Tiers</h2>
       <div class="table-wrap"><table>
-        <thead><tr><th scope="col">Tier</th><th scope="col" class="num">Requests/s per token</th><th scope="col" class="num">Requests/day per token</th><th scope="col">Price</th></tr></thead>
-        <tbody><tr><td>Anonymous (no token)</td><td class="num">10 per IP per name</td><td class="num">none</td><td>free</td></tr>
+        <thead><tr><th scope="col">Tier</th><th scope="col" class="num">Requests/s per token</th><th scope="col" class="num">Requests/day per account</th><th scope="col" class="num">API tokens</th><th scope="col">Price</th></tr></thead>
+        <tbody><tr><td>Anonymous (no token)</td><td class="num">10 per IP per name</td><td class="num">none</td><td class="num">0</td><td>free</td></tr>
         ${tierRow("free")}${tierRow("standard")}${tierRow("pro")}</tbody>
       </table></div>
       <p class="muted">Per-name limits (50 requests/s, 200 WebSockets) apply on top.</p>
@@ -667,7 +692,9 @@ async function linkPage(c: Ctx, result?: LinkLookup): Promise<Response> {
         <p><a class="button" href="/auth/start?next=${code}">Sign in with Google</a></p></section>`,
     );
   }
-  const enterForm = html`<form method="get" action="/link" class="row">
+  // Entering a code is a POST with CSRF: only POSTs look a code up and count
+  // wrong codes, so a cross-site link to /link?code=... cannot lock linking.
+  const enterForm = html`<form method="post" action="/link/review" class="row">${csrfField(c)}
       <label for="code">Code from the CLI</label>
       <input id="code" name="code" type="text" inputmode="text" autocomplete="off" maxlength="9" placeholder="ABCD-EFGH" required>
       <button type="submit" class="button">Continue</button></form>`;
@@ -679,11 +706,28 @@ async function linkPage(c: Ctx, result?: LinkLookup): Promise<Response> {
     return view(c, 200, "Link a node", "",
       html`<section class="card"><h1>Link a node</h1><p>Run <code>quaxar public-url login</code> on the node and enter the code it prints.</p>${enterForm}</section>`);
   }
-  const found = await accounts(c.env).linkPeek(c.sessionHash!, c.user.sub, code);
-  if (!found.ok) {
-    return view(c, found.code === "rate_limited" ? 429 : 404, "Link a node", "",
-      html`<section class="card"><h1>Link a node</h1><p class="banner" role="alert">${found.message}</p>${enterForm}</section>`);
-  }
+  // GET with a code: show it and ask to continue. No lookup here.
+  return view(
+    c,
+    200,
+    "Link a node",
+    "",
+    html`<section class="card">
+      <p class="kicker">Link a node</p>
+      <h1>Link a node to your account</h1>
+      <p>Code <code class="big">${code}</code></p>
+      <p class="banner" role="alert">Only continue if you just ran <code>quaxar public-url login</code> on your own machine and it printed this code.</p>
+      <form method="post" action="/link/review" class="row">${csrfField(c)}
+        <input type="hidden" name="code" value="${code}">
+        <button type="submit" class="button">Continue</button></form>
+    </section>`,
+  );
+}
+
+/** POST /link/review: looks the code up (counting misses) and shows what would be linked. */
+async function linkReview(c: Ctx, code: string): Promise<Response> {
+  const found = await accounts(c.env).linkPeek(c.sessionHash!, c.user!.sub, code);
+  if (!found.ok) return linkPage(c, found);
   return view(
     c,
     200,
@@ -692,12 +736,16 @@ async function linkPage(c: Ctx, result?: LinkLookup): Promise<Response> {
     html`<section class="card">
       <p class="kicker">Link a node</p>
       <h1>Link this node to your account?</h1>
+      <p class="banner" role="alert">Only approve if you just ran <code>quaxar public-url login</code> on your own machine.
+      Someone who sent you this link or code could otherwise take over your account's custom names.</p>
       <dl class="facts">
         <dt>Code</dt><dd><code>${found.userCode}</code></dd>
         <dt>Node key fingerprint</dt><dd><code class="big">${fingerprint(found.pubkey)}</code></dd>
+        <dt>Requested from</dt><dd><code>${found.fromIp || "unknown"}</code>${found.country ? html` (${found.country})` : ""}</dd>
+        <dt>Requested at</dt><dd>${formatTime(found.createdAt)}</dd>
         <dt>Expires</dt><dd>${formatTime(found.expiresAt)}</dd>
       </dl>
-      <p>Check that the code and fingerprint match what <code>quaxar public-url login</code> printed. Approve only nodes you run.</p>
+      <p>Check that the code and fingerprint match what <code>quaxar public-url login</code> printed, and that the address and country are yours. Approve only nodes you run.</p>
       <div class="row">
         <form method="post" action="/link/approve">${csrfField(c)}<input type="hidden" name="code" value="${found.userCode}">
           <button type="submit" class="button">Approve</button></form>
@@ -794,7 +842,7 @@ function privacyBody(env: Env): Html {
     <li>The public keys of the nodes you link, and the public URL names they hold.</li>
     <li>For sessions and API tokens, only a SHA-256 hash of the secret, never the secret itself.</li>
     <li>Request counts per API token per day (last 31 days), and upgrade requests you send with their reason.</li>
-    <li>For abuse limits, source IP addresses for at most a day (link requests and new node keys).</li>
+    <li>For abuse limits and the link approval page, source IP addresses (IPv6 shortened to the /64) of link requests and new node keys, and the country of link requests, for at most a day.</li>
   </ul>
   <p>The relay does not store the content of requests that pass through it. Cloudflare, which hosts the service, processes traffic under its own privacy policy.</p>
   <h2>What we do not do</h2>

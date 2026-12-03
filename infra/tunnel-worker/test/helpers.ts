@@ -206,3 +206,38 @@ export async function readyNode(
 export function b64(s: string): string {
   return btoa(s);
 }
+
+// ------------------------------------------------------------ device linking
+
+
+export async function signText(kp: Keypair, text: string): Promise<string> {
+  const sig = await crypto.subtle.sign({ name: "Ed25519" }, kp.privateKey, new TextEncoder().encode(text));
+  return bytesToBase64Url(new Uint8Array(sig));
+}
+
+export async function signedBody(kp: Keypair, context: string, ts = Math.floor(Date.now() / 1000)) {
+  return { public_key: kp.publicKey, timestamp: ts, signature: await signText(kp, `${context}:${kp.publicKey}:${ts}`) };
+}
+
+export function postJson(path: string, body: unknown, ip = freshIp()): Promise<Response> {
+  return fetchWorker(`https://tunnel.quaxar.xyz${path}`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "cf-connecting-ip": ip },
+    body: JSON.stringify(body),
+  });
+}
+
+export interface LinkStarted {
+  link_code: string;
+  user_code: string;
+  url: string;
+  expires_in: number;
+  interval: number;
+}
+
+export async function linkStart(kp: Keypair, ip?: string): Promise<LinkStarted> {
+  const res = await postJson("/v1/link/start", await signedBody(kp, "quaxar-link-v1"), ip);
+  if (res.status !== 200) throw new Error(`start ${res.status}: ${await res.text()}`);
+  return (await res.json()) as LinkStarted;
+}
+

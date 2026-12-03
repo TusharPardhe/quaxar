@@ -84,7 +84,8 @@ describe("HTTP relay", () => {
     expect(await res.text()).toBe('{"result":{}}');
     expect(res.headers.get("set-cookie")).toBeNull();
     expect(res.headers.get("connection")).toBeNull();
-    expect(res.headers.get("x-custom")).toBe("kept");
+    // Response headers from the node are an allow-list (audit L1).
+    expect(res.headers.get("x-custom")).toBeNull();
     expect(res.headers.get("content-type")).toBe("application/json");
     expect(res.headers.get("content-security-policy")).toBe("default-src 'none'; sandbox");
     expect(res.headers.get("x-content-type-options")).toBe("nosniff");

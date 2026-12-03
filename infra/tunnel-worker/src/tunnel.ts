@@ -21,6 +21,7 @@ import {
   WS_OPEN_TIMEOUT_MS,
   buildResponseHeaders,
   bytesToBase64,
+  errorSocket,
   isPublicKey,
   isU32,
   parseResponseFrame,
@@ -34,13 +35,15 @@ import {
   type ResponseFrame,
 } from "./protocol";
 import { ACCOUNTS_INSTANCE, type TokenCheck } from "./accounts";
-import { REGISTRY_INSTANCE, type ErrorCode } from "./registry";
+import { NAME_EXPIRY_MS, REGISTRY_INSTANCE, type ErrorCode } from "./registry";
 import { TIER_LIMITS, secondsToUtcMidnight, utcDay, type Tier } from "./tiers";
 
 /** Internal headers set by the Worker on requests to this object. */
 export const H_OP = "x-quaxar-op";
 export const H_NAME = "x-quaxar-name";
 export const H_IP = "x-quaxar-ip";
+/** `rateKey(ip)`: the key of every per-address limit (IPv4 or IPv6 /64). */
+export const H_RATE = "x-quaxar-rate-key";
 export const H_KEY = "x-quaxar-key";
 export const H_REQUESTED = "x-quaxar-requested";
 export const H_METHOD = "x-quaxar-method";
@@ -60,6 +63,8 @@ export const MAX_CLIENT_WEBSOCKETS = 200;
 export const MAX_PENDING_HTTP = 256;
 /** Unauthenticated control connections waiting for a hello. */
 export const MAX_PENDING_CONTROL = 32;
+/** ... of which at most this many from one rate key (IPv4 or IPv6 /64). */
+export const MAX_PENDING_CONTROL_PER_RATE_KEY = 2;
 const TOUCH_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const MAX_IP_BUCKETS = 10_000;
 
@@ -71,6 +76,8 @@ interface ControlAttachment {
   nonce: string;
   deadline: number;
   ip: string;
+  /** Rate key of `ip` (missing on sockets accepted before the audit fixes). */
+  rk?: string;
   /** `key` query parameter (routing hint, must match the hello). */
   queryKey: string | null;
   /** `name` query parameter (null = random / current name). */
@@ -114,14 +121,21 @@ class TokenBucket {
 
 interface TokenEntry {
   fetchedAt: number;
-  info: { id: string; tier: Tier } | null;
-  /** UTC day the counts below are for. */
-  day: string;
-  /** Requests today according to Accounts when fetched. */
-  base: number;
-  /** Requests counted here since the fetch (flushed or not). */
-  local: number;
+  info: { id: string; tier: Tier; sub: string } | null;
   bucket: TokenBucket | null;
+}
+
+/** Requests today of one account, as last read from Accounts plus our flushes. */
+interface AccountCount {
+  day: string;
+  base: number;
+}
+
+interface UnflushedRow {
+  id: string;
+  sub: string;
+  day: string;
+  n: number;
 }
 
 interface Quota {
@@ -156,7 +170,12 @@ export class Tunnel extends DurableObject<Env> {
   /** In-flight Accounts lookups, so a burst with one new token costs one lookup. */
   private readonly tokenLookups = new Map<string, Promise<TokenEntry | "error">>();
   /** Unflushed request counts, keyed `<token id>|<day>`. */
-  private readonly unflushed = new Map<string, number>();
+  private readonly unflushed = new Map<string, UnflushedRow>();
+  /** Unflushed request counts per account, keyed `<sub>|<day>`. */
+  private readonly accountUnflushed = new Map<string, number>();
+  /** Account-wide daily totals (all tokens, all names) from Accounts. */
+  private readonly accountCounts = new Map<string, AccountCount>();
+  private flushing = false;
   private lastFlush = Date.now();
   private suspended: boolean | null = null;
 
@@ -218,10 +237,31 @@ export class Tunnel extends DurableObject<Env> {
   }
 
   private async acceptControl(request: Request): Promise<Response> {
-    const waiting = this.controlSockets().filter(
-      (c) => c.att.state === "pending" || c.att.state === "verifying",
-    ).length;
-    if (waiting >= MAX_PENDING_CONTROL) {
+    const ip = request.headers.get(H_IP) ?? "0.0.0.0";
+    const rk = request.headers.get(H_RATE) || ip;
+    const queryKey = request.headers.get(H_KEY) || null;
+    // Cheap path: a name with a live owner only ever accepts that owner's
+    // key, so nobody else can fill its pending slots. One storage read, no
+    // socket accepted, no alarm.
+    const stored = await this.ctx.storage.get<string | number>(["owner", "last_touch"]);
+    const owner = stored.get("owner");
+    const lastTouch = stored.get("last_touch");
+    if (
+      typeof owner === "string" &&
+      owner !== queryKey &&
+      typeof lastTouch === "number" &&
+      lastTouch > Date.now() - NAME_EXPIRY_MS
+    ) {
+      return errorSocket("name_taken", "this name belongs to another key");
+    }
+    let waiting = 0;
+    let fromRk = 0;
+    for (const c of this.controlSockets()) {
+      if (c.att.state !== "pending" && c.att.state !== "verifying") continue;
+      waiting++;
+      if ((c.att.rk ?? c.att.ip) === rk) fromRk++;
+    }
+    if (waiting >= MAX_PENDING_CONTROL || fromRk >= MAX_PENDING_CONTROL_PER_RATE_KEY) {
       return textResponse(429, "too many pending connections\n", { "retry-after": "10" });
     }
     const pair = new WebSocketPair();
@@ -233,8 +273,9 @@ export class Tunnel extends DurableObject<Env> {
       state: "pending",
       nonce,
       deadline: Date.now() + HELLO_TIMEOUT_MS,
-      ip: request.headers.get(H_IP) ?? "0.0.0.0",
-      queryKey: request.headers.get(H_KEY) || null,
+      ip,
+      rk,
+      queryKey,
       queryName: request.headers.get(H_REQUESTED) || null,
       key: null,
     };
@@ -296,14 +337,19 @@ export class Tunnel extends DurableObject<Env> {
       log("account_lookup_failed", { name, error: String(e) });
     }
     const registry = this.env.REGISTRY.getByName(REGISTRY_INSTANCE);
-    const res = await registry.claim({ key, requested, target: name, ip: att.ip, account });
+    const res = await registry.claim({
+      key,
+      requested,
+      target: name,
+      rateKey: att.rk ?? att.ip,
+      account,
+    });
     // The socket may have closed or timed out while we awaited.
     const now = ws.deserializeAttachment() as ControlAttachment | null;
     if (!now || now.state !== "verifying") return;
     if (!res.ok) return this.fail(ws, att, res.code, res.message);
-    // The Registry only grants a custom name to an active account, so a
-    // successful claim means the name is not (or no longer) suspended.
-    if (await this.isSuspended()) await this.setSuspended(false);
+    // A successful claim never clears a suspension: only the admin's
+    // unsuspend (setSuspended(false) from the dashboard) does.
 
     // Replace any older node connection (same key after a network change).
     for (const c of this.controlSockets()) {
@@ -568,6 +614,9 @@ export class Tunnel extends DurableObject<Env> {
       this.nodeGone();
       const name = await this.myName();
       if (name !== null && att.key !== null) {
+        // Same moment the Registry records, so the connect cheap path and the
+        // Registry agree on when the owner was last seen.
+        await this.ctx.storage.put("last_touch", Date.now());
         try {
           await this.env.REGISTRY.getByName(REGISTRY_INSTANCE).touch(name, att.key);
         } catch (e) {
@@ -599,8 +648,16 @@ export class Tunnel extends DurableObject<Env> {
       const lastTouch = (await this.ctx.storage.get<number>("last_touch")) ?? now;
       next = Math.min(next, lastTouch + TOUCH_INTERVAL_MS);
     }
-    if (next === Infinity) await this.ctx.storage.deleteAlarm();
-    else await this.ctx.storage.setAlarm(Math.max(next, now + 1));
+    // getAlarm is a read; skip the write when the alarm already fires in time
+    // (alarm() always reschedules, so an early alarm is harmless).
+    const current = await this.ctx.storage.getAlarm();
+    if (next === Infinity) {
+      if (current !== null) await this.ctx.storage.deleteAlarm();
+      return;
+    }
+    const at = Math.max(next, now + 1);
+    if (current !== null && current <= at) return;
+    await this.ctx.storage.setAlarm(at);
   }
 
   override async alarm(): Promise<void> {
@@ -626,15 +683,16 @@ export class Tunnel extends DurableObject<Env> {
 
   // ------------------------------------------------------ client traffic
 
-  private ipBucket(ip: string, now: number): TokenBucket {
-    let b = this.ipBuckets.get(ip);
+  /** Anonymous bucket per rate key (IPv4 address or IPv6 /64). */
+  private ipBucket(rk: string, now: number): TokenBucket {
+    let b = this.ipBuckets.get(rk);
     if (!b) {
       if (this.ipBuckets.size >= MAX_IP_BUCKETS) {
         for (const [k, v] of this.ipBuckets) if (v.idle(now)) this.ipBuckets.delete(k);
         if (this.ipBuckets.size >= MAX_IP_BUCKETS) this.ipBuckets.clear();
       }
       b = new TokenBucket(IP_RPS);
-      this.ipBuckets.set(ip, b);
+      this.ipBuckets.set(rk, b);
     }
     return b;
   }
@@ -646,23 +704,36 @@ export class Tunnel extends DurableObject<Env> {
 
   /** Sends aggregated token usage to Accounts (at most once a minute). */
   async flushUsage(): Promise<void> {
-    if (this.unflushed.size === 0) return;
-    const rows: { id: string; day: string; n: number }[] = [];
-    for (const [k, n] of this.unflushed) {
-      const bar = k.lastIndexOf("|");
-      rows.push({ id: k.slice(0, bar), day: k.slice(bar + 1), n });
-    }
-    this.unflushed.clear();
+    if (this.unflushed.size === 0 || this.flushing) return;
+    const rows = [...this.unflushed.values()].map((r) => ({ ...r }));
+    this.flushing = true;
     this.lastFlush = Date.now();
     try {
-      await this.env.ACCOUNTS.getByName(ACCOUNTS_INSTANCE).addUsage(rows);
+      await this.env.ACCOUNTS.getByName(ACCOUNTS_INSTANCE).addUsage(
+        rows.map(({ id, day, n }) => ({ id, day, n })),
+      );
     } catch (e) {
-      // Put the counts back; the next flush retries.
-      for (const r of rows) {
-        const k = `${r.id}|${r.day}`;
-        this.unflushed.set(k, (this.unflushed.get(k) ?? 0) + r.n);
-      }
+      // Keep the counts; the next flush retries.
       log("usage_flush_failed", { name: this.name, error: String(e) });
+      return;
+    } finally {
+      this.flushing = false;
+    }
+    // The flushed counts now live in Accounts: move them from "unflushed"
+    // into the cached account totals (requests counted meanwhile stay).
+    for (const r of rows) {
+      const k = `${r.id}|${r.day}`;
+      const cur = this.unflushed.get(k);
+      if (cur) {
+        cur.n -= r.n;
+        if (cur.n <= 0) this.unflushed.delete(k);
+      }
+      const ak = `${r.sub}|${r.day}`;
+      const left = (this.accountUnflushed.get(ak) ?? 0) - r.n;
+      if (left <= 0) this.accountUnflushed.delete(ak);
+      else this.accountUnflushed.set(ak, left);
+      const acct = this.accountCounts.get(r.sub);
+      if (acct && acct.day === r.day) acct.base += r.n;
     }
   }
 
@@ -677,16 +748,18 @@ export class Tunnel extends DurableObject<Env> {
     }
     if (this.tokens.size >= MAX_TOKEN_ENTRIES) {
       for (const [k, v] of this.tokens) if (now - v.fetchedAt >= TOKEN_CACHE_MS) this.tokens.delete(k);
-      if (this.tokens.size >= MAX_TOKEN_ENTRIES) this.tokens.clear();
+      if (this.tokens.size >= MAX_TOKEN_ENTRIES) {
+        this.tokens.clear();
+        this.accountCounts.clear();
+      }
     }
-    const day = check.ok ? check.day : utcDay(now);
-    const pending = check.ok ? (this.unflushed.get(`${check.id}|${day}`) ?? 0) : 0;
+    if (check.ok) {
+      // Account-wide total of today (every token, flushed by every name).
+      this.accountCounts.set(check.sub, { day: check.day, base: check.accountUsedToday });
+    }
     const entry: TokenEntry = {
       fetchedAt: now,
-      info: check.ok ? { id: check.id, tier: check.tier } : null,
-      day,
-      base: check.ok ? check.usedToday : 0,
-      local: pending,
+      info: check.ok ? { id: check.id, tier: check.tier, sub: check.sub } : null,
       bucket: cached?.bucket ?? null,
     };
     this.tokens.set(hash, entry);
@@ -698,12 +771,12 @@ export class Tunnel extends DurableObject<Env> {
    * and per name. With a token: the token's tier (per second here, per day
    * from the flushed totals plus the local count) and per name.
    */
-  private async admit(request: Request, ip: string): Promise<Response | { quota: Quota | null }> {
+  private async admit(request: Request, rk: string): Promise<Response | { quota: Quota | null }> {
     const now = Date.now();
     const hash = request.headers.get(H_TOKEN);
     if (!hash) {
       // Check the IP first so one noisy client does not drain the name's budget.
-      if (!this.ipBucket(ip, now).take(now) || !this.nameBucket.take(now)) {
+      if (!this.ipBucket(rk, now).take(now) || !this.nameBucket.take(now)) {
         return textResponse(429, "too many requests\n", { "retry-after": "1" });
       }
       return { quota: null };
@@ -717,7 +790,7 @@ export class Tunnel extends DurableObject<Env> {
       if (!lookup) {
         // A lookup costs an Accounts request: charge it to the client IP so
         // random tokens cannot flood Accounts.
-        if (!this.ipBucket(ip, now).take(now)) {
+        if (!this.ipBucket(rk, now).take(now)) {
           return textResponse(429, "too many requests\n", { "retry-after": "1" });
         }
         lookup = this.lookupToken(hash, now).finally(() => this.tokenLookups.delete(hash));
@@ -730,13 +803,13 @@ export class Tunnel extends DurableObject<Env> {
       return textResponse(401, "invalid or revoked API token\n", { "www-authenticate": 'Bearer realm="quaxar"' });
     }
     const today = utcDay(now);
-    if (entry.day !== today) {
-      entry.day = today;
-      entry.base = 0;
-      entry.local = 0;
-    }
-    const limits = TIER_LIMITS[entry.info.tier];
-    const used = entry.base + entry.local;
+    const { id, sub, tier } = entry.info;
+    const acct = this.accountCounts.get(sub);
+    const base = acct && acct.day === today ? acct.base : 0;
+    const limits = TIER_LIMITS[tier];
+    // The daily quota is per account: the total from Accounts (refetched
+    // every 60 s) plus what this name counted and has not flushed yet.
+    const used = base + (this.accountUnflushed.get(`${sub}|${today}`) ?? 0);
     if (used >= limits.perDay) {
       return textResponse(429, "daily request quota exceeded\n", {
         "retry-after": String(secondsToUtcMidnight(now)),
@@ -750,10 +823,13 @@ export class Tunnel extends DurableObject<Env> {
         ...quotaHeaders({ limit: limits.perDay, remaining: limits.perDay - used }),
       });
     }
-    entry.local++;
-    const key = `${entry.info.id}|${today}`;
+    const key = `${id}|${today}`;
     const first = this.unflushed.size === 0;
-    this.unflushed.set(key, (this.unflushed.get(key) ?? 0) + 1);
+    const row = this.unflushed.get(key);
+    if (row) row.n++;
+    else this.unflushed.set(key, { id, sub, day: today, n: 1 });
+    const ak = `${sub}|${today}`;
+    this.accountUnflushed.set(ak, (this.accountUnflushed.get(ak) ?? 0) + 1);
     if (now - this.lastFlush >= USAGE_FLUSH_MS) this.ctx.waitUntil(this.flushUsage());
     else if (first) await this.scheduleAlarm();
     return { quota: { limit: limits.perDay, remaining: limits.perDay - used - 1 } };
@@ -775,7 +851,7 @@ export class Tunnel extends DurableObject<Env> {
     const node = this.node();
     if (!node) return textResponse(502, "this node is offline\n");
     const ip = request.headers.get(H_IP) ?? "0.0.0.0";
-    const gate = await this.admit(request, ip);
+    const gate = await this.admit(request, request.headers.get(H_RATE) || ip);
     if (gate instanceof Response) return gate;
     if (this.pendingHttp.size >= MAX_PENDING_HTTP) {
       return textResponse(429, "too many requests in flight\n", { "retry-after": "1" });
@@ -823,7 +899,7 @@ export class Tunnel extends DurableObject<Env> {
     const node = this.node();
     if (!node) return textResponse(502, "this node is offline\n");
     const ip = request.headers.get(H_IP) ?? "0.0.0.0";
-    const gate = await this.admit(request, ip);
+    const gate = await this.admit(request, request.headers.get(H_RATE) || ip);
     if (gate instanceof Response) return gate;
     if (this.ctx.getWebSockets("client").length >= MAX_CLIENT_WEBSOCKETS) {
       return textResponse(429, "too many WebSocket connections\n", { "retry-after": "10" });

@@ -15,13 +15,15 @@ import {
   FORWARDED_WS_HEADERS,
   MAX_REQUEST_BODY,
   SECURITY_HEADERS,
+  errorSocket,
   isPublicKey,
   pickHeaders,
   readBounded,
   textResponse,
 } from "./protocol";
+import { EDGE_LIMIT, EDGE_WINDOW_MS, EdgeLimiter, rateKey } from "./ratelimit";
 import { REGISTRY_INSTANCE, type ErrorCode } from "./registry";
-import { H_IP, H_KEY, H_METHOD, H_NAME, H_OP, H_PATH, H_REQUESTED, H_TOKEN } from "./tunnel";
+import { H_IP, H_KEY, H_METHOD, H_NAME, H_OP, H_PATH, H_RATE, H_REQUESTED, H_TOKEN } from "./tunnel";
 
 export { Accounts } from "./accounts";
 export { Registry } from "./registry";
@@ -40,18 +42,29 @@ function clientIp(request: Request): string {
   return request.headers.get("cf-connecting-ip") ?? "0.0.0.0";
 }
 
+/**
+ * Cheap first gate for the unauthenticated endpoints (/v1/connect and
+ * /v1/link/*), checked before any Durable Object call so floods cost no DO
+ * requests. Per isolate and approximate on purpose (see ratelimit.ts); the
+ * README recommends a WAF rule or a Rate Limiting binding on top.
+ * Module-level on purpose: the counts must outlive a single request.
+ */
+const edgeLimiter = new EdgeLimiter(EDGE_LIMIT, EDGE_WINDOW_MS);
+
+/** Two-letter Cloudflare country of the request, or null. */
+function cfCountry(request: Request): string | null {
+  const cf = request.cf as { country?: unknown } | undefined;
+  const c = cf?.country;
+  return typeof c === "string" && /^[A-Z0-9]{2}$/.test(c) ? c : null;
+}
+
 function isWebSocketUpgrade(request: Request): boolean {
   return (request.headers.get("upgrade") ?? "").toLowerCase() === "websocket";
 }
 
 /** Sends a protocol `error` frame on a short-lived socket and closes it. */
 function wsError(code: ErrorCode, message: string): Response {
-  const pair = new WebSocketPair();
-  const [client, server] = [pair[0], pair[1]];
-  server.accept();
-  server.send(JSON.stringify({ type: "error", code, message }));
-  server.close(1008, code);
-  return new Response(null, { status: 101, webSocket: client });
+  return errorSocket(code, message);
 }
 
 async function handleConnect(request: Request, url: URL, env: Env): Promise<Response> {
@@ -59,10 +72,19 @@ async function handleConnect(request: Request, url: URL, env: Env): Promise<Resp
     return textResponse(426, "WebSocket upgrade required\n", { upgrade: "websocket" });
   }
   const ip = clientIp(request);
+  const rk = rateKey(ip);
+  if (!edgeLimiter.take(`connect|${rk}`)) {
+    return wsError("rate_limited", "too many connection attempts, slow down");
+  }
   const key = url.searchParams.get("key") || null;
   const name = url.searchParams.get("name") || null;
 
-  if (key !== null && !isPublicKey(key)) {
+  // `?key=` is required on every connect: it lets the Tunnel DO turn away
+  // other keys on a name that has a live owner without accepting a socket.
+  if (key === null) {
+    return wsError("bad_signature", "connect URL needs ?key=<public key>");
+  }
+  if (!isPublicKey(key)) {
     return wsError("bad_signature", "key must be the base64url Ed25519 public key");
   }
   let target: string;
@@ -74,10 +96,7 @@ async function handleConnect(request: Request, url: URL, env: Env): Promise<Resp
     }
     target = name;
   } else {
-    if (key === null) {
-      return wsError("bad_signature", "connect URL needs ?key=<public key> when no name is given");
-    }
-    const res = await env.REGISTRY.getByName(REGISTRY_INSTANCE).candidateFor(key, ip);
+    const res = await env.REGISTRY.getByName(REGISTRY_INSTANCE).candidateFor(key, rk);
     if (!res.ok) return wsError(res.code, res.message);
     target = res.name;
   }
@@ -87,7 +106,8 @@ async function handleConnect(request: Request, url: URL, env: Env): Promise<Resp
     [H_OP]: "connect",
     [H_NAME]: target,
     [H_IP]: ip,
-    [H_KEY]: key ?? "",
+    [H_RATE]: rk,
+    [H_KEY]: key,
     [H_REQUESTED]: name ?? "",
   });
   return env.TUNNEL.getByName(target).fetch("https://tunnel.internal/connect", { headers });
@@ -145,6 +165,7 @@ async function handleClient(request: Request, url: URL, name: string, env: Env):
     headers.set(H_OP, "ws");
     headers.set(H_NAME, name);
     headers.set(H_IP, ip);
+    headers.set(H_RATE, rateKey(ip));
     headers.set(H_PATH, path);
     if (tokenHash) headers.set(H_TOKEN, tokenHash);
     return stub.fetch("https://tunnel.internal/ws", { headers });
@@ -161,6 +182,7 @@ async function handleClient(request: Request, url: URL, name: string, env: Env):
   headers.set(H_OP, "http");
   headers.set(H_NAME, name);
   headers.set(H_IP, ip);
+  headers.set(H_RATE, rateKey(ip));
   headers.set(H_METHOD, method);
   headers.set(H_PATH, path);
   if (tokenHash) headers.set(H_TOKEN, tokenHash);
@@ -180,7 +202,22 @@ export async function route(request: Request, env: Env): Promise<Response> {
   if (label === "tunnel") {
     if (url.pathname === "/v1/connect") return handleConnect(request, url, env);
     if (url.pathname.startsWith("/v1/link/")) {
-      return handleLink(request, url.pathname, env, clientIp(request));
+      const rk = rateKey(clientIp(request));
+      if (!edgeLimiter.take(`link|${rk}`)) {
+        return new Response(
+          JSON.stringify({ error: "rate_limited", message: "too many requests, slow down" }),
+          {
+            status: 429,
+            headers: {
+              "content-type": "application/json",
+              "cache-control": "no-store",
+              "x-content-type-options": "nosniff",
+              "retry-after": String(EDGE_WINDOW_MS / 1000),
+            },
+          },
+        );
+      }
+      return handleLink(request, url.pathname, env, rk, cfCountry(request));
     }
     if (url.pathname === "/" && (request.method === "GET" || request.method === "HEAD")) {
       return textResponse(200, STATUS_TEXT.replaceAll("<base>", env.BASE_DOMAIN));

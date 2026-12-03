@@ -1,41 +1,9 @@
 import { runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import { bytesToBase64Url } from "../src/protocol";
 import { get, post, signIn } from "./google";
-import { accountsStub, fetchWorker, freshIp, newKeypair, type Keypair } from "./helpers";
+import { accountsStub, fetchWorker, freshIp, linkStart, newKeypair, postJson, signText, signedBody } from "./helpers";
 
 const TUNNEL = "https://tunnel.quaxar.xyz";
-
-async function signText(kp: Keypair, text: string): Promise<string> {
-  const sig = await crypto.subtle.sign({ name: "Ed25519" }, kp.privateKey, new TextEncoder().encode(text));
-  return bytesToBase64Url(new Uint8Array(sig));
-}
-
-export async function signedBody(kp: Keypair, context: string, ts = Math.floor(Date.now() / 1000)) {
-  return { public_key: kp.publicKey, timestamp: ts, signature: await signText(kp, `${context}:${kp.publicKey}:${ts}`) };
-}
-
-export function postJson(path: string, body: unknown, ip = freshIp()): Promise<Response> {
-  return fetchWorker(`${TUNNEL}${path}`, {
-    method: "POST",
-    headers: { "content-type": "application/json", "cf-connecting-ip": ip },
-    body: JSON.stringify(body),
-  });
-}
-
-interface Started {
-  link_code: string;
-  user_code: string;
-  url: string;
-  expires_in: number;
-  interval: number;
-}
-
-export async function linkStart(kp: Keypair, ip?: string): Promise<Started> {
-  const res = await postJson("/v1/link/start", await signedBody(kp, "quaxar-link-v1"), ip);
-  if (res.status !== 200) throw new Error(`start ${res.status}: ${await res.text()}`);
-  return (await res.json()) as Started;
-}
 
 const poll = async (code: string) => (await postJson("/v1/link/poll", { link_code: code })).json();
 
@@ -56,7 +24,12 @@ describe("device linking", () => {
     expect(anon).not.toContain(kp.publicKey.slice(0, 8));
 
     const s = await signIn({ email: "alice@gmail.com" });
-    const pageText = await (await get(`/link?code=${st.user_code}`, s)).text();
+    // GET shows the code and a Continue button, but looks nothing up.
+    const confirm = await (await get(`/link?code=${st.user_code}`, s)).text();
+    expect(confirm).toContain(st.user_code);
+    expect(confirm).toContain('action="/link/review"');
+    expect(confirm).not.toContain(kp.publicKey.slice(0, 8));
+    const pageText = await (await post("/link/review", { code: st.user_code }, s)).text();
     expect(pageText).toContain(kp.publicKey.slice(0, 8));
     expect(pageText).toContain(st.user_code);
 
@@ -116,11 +89,27 @@ describe("device linking", () => {
   });
 
   it("limits link starts to 10 per IP per hour", async () => {
-    const ip = freshIp();
-    for (let i = 0; i < 10; i++) await linkStart(await newKeypair(), ip);
-    const res = await postJson("/v1/link/start", await signedBody(await newKeypair(), "quaxar-link-v1"), ip);
-    expect(res.status).toBe(429);
-    expect(await res.json()).toMatchObject({ error: "rate_limited" });
+    // Through the Accounts object directly: the Worker's 10-per-10-s edge
+    // limiter (tested in audit.spec.ts) would answer the 11th call first.
+    const rk = freshIp();
+    for (let i = 0; i < 10; i++) {
+      const r = await accountsStub().linkStart({
+        pubkey: (await newKeypair()).publicKey,
+        rateKey: rk,
+        country: null,
+        codeHash: crypto.randomUUID(),
+        sigHash: crypto.randomUUID(),
+      });
+      expect(r.ok).toBe(true);
+    }
+    const res = await accountsStub().linkStart({
+      pubkey: (await newKeypair()).publicKey,
+      rateKey: rk,
+      country: null,
+      codeHash: crypto.randomUUID(),
+      sigHash: crypto.randomUUID(),
+    });
+    expect(res).toMatchObject({ ok: false, code: "rate_limited" });
   });
 
   it("an expired code cannot be approved and polls as expired", async () => {
@@ -155,11 +144,11 @@ describe("device linking", () => {
     const s = await signIn();
     const guesses = ["BBBB-BBBB", "CCCC-CCCC", "DDDD-DDDD", "FFFF-FFFF"];
     for (const g of guesses) expect((await post("/link/approve", { code: g }, s)).status).toBe(400);
-    // Viewing a wrong code counts too, so the page is not a guessing oracle.
-    expect((await get("/link?code=GGGG-GGGG", s)).status).toBe(404);
+    // Reviewing a wrong code (POST) counts too, so the page is not a guessing oracle.
+    expect((await post("/link/review", { code: "GGGG-GGGG" }, s)).status).toBe(400);
     const blocked = await post("/link/approve", { code: st.user_code }, s);
     expect(blocked.status).toBe(429);
-    expect((await get(`/link?code=${st.user_code}`, s)).status).toBe(429);
+    expect((await post("/link/review", { code: st.user_code }, s)).status).toBe(429);
     expect(await accountsStub().accountForKey(kp.publicKey)).toBeNull();
   });
 

@@ -15,9 +15,14 @@ export const NAME_EXPIRY_MS = 30 * DAY_MS;
 export const NEW_KEYS_PER_IP = 5;
 /** A random name handed out before the hello is held this long. */
 export const PENDING_TTL_MS = 60_000;
-/** Unverified random-name holds per source IP / in total. */
-export const PENDING_PER_IP = 20;
+/**
+ * Unverified random-name holds in total / per rate key (IPv4 address or
+ * IPv6 /64). One rate key never gets more than 1% of the total.
+ */
 export const PENDING_MAX = 10_000;
+export const PENDING_PER_IP = Math.min(20, PENDING_MAX / 100);
+/** Message of the `login_required` error for a suspended name or key. */
+export const SUSPENDED_MESSAGE = "this name is suspended";
 const RANDOM_ATTEMPTS = 64;
 
 export type ErrorCode =
@@ -46,13 +51,30 @@ export interface ClaimRequest {
   requested: string | null;
   /** Name of the Tunnel DO that holds the connection. */
   target: string;
-  /** Source IP of the node connection ("" if unknown). */
-  ip: string;
+  /** Rate key (IPv4 or IPv6 /64, see ratelimit.ts) of the node connection. */
+  rateKey: string;
   /** Account the key is linked to (looked up by the Tunnel DO), or null. */
   account?: { sub: string; suspended: boolean } | null;
 }
 
-type NameRow = { name: string; pubkey: string; last_seen: number; custom: number; account: string | null };
+type NameRow = {
+  name: string;
+  pubkey: string;
+  last_seen: number;
+  custom: number;
+  account: string | null;
+  /** Account whose suspension suspended this name, or null. */
+  suspended_by: string | null;
+};
+
+const NAME_COLS = "name, pubkey, last_seen, custom, account, suspended_by";
+
+/** A random-name hold (memory only: holds are never written to storage). */
+interface Hold {
+  key: string;
+  rateKey: string;
+  expiresAt: number;
+}
 
 export interface KeyName {
   key: string;
@@ -72,14 +94,13 @@ export class Registry extends DurableObject<Env> {
           created_at INTEGER NOT NULL,
           last_seen INTEGER NOT NULL
         );
-        CREATE TABLE IF NOT EXISTS pending (
-          name TEXT PRIMARY KEY,
+        DROP TABLE IF EXISTS pending;
+        CREATE TABLE IF NOT EXISTS suspended_keys (
           pubkey TEXT NOT NULL,
-          ip TEXT NOT NULL,
-          expires_at INTEGER NOT NULL
+          sub TEXT NOT NULL,
+          at INTEGER NOT NULL,
+          PRIMARY KEY (pubkey, sub)
         );
-        CREATE INDEX IF NOT EXISTS pending_pubkey ON pending(pubkey);
-        CREATE INDEX IF NOT EXISTS pending_ip ON pending(ip);
         CREATE TABLE IF NOT EXISTS key_regs (
           ip TEXT NOT NULL,
           pubkey TEXT NOT NULL,
@@ -99,12 +120,50 @@ export class Registry extends DurableObject<Env> {
         this.ctx.storage.sql.exec("ALTER TABLE names ADD COLUMN custom INTEGER NOT NULL DEFAULT 0");
       }
       if (!cols.has("account")) this.ctx.storage.sql.exec("ALTER TABLE names ADD COLUMN account TEXT");
+      // Audit fix M2: suspension lives here, on names and keys.
+      if (!cols.has("suspended_by")) {
+        this.ctx.storage.sql.exec("ALTER TABLE names ADD COLUMN suspended_by TEXT");
+      }
       this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS names_account ON names(account)");
     });
   }
 
+  /** Random-name holds by name, and the held name per key. */
+  private readonly holds = new Map<string, Hold>();
+  private readonly holdByKey = new Map<string, string>();
+  private readonly holdsPerRateKey = new Map<string, number>();
+
   private get sql(): SqlStorage {
     return this.ctx.storage.sql;
+  }
+
+  private dropHold(name: string): void {
+    const h = this.holds.get(name);
+    if (!h) return;
+    this.holds.delete(name);
+    if (this.holdByKey.get(h.key) === name) this.holdByKey.delete(h.key);
+    const n = (this.holdsPerRateKey.get(h.rateKey) ?? 1) - 1;
+    if (n <= 0) this.holdsPerRateKey.delete(h.rateKey);
+    else this.holdsPerRateKey.set(h.rateKey, n);
+  }
+
+  private dropHoldsOf(key: string, name: string): void {
+    const held = this.holdByKey.get(key);
+    if (held !== undefined) this.dropHold(held);
+    this.dropHold(name);
+  }
+
+  private addHold(name: string, key: string, rateKey: string, expiresAt: number): void {
+    this.holds.set(name, { key, rateKey, expiresAt });
+    this.holdByKey.set(key, name);
+    this.holdsPerRateKey.set(rateKey, (this.holdsPerRateKey.get(rateKey) ?? 0) + 1);
+  }
+
+  private keySuspended(key: string): boolean {
+    return (
+      this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM suspended_keys WHERE pubkey = ?", key).one()
+        .n > 0
+    );
   }
 
   private blocked(): Set<string> {
@@ -114,7 +173,7 @@ export class Registry extends DurableObject<Env> {
   private rowByName(name: string): NameRow | null {
     return (
       this.sql
-        .exec<NameRow>("SELECT name, pubkey, last_seen, custom, account FROM names WHERE name = ?", name)
+        .exec<NameRow>(`SELECT ${NAME_COLS} FROM names WHERE name = ?`, name)
         .toArray()[0] ?? null
     );
   }
@@ -122,64 +181,53 @@ export class Registry extends DurableObject<Env> {
   private rowByKey(key: string): NameRow | null {
     return (
       this.sql
-        .exec<NameRow>(
-          "SELECT name, pubkey, last_seen, custom, account FROM names WHERE pubkey = ?",
-          key,
-        )
+        .exec<NameRow>(`SELECT ${NAME_COLS} FROM names WHERE pubkey = ?`, key)
         .toArray()[0] ?? null
     );
   }
 
-  /** True if `key` may take `name` now. Drops an expired owner row. */
+  /**
+   * True if `key` may take `name` now. Drops an expired owner row; a
+   * suspended name never expires and is never free.
+   */
   private isFreeFor(name: string, key: string, now: number): boolean {
     const row = this.rowByName(name);
+    if (row && row.suspended_by !== null) return false;
     if (row && row.pubkey !== key) {
       if (row.last_seen > now - NAME_EXPIRY_MS) return false;
       this.sql.exec("DELETE FROM names WHERE name = ?", name);
     }
-    const hold = this.sql
-      .exec<{ pubkey: string }>(
-        "SELECT pubkey FROM pending WHERE name = ? AND expires_at > ?",
-        name,
-        now,
-      )
-      .toArray()[0];
-    return !hold || hold.pubkey === key;
+    const hold = this.holds.get(name);
+    return !hold || hold.expiresAt <= now || hold.key === key;
   }
 
-  private purgePending(now: number): void {
-    this.sql.exec("DELETE FROM pending WHERE expires_at <= ?", now);
+  private purgeHolds(now: number): void {
+    for (const [name, h] of this.holds) if (h.expiresAt <= now) this.dropHold(name);
   }
 
   /**
    * Picks the Tunnel DO a node that asked for no name should connect to:
    * the name the key already owns, or a fresh random name held for
    * PENDING_TTL_MS. Not authenticated (the hello comes later), so it never
-   * changes ownership; `claim` does that after the signature is checked.
+   * changes ownership and writes nothing to storage: the hold lives in this
+   * object's memory, and `claim` re-checks that the name is free after the
+   * signature is checked. A lost hold (object restart) only means a rare
+   * `name_taken` the node retries.
    */
-  async candidateFor(key: string, ip: string): Promise<CandidateResult> {
+  async candidateFor(key: string, rateKey: string): Promise<CandidateResult> {
     const now = Date.now();
-    this.purgePending(now);
+    this.purgeHolds(now);
     const owned = this.rowByKey(key);
     if (owned) return { ok: true, name: owned.name };
 
-    const held = this.sql
-      .exec<{ name: string }>("SELECT name FROM pending WHERE pubkey = ?", key)
-      .toArray()[0];
-    if (held) {
-      this.sql.exec(
-        "UPDATE pending SET expires_at = ? WHERE name = ?",
-        now + PENDING_TTL_MS,
-        held.name,
-      );
-      return { ok: true, name: held.name };
+    const heldName = this.holdByKey.get(key);
+    if (heldName !== undefined) {
+      const h = this.holds.get(heldName)!;
+      h.expiresAt = now + PENDING_TTL_MS;
+      return { ok: true, name: heldName };
     }
 
-    const perIp = this.sql
-      .exec<{ n: number }>("SELECT COUNT(*) AS n FROM pending WHERE ip = ?", ip)
-      .one().n;
-    const total = this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM pending").one().n;
-    if (perIp >= PENDING_PER_IP || total >= PENDING_MAX) {
+    if ((this.holdsPerRateKey.get(rateKey) ?? 0) >= PENDING_PER_IP || this.holds.size >= PENDING_MAX) {
       return { ok: false, code: "rate_limited", message: "too many pending connections" };
     }
 
@@ -187,14 +235,11 @@ export class Registry extends DurableObject<Env> {
     for (let i = 0; i < RANDOM_ATTEMPTS; i++) {
       const name = randomName();
       if (blocked.has(name) || checkName(name) !== "ok") continue;
-      if (!this.isFreeFor(name, key, now)) continue;
-      this.sql.exec(
-        "INSERT OR REPLACE INTO pending (name, pubkey, ip, expires_at) VALUES (?, ?, ?, ?)",
-        name,
-        key,
-        ip,
-        now + PENDING_TTL_MS,
-      );
+      // Read-only check here: an expired owner row is only dropped by claim.
+      const row = this.rowByName(name);
+      if (row && (row.suspended_by !== null || row.last_seen > now - NAME_EXPIRY_MS)) continue;
+      if (this.holds.has(name)) continue;
+      this.addHold(name, key, rateKey, now + PENDING_TTL_MS);
       return { ok: true, name };
     }
     return { ok: false, code: "rate_limited", message: "no free random name, try again" };
@@ -203,7 +248,7 @@ export class Registry extends DurableObject<Env> {
   /** Assigns a name to a verified key. Called by the Tunnel DO after the hello. */
   async claim(req: ClaimRequest): Promise<ClaimResult> {
     const now = Date.now();
-    const { key, requested, target, ip } = req;
+    const { key, requested, target, rateKey } = req;
     const name = requested ?? target;
 
     const check = checkName(name);
@@ -215,7 +260,17 @@ export class Registry extends DurableObject<Env> {
       return { ok: false, code: "name_invalid", message: "name does not match the connect URL" };
     }
 
+    // A suspended key, or a suspended name, is refused whatever account the
+    // key is linked to now (relinking or deleting the account changes nothing).
     const existing = this.rowByKey(key);
+    const wanted = this.rowByName(name);
+    if (
+      this.keySuspended(key) ||
+      (existing !== null && existing.suspended_by !== null) ||
+      (wanted !== null && wanted.suspended_by !== null)
+    ) {
+      return { ok: false, code: "login_required", message: SUSPENDED_MESSAGE };
+    }
     // A custom name is one the hello asked for, or one this key already holds
     // as custom and gets back with `"name": null`. Custom names need a linked,
     // active account and count against its limit; random names do not.
@@ -251,7 +306,7 @@ export class Registry extends DurableObject<Env> {
         account,
         name,
       );
-      this.sql.exec("DELETE FROM pending WHERE pubkey = ?", key);
+      this.dropHoldsOf(key, name);
       await this.ensureAlarm();
       return { ok: true, name, released: null };
     }
@@ -264,7 +319,6 @@ export class Registry extends DurableObject<Env> {
       };
     }
 
-    this.purgePending(now);
     if (!this.isFreeFor(name, key, now)) {
       return { ok: false, code: "name_taken", message: "this name belongs to another key" };
     }
@@ -275,7 +329,7 @@ export class Registry extends DurableObject<Env> {
       const n = this.sql
         .exec<{ n: number }>(
           "SELECT COUNT(*) AS n FROM key_regs WHERE ip = ? AND pubkey != ?",
-          ip,
+          rateKey,
           key,
         )
         .one().n;
@@ -288,7 +342,7 @@ export class Registry extends DurableObject<Env> {
       }
       this.sql.exec(
         "INSERT OR REPLACE INTO key_regs (ip, pubkey, at) VALUES (?, ?, ?)",
-        ip,
+        rateKey,
         key,
         now,
       );
@@ -305,7 +359,7 @@ export class Registry extends DurableObject<Env> {
       custom ? 1 : 0,
       account,
     );
-    this.sql.exec("DELETE FROM pending WHERE pubkey = ? OR name = ?", key, name);
+    this.dropHoldsOf(key, name);
     await this.ensureAlarm();
     return { ok: true, name, released: existing ? existing.name : null };
   }
@@ -329,11 +383,73 @@ export class Registry extends DurableObject<Env> {
   /** Owner of a name (expired owners included), for admin and tests. */
   async ownerOf(
     name: string,
-  ): Promise<{ key: string; lastSeen: number; custom: boolean; account: string | null } | null> {
+  ): Promise<{
+    key: string;
+    lastSeen: number;
+    custom: boolean;
+    account: string | null;
+    suspended: boolean;
+  } | null> {
     const row = this.rowByName(name);
     return row
-      ? { key: row.pubkey, lastSeen: row.last_seen, custom: row.custom === 1, account: row.account }
+      ? {
+          key: row.pubkey,
+          lastSeen: row.last_seen,
+          custom: row.custom === 1,
+          account: row.account,
+          suspended: row.suspended_by !== null,
+        }
       : null;
+  }
+
+  /** True if this name is held for a key right now (memory only; tests). */
+  async isHeld(name: string): Promise<boolean> {
+    const h = this.holds.get(name);
+    return h !== undefined && h.expiresAt > Date.now();
+  }
+
+  /**
+   * Admin suspension of account `sub` with linked keys `keys`: suspends the
+   * keys and every name they hold (random included) plus the account's
+   * custom names. Returns the names newly suspended, so the caller can take
+   * their tunnels offline. Only `unsuspendAccount(sub)` undoes it.
+   */
+  async suspendAccount(sub: string, keys: string[]): Promise<string[]> {
+    const now = Date.now();
+    const names = new Set<string>();
+    for (const key of keys.slice(0, 100)) {
+      this.sql.exec(
+        "INSERT OR IGNORE INTO suspended_keys (pubkey, sub, at) VALUES (?, ?, ?)",
+        key,
+        sub,
+        now,
+      );
+      const r = this.rowByKey(key);
+      if (r && r.suspended_by === null) names.add(r.name);
+    }
+    for (const r of this.sql
+      .exec<{ name: string }>(
+        "SELECT name FROM names WHERE account = ? AND custom = 1 AND suspended_by IS NULL",
+        sub,
+      )
+      .toArray()) {
+      names.add(r.name);
+    }
+    for (const name of names) {
+      this.sql.exec("UPDATE names SET suspended_by = ? WHERE name = ?", sub, name);
+    }
+    return [...names];
+  }
+
+  /** Reverses exactly what `suspendAccount(sub, ...)` did. Returns the names restored. */
+  async unsuspendAccount(sub: string): Promise<string[]> {
+    const names = this.sql
+      .exec<{ name: string }>("SELECT name FROM names WHERE suspended_by = ?", sub)
+      .toArray()
+      .map((r) => r.name);
+    this.sql.exec("UPDATE names SET suspended_by = NULL, last_seen = ? WHERE suspended_by = ?", Date.now(), sub);
+    this.sql.exec("DELETE FROM suspended_keys WHERE sub = ?", sub);
+    return names;
   }
 
   /** Names held by these keys (dashboard overview). */
@@ -370,10 +486,19 @@ export class Registry extends DurableObject<Env> {
       .map((r) => ({ name: r.name, key: r.pubkey }));
   }
 
-  /** Account deletion: frees every custom name of the account. */
+  /**
+   * Account deletion: frees every custom name of the account that is not
+   * suspended. Suspended names stay reserved (nobody can claim them).
+   */
   async releaseAccount(sub: string): Promise<{ name: string; key: string }[]> {
-    const rows = await this.customNamesOf(sub);
-    this.sql.exec("DELETE FROM names WHERE account = ? AND custom = 1", sub);
+    const rows = this.sql
+      .exec<{ name: string; pubkey: string }>(
+        "SELECT name, pubkey FROM names WHERE account = ? AND custom = 1 AND suspended_by IS NULL",
+        sub,
+      )
+      .toArray()
+      .map((r) => ({ name: r.name, key: r.pubkey }));
+    this.sql.exec("DELETE FROM names WHERE account = ? AND custom = 1 AND suspended_by IS NULL", sub);
     return rows;
   }
 
@@ -383,11 +508,14 @@ export class Registry extends DurableObject<Env> {
     }
   }
 
-  /** Daily cleanup of expired names, holds and IP counters. */
+  /** Daily cleanup of expired names, holds and IP counters. Suspended names never expire. */
   override async alarm(): Promise<void> {
     const now = Date.now();
-    this.sql.exec("DELETE FROM names WHERE last_seen <= ?", now - NAME_EXPIRY_MS);
-    this.purgePending(now);
+    this.sql.exec(
+      "DELETE FROM names WHERE last_seen <= ? AND suspended_by IS NULL",
+      now - NAME_EXPIRY_MS,
+    );
+    this.purgeHolds(now);
     this.sql.exec("DELETE FROM key_regs WHERE at <= ?", now - DAY_MS);
     const left = this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM names").one().n;
     if (left > 0) await this.ctx.storage.setAlarm(now + DAY_MS);

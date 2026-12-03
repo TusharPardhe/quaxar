@@ -28,15 +28,22 @@ certificate, and with no admin access ever reachable through it.
   smtp imap ftp ns ns1 ns2 cdn static assets blog support help login auth
   account accounts wallet billing security abuse root test localhost
   validator validators node nodes rpc ws wss`, and any name containing
-  `quaxar`, `ripple`, `xrpl`, `xrp-ledger`, `official`.
+  `quaxar`, `ripple`, `xrpl`, `xrp-ledger`, `official`, `dashboard`,
+  `login`, `signin`, `sign-in`, `google`, `wallet`, `support`, `admin`,
+  `verify`, `secure`.
+- Look-alikes of `quaxar` are reserved too: a name is refused if the whole
+  name, the name without hyphens, or any hyphen-separated part of it is
+  within Damerau-Levenshtein distance 2 of `quaxar` (`quasar`, `qu-axar`,
+  `my-quaxor`). Added by the 2026-12 audit (L6).
 - **Random**: when the node asks for no name, it gets
   `<adjective>-<noun>-<2 digits>` (word lists in the Worker), retried until free.
 - **Custom, first come first served**: the first key to claim a free name owns
   it. Another key asking for it gets `name_taken`.
 - One name per key. Claiming a different name releases the old one.
 - A name whose owner has not connected for 30 days is released.
-- At most 5 new keys may register per source IP per 24 hours (stops squatting
-  by generating keys).
+- At most 5 new keys may register per source address per 24 hours (stops
+  squatting by generating keys). "Per source address" means per rate key,
+  see "Rate keys" below.
 - `release` frees the name at once.
 
 ## Identity
@@ -55,15 +62,21 @@ webpki roots.
 
 The query parameters are routing hints only (see "Connect routing" below):
 `key` is the node's public key (base64url, the same string as
-`public_key` in the hello) and is required when no name is requested;
-`name` is the requested name and is omitted for a random name. The signed
-hello stays authoritative: the relay refuses a hello whose `public_key` or
-`name` differs from the URL.
+`public_key` in the hello) and is **required on every connect** (since the
+2026-12 audit, M3; the node client always sent it); `name` is the requested
+name and is omitted for a random name. The signed hello stays
+authoritative: the relay refuses a hello whose `public_key` or `name`
+differs from the URL.
 
 1. Relay → node: `{"type":"challenge","nonce":"<base64url 32 bytes>"}`.
    If the URL already fails (invalid, reserved or blocked `name`, missing or
    malformed `key`), the relay sends the `error` frame of step 3 instead of a
    challenge and closes, so the node must accept an `error` as the first frame.
+   The same happens with `name_taken` when the name has a live owner (stored
+   owner key, seen within 30 days) and `key` is a different key: the relay
+   refuses before it accepts the socket, so other keys cannot fill the
+   name's pending slots. Too many connects from one address
+   (`rate_limited` first frame, see "Rate keys") are refused the same way.
 2. Node → relay, within 10 s:
    `{"type":"hello","version":1,"public_key":"<b64url>","name":"<name or null>","signature":"<b64url>"}`
    where the Ed25519 signature is over the UTF-8 bytes
@@ -101,8 +114,16 @@ Worker therefore routes on the URL:
   forwards to `Tunnel(name)`.
 - no `name`: the Worker asks `Registry.candidateFor(key)`, which returns the
   name the key owns, or picks a free random name and holds it for that key
-  for 60 s (at most 20 holds per source IP, 10 000 in total). Holds do not
-  change ownership and do not count as a key registration.
+  for 60 s (at most 20 holds per rate key, 10 000 in total; one rate key
+  never gets more than 1% of the total). Holds do not change ownership, do
+  not count as a key registration and are never written to storage: they
+  live in the Registry's memory, and `claim` checks again that the name is
+  free. A hold lost to a restart only costs a retryable `name_taken`.
+
+Pending connections (challenge sent, no verified hello yet) are capped per
+name at 32 in total and 2 per rate key; beyond that the upgrade gets HTTP
+429 with `Retry-After: 10`. The 10 s hello deadline is a Durable Object
+alarm, rewritten only when it would move earlier.
 
 The `Tunnel` DO sends the challenge, checks the hello (version, URL match,
 Ed25519 signature over its own nonce), and only then calls
@@ -112,6 +133,22 @@ released an older name of the same key, the old `Tunnel` DO closes that
 connection. In the rare case where a key asked for no name but claimed a
 different name between `candidateFor` and its hello, the relay answers
 `name_taken`; a node that asked for no name should treat that as retryable.
+
+### Rate keys
+
+Every per-address limit (new keys per day, random-name holds, pending
+connections, link starts and pending links, anonymous requests per name,
+the Worker's edge limiter) is keyed by the *rate key* of
+`CF-Connecting-IP`: an IPv4 address as is, an IPv6 address as its /64
+(`2001:db8:1:2::/64`), an IPv4-mapped IPv6 address (`::ffff:192.0.2.1`)
+as the IPv4 address. A host can use any address of its /64, so per-address
+limits on full IPv6 addresses would be free to bypass. `client_ip` sent to
+the node stays the full address.
+
+Before any Durable Object call, the Worker limits `/v1/connect` and
+`/v1/link/*` to 10 requests per 10 s per rate key in each isolate's memory
+(approximate: per isolate and per location). Over it, connect gets a
+`rate_limited` error frame and link endpoints a 429 `rate_limited`.
 
 ## Traffic protocol (over the same WebSocket)
 
@@ -164,18 +201,23 @@ Relay side:
 - Per-name rate limit 50 requests/s and 200 concurrent WebSockets; per client
   IP 10 requests/s per name for anonymous traffic (20 before the accounts
   addendum; see "API tokens and tiers"). Over → 429.
-- Responses: `Set-Cookie` removed; added
+- Responses: only these node headers reach the client: `content-type`,
+  `etag`, `cache-control` (then replaced by `no-store`), `last-modified`,
+  `vary`, `retry-after`. Everything else (`Set-Cookie`, `Clear-Site-Data`,
+  `Link`, `Refresh`, `Location`, ...) is dropped (allow-list since the
+  2026-12 audit, L1; it was a block list). Added:
   `Content-Security-Policy: default-src 'none'; sandbox`,
   `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`,
   `Access-Control-Allow-Origin: *` (it is a public API).
+- Per-IP limits are per rate key (IPv4, or IPv6 /64), see "Rate keys".
 - Apex `quaxar.xyz` is never handled by the Worker (the route is
   `*.quaxar.xyz/*`). `www`, every other reserved or invalid name, names on
   the admin block list (`BLOCKED_NAMES`) and hosts deeper than one label
   (`a.b.quaxar.xyz`) get a 404 from the Worker and are never proxied.
 - Relay details: `OPTIONS` is answered by the Worker (CORS preflight,
-  never forwarded). Responses also get `Cache-Control: no-store`, and
-  hop-by-hop, `Content-Length` and `Content-Encoding` headers from the node
-  are dropped. A `response` frame is ignored unless `id` is an open stream,
+  never forwarded). Responses also get `Cache-Control: no-store`; hop-by-hop,
+  `Content-Length` and `Content-Encoding` headers from the node are not on
+  the allow-list either. A `response` frame is ignored unless `id` is an open stream,
   `status` is an integer 100-599, `headers` is an array of string pairs and
   `body` is valid base64 of at most 8 MiB; a 1xx status becomes 502.
   `ws_reject` status must be 400-599 (else 403). `ws_open` waits 10 s for
@@ -231,9 +273,14 @@ deletes the session row.
    300 s of the relay clock).
 2. The relay answers `{"link_code":"<secret, 32 bytes b64url>","user_code":"ABCD-EFGH","url":"https://dashboard.quaxar.xyz/link?code=ABCD-EFGH","expires_in":600,"interval":5}`.
    `user_code` uses `BCDFGHJKLMNPQRSTVWXZ` (no vowels, no 0/O/1/I).
-3. The CLI prints the URL and the code. The user opens it, signs in with
-   Google, sees the node's key fingerprint (first 8 characters of the public
-   key) and the code, and presses Approve (POST with CSRF).
+3. The CLI prints the URL and the code. The user opens it and signs in with
+   Google. The page shows the code and a **Continue** button (a POST with
+   CSRF); only then does the relay look the code up and show the node's key
+   fingerprint (first 8 characters of the public key), the code, where the
+   link was started (rate key: IPv4 address or IPv6 /64, and the Cloudflare
+   country of that request), when, and the warning "Only approve if you just
+   ran `quaxar public-url login` on your own machine". The user presses
+   Approve (POST with CSRF).
 4. The node polls `POST /v1/link/poll {"link_code":"..."}` every `interval`
    s: `{"status":"pending"}`, `{"status":"linked","email":"a***@gmail.com"}`
    (masked), `{"status":"expired"}` or `{"status":"denied"}`. The RPC action
@@ -244,8 +291,9 @@ deletes the session row.
    unlink a node.
 
 Limits: a link code is single-use and expires after 10 minutes; at most 5
-wrong user codes per session per hour; at most 10 link starts per IP per
-hour; at most 10 linked keys per account (more on request).
+wrong user codes per session per hour; at most 10 link starts per rate key
+per hour and at most 100 pending link codes per rate key (1% of the 10 000
+total); at most 10 linked keys per account (more on request).
 
 Relay details (implementation, 2026-12-04):
 - Errors from `/v1/link/*` are `{"error":"<code>","message":"..."}` with
@@ -258,11 +306,15 @@ Relay details (implementation, 2026-12-04):
   new timestamp.
 - After `linked` or `denied`, `poll` keeps returning that status until the
   code expires (then `expired`), so a lost poll answer can be retried.
-- Viewing `/link?code=` with an unknown code counts as a wrong code, so
-  the page is not a guessing oracle. Wrong codes are also limited to 10 per
-  account per hour.
+- `GET /link?code=` never looks the code up and never counts anything, so a
+  cross-site link cannot burn a user's attempts. The lookup happens on
+  `POST /link/review` (and approve/deny), where an unknown code counts as a
+  wrong code, so the page is not a guessing oracle. Wrong codes are also
+  limited to 10 per account per hour.
 - Approving a key that was linked to another account moves it; its custom
   name is detached from the old account and its live tunnel is dropped.
+- A suspended account cannot unlink nodes or delete itself on the
+  dashboard.
 - Unlinking a key (CLI `logout`, dashboard, or account deletion) detaches
   its custom name from the account and drops the live tunnel. The name stays
   with the key (first come first served, 30-day expiry), but the next hello
@@ -276,15 +328,28 @@ account gets `{"type":"error","code":"login_required","message":"custom names ne
 and close 1008. `login_required` is terminal for the node client (it stops
 and reports it, like `name_taken`). Random names are unchanged. An account can
 hold at most 3 custom names on the free plan (`name_limit` error code beyond
-that). Suspending an account takes its custom names offline (404) until
+that). Suspending an account takes its names offline (404) until
 unsuspended; the names stay reserved for it.
 
 Relay details (implementation): `name_limit` is
 `{"type":"error","code":"name_limit","message":"an account can hold at most 3 custom names on the free plan"}`
-and close 1008. A hello for a custom name of a suspended account gets
-`login_required` with the message `this quaxar account is suspended`;
-suspending also sends that frame to the live node and closes it (1008).
-Names held before this addendum count as random.
+and close 1008. Names held before this addendum count as random.
+
+Suspension (since the 2026-12 audit, M2) is recorded in the `Registry`, on
+names and on keys, not only on the account. Suspending an account suspends
+every key linked to it and every name those keys hold (random names
+included) plus the account's custom names. A hello from a suspended key,
+or for a suspended name, gets
+`{"type":"error","code":"login_required","message":"this name is suspended"}`
+whatever account the key is linked to now, so relinking the key to another
+Google account, or deleting the account, changes nothing. Suspending also
+sends a `login_required` frame to the live node and closes it (1008).
+A successful hello never lifts a suspension; only the admin's unsuspend
+does, and it reverses exactly what that suspension did. Suspended names
+never expire and are not freed by account deletion. (Before the audit the
+hello for a custom name of a suspended account got
+`this quaxar account is suspended`; that check is still there for an
+account suspended without a Registry entry.)
 
 ### API tokens and tiers
 
@@ -293,12 +358,16 @@ Clients may send `x-quaxar-token: <token>` (or `Authorization: Bearer
 header and never forwards it to the node. Tokens are `qx_` + 32 random bytes
 base64url, stored as SHA-256 only, scoped to the account, revocable.
 
-| Tier | Requests/s per token | Requests/day per token | Price |
-|---|---|---|---|
-| anonymous (no token) | 10 per client IP per name | none (subject to name limits) | free |
-| free (signed in) | 20 | 50,000 | free |
-| standard | 50 | 1,000,000 | on request |
-| pro | 200 | 10,000,000 | on request |
+| Tier | Requests/s per token | Requests/day per account | Active tokens | Price |
+|---|---|---|---|---|
+| anonymous (no token) | 10 per client IP per name | none (subject to name limits) | - | free |
+| free (signed in) | 20 | 50,000 | 5 | free |
+| standard | 50 | 1,000,000 | 20 | on request |
+| pro | 200 | 10,000,000 | 20 | on request |
+
+The daily quota is per account: requests of all its tokens on all names
+count together (since the 2026-12 audit, L5; it was per token, so an
+account with many tokens got many quotas).
 
 An invalid or revoked token gets 401; an over-quota token 429 with
 `Retry-After` and `x-quaxar-quota-*` headers. Upgrades are requests that an
@@ -319,9 +388,11 @@ Relay details (implementation):
   200/s only applies across several names.
 - Each `Tunnel` caches a token lookup for 60 s and counts token requests in
   memory, flushing aggregated counts to the `Accounts` object at most once a
-  minute. Daily quotas use the flushed total plus the local count, so they
-  are approximate: traffic spread over many names can exceed a quota by up
-  to about a minute of requests, and counts not yet flushed are lost if the
+  minute. Each lookup also returns the account's total for today (all
+  tokens, flushed by all names); the quota check is that total plus this
+  name's unflushed requests of any token of the account. So quotas are
+  approximate: traffic spread over many names can exceed a quota by up to
+  about a minute of requests, and counts not yet flushed are lost if the
   object is restarted. Revocations, suspensions and tier changes take effect
   within 60 s.
 - A token lookup that is not cached is charged to the client IP's anonymous

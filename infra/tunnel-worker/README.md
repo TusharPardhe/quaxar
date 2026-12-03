@@ -12,7 +12,10 @@ Parts:
   allow-list, connect routing.
 - `src/registry.ts`: `Registry` Durable Object (one instance). Owns names:
   first come first served, one name per key, 30-day expiry, 5 new keys per
-  IP per day, random-name holds.
+  address per day, random-name holds (in memory only), and suspensions of
+  names and keys.
+- `src/ratelimit.ts`: `rateKey(ip)` (IPv4 as is, IPv6 as its /64) used by
+  every per-address limit, and the Worker's per-isolate edge limiter.
 - `src/tunnel.ts`: `Tunnel` Durable Object (one per name). Challenge and
   Ed25519 hello check, the node socket and the client WebSockets (Hibernation
   API), request/response relay, rate limits, response header policy.
@@ -88,7 +91,15 @@ After changing `wrangler.jsonc`, run `npm run types` to regenerate
 
 4. Recommended: a WAF rate limiting rule on `tunnel.quaxar.xyz/v1/*`
    (the free plan includes one rule), e.g. 20 requests per 10 s per IP. It
-   covers connects and the link endpoints.
+   covers connects and the link endpoints. The Worker already limits
+   `/v1/connect` and `/v1/link/*` to 10 per 10 s per rate key before any
+   Durable Object call, but only in each isolate's memory, so a flood spread
+   over many isolates or locations gets through. A
+   [Workers Rate Limiting binding](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/)
+   (`ratelimits` in `wrangler.jsonc`, `simple: { limit: 10, period: 10 }`,
+   keyed by `rateKey(ip)`) would share counts per location. It is not
+   configured here because Cloudflare's docs do not say whether it is
+   included on Workers Free; check before adding it.
 
 5. Publish the Google app (checklist below) once `/privacy` and `/terms`
    answer on the live dashboard.
@@ -156,11 +167,19 @@ for current values):
 - Cost per connected node: the 30 s relay ping is a DO alarm, so one DO
   request and one row write every 30 s, which is 2,880 of each per node per
   day. That alone caps the free plan at roughly 30 always-connected nodes.
-  Setting `RELAY_PING_INTERVAL_S` to `"0"` stops relay pings; node pings
-  (`{"type":"ping"}`) are answered by the runtime's WebSocket auto-response
-  without waking the object, and the tunnel then only wakes for real
-  traffic plus one alarm per day. Only do this once the node client sends
-  its own pings (the spec allows it).
+  The default stays `RELAY_PING_INTERVAL_S = "30"`. Setting it to `"0"`
+  stops relay pings; node pings (`{"type":"ping"}`) are answered by the
+  runtime's WebSocket auto-response without waking the object, and the
+  tunnel then only wakes for real traffic plus one alarm per day. The node
+  client is being changed to send a ping every 30 s; setting `"0"` is safe
+  once every node you care about runs that version. Older nodes never ping,
+  so with `"0"` an idle connection to them can be dropped by a middlebox
+  without either side noticing until the next request.
+- Unauthenticated connects are cheap: the Worker's edge limiter runs before
+  any DO call; a random-name hold is kept in the Registry's memory (no row
+  written); a name with a live owner refuses other keys from one storage
+  read without accepting a socket; and a pending connect only writes the
+  hello-deadline alarm when no earlier alarm is set.
 - Hibernation: idle tunnels hibernate and cost no duration. Pending HTTP
   requests and `ws_open` waits live in memory, but an in-flight client
   request keeps the object awake, so nothing in flight is lost to
@@ -185,18 +204,32 @@ See "Accounts, dashboard and API tokens" in the spec. Summary:
   POST with CSRF and the admin check. There are no admin HTTP endpoints
   outside the signed-in dashboard.
 - Custom names need a linked account (`login_required`), at most 3 per
-  account (`name_limit`); suspended accounts' names answer 404. Random names
-  need nothing.
+  account (`name_limit`). Random names need nothing.
+- Suspending an account (admin page) suspends, in the Registry, its linked
+  keys and every name they hold (random included) plus its custom names:
+  they answer 404, the live nodes are dropped, and a hello gets
+  `login_required` / `this name is suspended` whatever account the key is
+  linked to later. Suspended accounts cannot unlink nodes or delete
+  themselves; suspended names never expire. Only unsuspend lifts it, and it
+  restores exactly what that suspension took.
+- Link approval: `/link?code=...` (GET) only shows the code and a Continue
+  button; the lookup (which counts wrong codes) is the CSRF-protected POST.
+  The review page shows the key fingerprint, the address (IPv4 or IPv6 /64)
+  and Cloudflare country the CLI started from, and when, with a warning to
+  approve only a `quaxar public-url login` you just ran yourself.
 - Tokens: `x-quaxar-token: qx_...` or `Authorization: Bearer qx_...` on any
   `<name>.quaxar.xyz` request. Never forwarded to the node. Tiers: free 20/s
-  and 50,000/day, standard 50/s and 1,000,000/day, pro 200/s and
-  10,000,000/day, per token; anonymous 10/s per IP per name. 401 for an
+  per token, 50,000/day per account, 5 tokens; standard 50/s, 1,000,000/day,
+  20 tokens; pro 200/s, 10,000,000/day, 20 tokens. The daily quota counts
+  all tokens of the account on all names. Anonymous: 10/s per IP (IPv6 /64)
+  per name. 401 for an
   invalid or revoked token, 429 with `Retry-After`, `x-quaxar-quota-limit`
   and `x-quaxar-quota-remaining` over a limit.
 - Approximate by design (free plan write budget): each tunnel caches token
-  lookups for 60 s and flushes aggregated counts to `Accounts` at most once
-  a minute. Revocation, suspension and tier changes take up to 60 s; daily
-  quotas can be exceeded by about a minute of traffic spread across names;
+  lookups for 60 s (each lookup also brings the account's total for today)
+  and flushes aggregated counts to `Accounts` at most once a minute.
+  Revocation, suspension and tier changes take up to 60 s; daily quotas can
+  be exceeded by about a minute of traffic spread across names;
   counts not yet flushed are lost if a tunnel object restarts. Per-second
   limits are per token per name.
 - Security: sessions are random 32-byte ids in `__Host-qx_session`
@@ -233,8 +266,9 @@ Variables), which creates a new deployment the same way.
   `tunnel.quaxar.xyz/v1/connect` is the node control WebSocket; other paths 404.
 - `<name>.quaxar.xyz`: `GET`/`POST` proxied, `OPTIONS` answered with CORS,
   others 405. Body over 1 MiB: 413. No node: 502 `this node is offline`.
-  No answer in 30 s: 504. Over 50 req/s per name, 10 req/s per client IP per
-  name (anonymous), the token's tier limit, or 256 in-flight requests: 429
+  No answer in 30 s: 504. Over 50 req/s per name, 10 req/s per client IP
+  (IPv6: per /64) per name (anonymous), the token's tier limit, or 256
+  in-flight requests: 429
   with `Retry-After`. Over 200 client
   WebSockets per name: 429.
 - Apex, `www`, reserved, invalid and blocked names, and `a.b.quaxar.xyz`:
@@ -242,7 +276,18 @@ Variables), which creates a new deployment the same way.
 - Only `content-type`, `accept`, `user-agent`, `origin` (plus
   `sec-websocket-protocol` on `ws_open`) reach the node. `client_ip` is
   `CF-Connecting-IP`.
-- Responses: `Set-Cookie`, hop-by-hop, `Content-Length` and
-  `Content-Encoding` dropped; `Content-Security-Policy: default-src 'none';
-  sandbox`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`,
+- Responses: only `Content-Type`, `ETag`, `Cache-Control`, `Last-Modified`,
+  `Vary` and `Retry-After` from the node are kept (allow-list; everything
+  else, e.g. `Set-Cookie`, `Clear-Site-Data`, `Link`, `Refresh`, `Location`,
+  is dropped); `Content-Security-Policy: default-src 'none'; sandbox`,
+  `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`,
   `Access-Control-Allow-Origin: *`, `Cache-Control: no-store` set.
+- `/v1/connect` needs `?key=<public key>` on every connect. A name with a
+  live owner answers other keys with a `name_taken` first frame at once.
+  At most 2 pending (pre-hello) connections per address (IPv6 /64) per name,
+  32 in total; more get 429. The Worker allows 10 connects and 10
+  `/v1/link/*` calls per 10 s per address per isolate.
+- Names containing `dashboard`, `login`, `signin`, `sign-in`, `google`,
+  `wallet`, `support`, `admin`, `verify` or `secure`, and look-alikes of
+  `quaxar` (Damerau-Levenshtein distance 2 or less, per hyphen-separated
+  part too) are reserved.

@@ -8,7 +8,7 @@
 // methods below still bound lengths before storing anything.
 
 import { DurableObject } from "cloudflare:workers";
-import { isTier, MAX_LINKED_KEYS, utcDay, type Tier } from "./tiers";
+import { isTier, MAX_LINKED_KEYS, TIER_LIMITS, utcDay, type Tier } from "./tiers";
 
 export const ACCOUNTS_INSTANCE = "accounts";
 
@@ -17,17 +17,17 @@ const DAY_MS = 24 * HOUR_MS;
 export const SESSION_TTL_MS = 30 * DAY_MS;
 export const LINK_TTL_MS = 10 * 60 * 1000;
 export const LINK_POLL_INTERVAL_S = 5;
-/** Link starts per source IP per hour. */
+/** Link starts per rate key (IPv4 address or IPv6 /64) per hour. */
 export const LINK_STARTS_PER_IP = 10;
 /** Wrong user codes per session per hour. */
 export const WRONG_CODES_PER_SESSION = 5;
 /** Wrong user codes per account per hour (sessions are cheap to create). */
 export const WRONG_CODES_PER_ACCOUNT = 10;
-/** Active (not revoked) tokens per account. */
-export const MAX_TOKENS = 20;
 /** Sessions kept per account (oldest dropped). */
 const MAX_SESSIONS = 20;
-const MAX_PENDING_LINKS = 10_000;
+export const MAX_PENDING_LINKS = 10_000;
+/** Pending link codes per rate key: at most 1% of MAX_PENDING_LINKS. */
+export const PENDING_LINKS_PER_IP = MAX_PENDING_LINKS / 100;
 const USAGE_DAYS = 31;
 export const REASON_MAX = 1000;
 
@@ -60,11 +60,30 @@ export type LinkStartResult =
   | { ok: false; code: "rate_limited" | "replayed"; message: string };
 
 export type LinkLookup =
-  | { ok: true; pubkey: string; userCode: string; expiresAt: number; status: LinkStatus }
+  | {
+      ok: true;
+      pubkey: string;
+      userCode: string;
+      expiresAt: number;
+      status: LinkStatus;
+      /** Rate key (IPv4 or IPv6 /64) that started the link, "" if unknown. */
+      fromIp: string;
+      /** Cloudflare country of the start request, or null. */
+      country: string | null;
+      createdAt: number;
+    }
   | { ok: false; code: "not_found" | "rate_limited" | "key_limit" | "used"; message: string };
 
 export type TokenCheck =
-  | { ok: true; id: string; tier: Tier; day: string; usedToday: number }
+  | {
+      ok: true;
+      id: string;
+      sub: string;
+      tier: Tier;
+      day: string;
+      /** Requests today by every token of the account (flushed counts). */
+      accountUsedToday: number;
+    }
   | { ok: false };
 
 export interface TokenRow {
@@ -231,6 +250,18 @@ export class Accounts extends DurableObject<Env> {
         );
         CREATE INDEX IF NOT EXISTS upgrades_sub ON upgrades(sub);
       `);
+      // Audit fix L3: where a link request came from, shown on approval.
+      const cols = new Set(
+        this.ctx.storage.sql
+          .exec<{ name: string }>("SELECT name FROM pragma_table_info('link_codes')")
+          .toArray()
+          .map((r) => r.name),
+      );
+      if (!cols.has("ip_key")) {
+        this.ctx.storage.sql.exec("ALTER TABLE link_codes ADD COLUMN ip_key TEXT NOT NULL DEFAULT ''");
+      }
+      if (!cols.has("country")) this.ctx.storage.sql.exec("ALTER TABLE link_codes ADD COLUMN country TEXT");
+      this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS link_codes_ip ON link_codes(ip_key)");
     });
   }
 
@@ -336,35 +367,43 @@ export class Accounts extends DurableObject<Env> {
   /** `/v1/link/start` after the Worker checked the signature and timestamp. */
   async linkStart(req: {
     pubkey: string;
-    ip: string;
+    /** `rateKey(ip)`: IPv4 address or IPv6 /64. */
+    rateKey: string;
+    country: string | null;
     codeHash: string;
     sigHash: string;
   }): Promise<LinkStartResult> {
     const now = Date.now();
+    const rk = cap(req.rateKey, 64);
     this.sql.exec("DELETE FROM link_codes WHERE expires_at <= ?", now);
-    if (this.recentEvents("start", req.ip, now) >= LINK_STARTS_PER_IP) {
+    if (this.recentEvents("start", rk, now) >= LINK_STARTS_PER_IP) {
       return { ok: false, code: "rate_limited", message: "too many link requests from this address" };
     }
-    if (this.count("SELECT COUNT(*) AS n FROM link_codes") >= MAX_PENDING_LINKS) {
+    if (
+      this.count("SELECT COUNT(*) AS n FROM link_codes") >= MAX_PENDING_LINKS ||
+      this.count("SELECT COUNT(*) AS n FROM link_codes WHERE ip_key = ?", rk) >= PENDING_LINKS_PER_IP
+    ) {
       return { ok: false, code: "rate_limited", message: "too many pending link requests" };
     }
     if (!this.useSignature(req.sigHash, now)) {
       return { ok: false, code: "replayed", message: "this signed request was already used" };
     }
-    this.sql.exec("INSERT INTO events (kind, k, at) VALUES ('start', ?, ?)", req.ip, now);
+    this.sql.exec("INSERT INTO events (kind, k, at) VALUES ('start', ?, ?)", rk, now);
     let userCode = randomUserCode();
     while (this.count("SELECT COUNT(*) AS n FROM link_codes WHERE user_code = ?", userCode) > 0) {
       userCode = randomUserCode();
     }
     const expiresAt = now + LINK_TTL_MS;
     this.sql.exec(
-      `INSERT INTO link_codes (code_hash, user_code, pubkey, status, created_at, expires_at)
-       VALUES (?, ?, ?, 'pending', ?, ?)`,
+      `INSERT INTO link_codes (code_hash, user_code, pubkey, status, created_at, expires_at, ip_key, country)
+       VALUES (?, ?, ?, 'pending', ?, ?, ?, ?)`,
       req.codeHash,
       userCode,
       req.pubkey,
       now,
       expiresAt,
+      rk,
+      req.country === null ? null : cap(req.country, 2),
     );
     await this.ensureAlarm();
     return { ok: true, userCode, expiresAt };
@@ -386,8 +425,9 @@ export class Accounts extends DurableObject<Env> {
 
   /**
    * Finds a pending link by user code for a signed-in user. Every miss counts
-   * as a wrong code (5 per session and 10 per account per hour), also when
-   * the code is only viewed, so the page is not a guessing oracle.
+   * as a wrong code (5 per session and 10 per account per hour). Only called
+   * from POSTs with CSRF (review, approve, deny): a GET of /link?code= never
+   * looks a code up, so cross-site navigations cannot burn the attempts.
    */
   private findLink(sessionHash: string, sub: string, userCode: string, now: number): LinkLookup {
     if (
@@ -397,8 +437,17 @@ export class Accounts extends DurableObject<Env> {
       return { ok: false, code: "rate_limited", message: "too many wrong codes, try again in an hour" };
     }
     const row = this.sql
-      .exec<{ pubkey: string; status: string; expires_at: number; user_code: string }>(
-        "SELECT pubkey, status, expires_at, user_code FROM link_codes WHERE user_code = ?",
+      .exec<{
+        pubkey: string;
+        status: string;
+        expires_at: number;
+        user_code: string;
+        ip_key: string;
+        country: string | null;
+        created_at: number;
+      }>(
+        `SELECT pubkey, status, expires_at, user_code, ip_key, country, created_at
+         FROM link_codes WHERE user_code = ?`,
         userCode,
       )
       .toArray()[0];
@@ -416,6 +465,9 @@ export class Accounts extends DurableObject<Env> {
       userCode: row.user_code,
       expiresAt: row.expires_at,
       status: "pending",
+      fromIp: row.ip_key,
+      country: row.country,
+      createdAt: row.created_at,
     };
   }
 
@@ -515,12 +567,14 @@ export class Accounts extends DurableObject<Env> {
     hash: string,
     prefix: string,
   ): Promise<{ ok: true; id: string } | { ok: false; message: string }> {
-    if (!this.userRow(sub)) return { ok: false, message: "no account" };
+    const user = this.userRow(sub);
+    if (!user) return { ok: false, message: "no account" };
+    const max = TIER_LIMITS[isTier(user.tier) ? user.tier : "free"].maxTokens;
     const active = this.count(
       "SELECT COUNT(*) AS n FROM tokens WHERE sub = ? AND revoked_at IS NULL",
       sub,
     );
-    if (active >= MAX_TOKENS) return { ok: false, message: `at most ${MAX_TOKENS} active tokens` };
+    if (active >= max) return { ok: false, message: `at most ${max} active tokens on your plan` };
     const id = crypto.randomUUID();
     this.sql.exec(
       "INSERT INTO tokens (id, sub, name, hash, prefix, created_at) VALUES (?, ?, ?, ?, ?, ?)",
@@ -570,22 +624,34 @@ export class Accounts extends DurableObject<Env> {
     );
   }
 
-  /** Token lookup for the Tunnel DO cache. */
+  /**
+   * Token lookup for the Tunnel DO cache. The daily quota is per account, so
+   * this returns the account's total for today over all its tokens.
+   */
   async checkToken(hash: string): Promise<TokenCheck> {
     const row = this.sql
-      .exec<{ id: string; tier: string; suspended: number }>(
-        `SELECT t.id, u.tier, u.suspended FROM tokens t JOIN users u ON u.sub = t.sub
+      .exec<{ id: string; sub: string; tier: string; suspended: number }>(
+        `SELECT t.id, t.sub, u.tier, u.suspended FROM tokens t JOIN users u ON u.sub = t.sub
          WHERE t.hash = ? AND t.revoked_at IS NULL`,
         hash,
       )
       .toArray()[0];
     if (!row || row.suspended === 1) return { ok: false };
     const day = utcDay(Date.now());
-    const used =
-      this.sql
-        .exec<{ count: number }>("SELECT count FROM usage WHERE token_id = ? AND day = ?", row.id, day)
-        .toArray()[0]?.count ?? 0;
-    return { ok: true, id: row.id, tier: isTier(row.tier) ? row.tier : "free", day, usedToday: used };
+    const used = this.count(
+      `SELECT COALESCE(SUM(u.count), 0) AS n FROM usage u JOIN tokens t ON t.id = u.token_id
+       WHERE t.sub = ? AND u.day = ?`,
+      row.sub,
+      day,
+    );
+    return {
+      ok: true,
+      id: row.id,
+      sub: row.sub,
+      tier: isTier(row.tier) ? row.tier : "free",
+      day,
+      accountUsedToday: used,
+    };
   }
 
   /** Aggregated counts flushed by Tunnel DOs (at most once a minute each). */
