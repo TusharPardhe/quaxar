@@ -18,18 +18,15 @@ use super::protocol::{
     NodeFrame, PROTOCOL_VERSION, RelayFrame, RelayUrl, is_terminal_error, signed_message,
     validate_name,
 };
-use super::serve::{Limits, MakeService, StreamServer};
+use super::serve::{Limits, MakeService, Outbound, StreamServer};
 use super::{Shared, State};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Design: the node answers the challenge within 10 s; the same bound is
 /// used for each handshake step.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-/// The relay pings every 30 s; a relay silent for this long is gone.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
-const OUTBOUND_QUEUE: usize = 1024;
 /// Release-only connections give up after this many failed attempts.
 const RELEASE_ATTEMPTS: u32 = 3;
 
@@ -426,11 +423,15 @@ async fn serve(
     commands: &mut mpsc::Receiver<Command>,
 ) -> Outcome {
     let (mut sink, mut stream) = socket.split();
-    let (outbound, mut outbound_rx) = mpsc::channel::<Message>(OUTBOUND_QUEUE);
+    let (outbound, mut outbound_rx) =
+        Outbound::channel(params.limits.outbound_queue, params.limits.outbound_budget);
     let mut writer = tokio::spawn(async move {
-        while let Some(message) = outbound_rx.recv().await {
-            let closing = matches!(message, Message::Close(_));
-            if sink.send(message).await.is_err() || closing {
+        while let Some(frame) = outbound_rx.recv().await {
+            let closing = matches!(frame.message, Message::Close(_));
+            let sent = sink.send(frame.message).await;
+            // The frame's bytes leave the outbound budget once written.
+            drop(frame.charge);
+            if sent.is_err() || closing {
                 break;
             }
         }
@@ -450,16 +451,33 @@ async fn serve(
         writer: writer.abort_handle(),
     };
 
+    // The node pings every `ping_interval`; any frame from the relay (its
+    // pings, pong answers, traffic) proves it alive.
+    let idle_timeout = params.limits.idle_timeout;
+    let ping_interval = params.limits.ping_interval;
+    let mut ping =
+        tokio::time::interval_at(tokio::time::Instant::now() + ping_interval, ping_interval);
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_seen = tokio::time::Instant::now();
     let outcome = loop {
         let next = tokio::select! {
             _ = cancel.cancelled() => {
-                let _ = outbound.send(Message::Close(None)).await;
+                outbound.try_send_control(Message::Close(None));
                 break Outcome::Cancelled;
+            }
+            _ = ping.tick() => {
+                // Never wait on a full queue here: the queue being full
+                // already means traffic is flowing.
+                if !outbound.try_send_control(Message::text(NodeFrame::Ping.to_text())) {
+                    tracing::debug!(target: "server", "public URL outbound queue full; ping skipped");
+                }
+                continue;
             }
             command = commands.recv() => {
                 if let Some(Command::Release) = command {
                     streams.shutdown();
-                    let _ = outbound.send(Message::text(NodeFrame::Release.to_text())).await;
+                    let release = Message::text(NodeFrame::Release.to_text());
+                    let _ = tokio::time::timeout(RELEASE_TIMEOUT, outbound.send_control(release)).await;
                     let _ = tokio::time::timeout(RELEASE_TIMEOUT, async {
                         while let Some(Ok(message)) = stream.next().await {
                             if matches!(message, Message::Close(_)) {
@@ -468,17 +486,17 @@ async fn serve(
                         }
                     })
                     .await;
-                    let _ = outbound.send(Message::Close(None)).await;
+                    outbound.try_send_control(Message::Close(None));
                     break Outcome::Released;
                 }
                 continue;
             }
-            next = tokio::time::timeout(IDLE_TIMEOUT, stream.next()) => next,
+            next = tokio::time::timeout_at(last_seen + idle_timeout, stream.next()) => next,
         };
         let message = match next {
             Err(_) => {
                 break Outcome::Retry {
-                    error: "relay silent for 90 s".to_owned(),
+                    error: format!("relay silent for {} s", idle_timeout.as_secs()),
                     was_online: true,
                 };
             }
@@ -494,7 +512,10 @@ async fn serve(
                     was_online: true,
                 };
             }
-            Ok(Some(Ok(message))) => message,
+            Ok(Some(Ok(message))) => {
+                last_seen = tokio::time::Instant::now();
+                message
+            }
         };
         let Message::Text(text) = message else {
             continue;
@@ -512,10 +533,10 @@ async fn serve(
         };
         match frame {
             RelayFrame::Ping => {
-                let _ = outbound
-                    .send(Message::text(NodeFrame::Pong.to_text()))
-                    .await;
+                // A full queue means the relay will hear from us anyway.
+                outbound.try_send_control(Message::text(NodeFrame::Pong.to_text()));
             }
+            RelayFrame::Pong => {}
             RelayFrame::Request {
                 id,
                 method,
@@ -551,7 +572,8 @@ async fn serve(
     streams.shutdown();
     // Let queued frames (release, close) go out; the guard then stops the
     // writer if it is still running.
-    let _ = outbound.send(Message::Close(None)).await;
+    // Never wait on a stalled writer: the guard below stops it.
+    outbound.try_send_control(Message::Close(None));
     let _ = tokio::time::timeout(Duration::from_secs(2), &mut writer).await;
     outcome
 }

@@ -82,37 +82,7 @@ fn load_or_create_file(path: &Path) -> Result<PublicUrlKey, String> {
 }
 
 fn read_key_file(path: &Path) -> Result<PublicUrlKey, String> {
-    let metadata = std::fs::symlink_metadata(path).map_err(|error| {
-        format!(
-            "cannot read public URL key file {}: {error}",
-            path.display()
-        )
-    })?;
-    if !metadata.file_type().is_file() {
-        return Err(format!(
-            "public URL key file {} is not a regular file (symlinks are refused)",
-            path.display()
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = metadata.permissions().mode() & 0o777;
-        if mode & 0o077 != 0 {
-            return Err(format!(
-                "public URL key file {} is readable by group or others (mode {mode:03o}); \
-                 run `chmod 600 {}`",
-                path.display(),
-                path.display()
-            ));
-        }
-    }
-    let text = std::fs::read_to_string(path).map_err(|error| {
-        format!(
-            "cannot read public URL key file {}: {error}",
-            path.display()
-        )
-    })?;
+    let text = read_private_file(path)?;
     let seed = decode_seed(text.trim()).ok_or_else(|| {
         format!(
             "public URL key file {} is not a 32-byte hex seed (the file is left unchanged)",
@@ -120,6 +90,108 @@ fn read_key_file(path: &Path) -> Result<PublicUrlKey, String> {
         )
     })?;
     Ok(PublicUrlKey::from_seed(seed))
+}
+
+/// A key file is a few dozen bytes; anything much bigger is not one.
+const MAX_KEY_FILE: u64 = 4096;
+
+/// Read the key file. On Unix the checks are made on the opened handle, so
+/// the file read is the file checked: the final path component is opened
+/// with `O_NOFOLLOW` (a symlink fails), then `fstat` must show a regular
+/// file owned by this user with no group or other permission bits.
+#[cfg(unix)]
+fn read_private_file(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let cannot_read = |error: std::io::Error| {
+        format!(
+            "cannot read public URL key file {}: {error}",
+            path.display()
+        )
+    };
+    // O_NONBLOCK: a FIFO swapped in must not hang the open; fstat refuses it.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|error| match error.raw_os_error() {
+            // ELOOP (Linux, macOS) or EMLINK (FreeBSD): the path is a symlink.
+            Some(libc::ELOOP | libc::EMLINK) => not_regular(path),
+            _ => cannot_read(error),
+        })?;
+    let metadata = file.metadata().map_err(cannot_read)?;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    check_key_metadata(
+        path,
+        metadata.file_type().is_file(),
+        metadata.mode(),
+        metadata.uid(),
+        euid,
+    )?;
+    let mut text = String::new();
+    file.take(MAX_KEY_FILE)
+        .read_to_string(&mut text)
+        .map_err(cannot_read)?;
+    Ok(text)
+}
+
+#[cfg(not(unix))]
+fn read_private_file(path: &Path) -> Result<String, String> {
+    let metadata = std::fs::symlink_metadata(path).map_err(|error| {
+        format!(
+            "cannot read public URL key file {}: {error}",
+            path.display()
+        )
+    })?;
+    if !metadata.file_type().is_file() {
+        return Err(not_regular(path));
+    }
+    std::fs::read_to_string(path).map_err(|error| {
+        format!(
+            "cannot read public URL key file {}: {error}",
+            path.display()
+        )
+    })
+}
+
+fn not_regular(path: &Path) -> String {
+    format!(
+        "public URL key file {} is not a regular file (symlinks are refused)",
+        path.display()
+    )
+}
+
+/// The checks on the opened key file: a regular file, owned by `euid`, with
+/// no group or other permission bits.
+#[cfg(unix)]
+fn check_key_metadata(
+    path: &Path,
+    is_file: bool,
+    mode: u32,
+    uid: u32,
+    euid: u32,
+) -> Result<(), String> {
+    if !is_file {
+        return Err(not_regular(path));
+    }
+    let mode = mode & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(format!(
+            "public URL key file {} is readable by group or others (mode {mode:03o}); \
+             run `chmod 600 {}`",
+            path.display(),
+            path.display()
+        ));
+    }
+    if uid != euid {
+        return Err(format!(
+            "public URL key file {} is owned by uid {uid}, not by this user (uid {euid})",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Write a fresh key without ever replacing an existing file: the seed goes
@@ -275,6 +347,88 @@ mod tests {
         PublicUrlKey::load_or_create(&KeyLocation::File(target.clone())).expect("create");
         let path = dir.join(KEY_FILE_NAME);
         std::os::unix::fs::symlink(&target, &path).expect("symlink");
+        let error = PublicUrlKey::load_or_create(&KeyLocation::File(path)).unwrap_err();
+        assert!(error.contains("not a regular file"), "{error}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// The path flips between a private key file and a symlink to another
+    /// private key file. The key behind the symlink must never be loaded:
+    /// the file checked has to be the file read.
+    #[test]
+    fn key_behind_a_swapped_in_symlink_is_never_read() {
+        let dir = temp_dir("swap");
+        let own = dir.join("own.key");
+        let other = dir.join("other.key");
+        let own_key = PublicUrlKey::load_or_create(&KeyLocation::File(own.clone()))
+            .expect("own")
+            .public_key_b64();
+        let other_key = PublicUrlKey::load_or_create(&KeyLocation::File(other.clone()))
+            .expect("other")
+            .public_key_b64();
+        let path = dir.join(KEY_FILE_NAME);
+        std::fs::hard_link(&own, &path).expect("link");
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let swapper = std::thread::spawn({
+            let (dir, own, other, path, stop) = (
+                dir.clone(),
+                own.clone(),
+                other.clone(),
+                path.clone(),
+                stop.clone(),
+            );
+            move || {
+                let staged = dir.join("staged");
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::os::unix::fs::symlink(&other, &staged).expect("symlink");
+                    std::fs::rename(&staged, &path).expect("rename");
+                    std::fs::hard_link(&own, &staged).expect("hard link");
+                    std::fs::rename(&staged, &path).expect("rename");
+                }
+            }
+        });
+        let location = KeyLocation::File(path);
+        let (mut own_loads, mut other_loads) = (0, 0);
+        let started = std::time::Instant::now();
+        while started.elapsed() < std::time::Duration::from_secs(2) {
+            match PublicUrlKey::load_or_create(&location) {
+                Ok(key) if key.public_key_b64() == own_key => own_loads += 1,
+                Ok(key) if key.public_key_b64() == other_key => other_loads += 1,
+                Ok(_) => panic!("an unknown key was loaded"),
+                Err(error) => assert!(error.contains("not a regular file"), "{error}"),
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        swapper.join().expect("swapper");
+        assert!(own_loads > 0, "the regular key file loads");
+        assert_eq!(other_loads, 0, "a key behind a symlink was read");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn key_file_of_another_owner_is_refused() {
+        let path = Path::new("/k");
+        assert!(check_key_metadata(path, true, 0o100600, 501, 501).is_ok());
+        let error = check_key_metadata(path, true, 0o100600, 0, 501).unwrap_err();
+        assert!(error.contains("owned by uid 0"), "{error}");
+        let error = check_key_metadata(path, true, 0o100640, 501, 501).unwrap_err();
+        assert!(error.contains("readable by group or others"), "{error}");
+        let error = check_key_metadata(path, false, 0o010600, 501, 501).unwrap_err();
+        assert!(error.contains("not a regular file"), "{error}");
+    }
+
+    #[test]
+    fn fifo_key_file_is_refused_without_blocking() {
+        let dir = temp_dir("fifo");
+        let path = dir.join(KEY_FILE_NAME);
+        let status = std::process::Command::new("mkfifo")
+            .arg("-m")
+            .arg("600")
+            .arg(&path)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success());
         let error = PublicUrlKey::load_or_create(&KeyLocation::File(path)).unwrap_err();
         assert!(error.contains("not a regular file"), "{error}");
         std::fs::remove_dir_all(dir).ok();

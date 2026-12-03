@@ -186,6 +186,8 @@ pub enum RelayFrame {
         message: String,
     },
     Ping,
+    /// Answer to the node's own `ping`.
+    Pong,
     Request {
         id: u32,
         method: String,
@@ -226,6 +228,7 @@ pub enum NodeFrame {
         name: Option<String>,
         signature: String,
     },
+    Ping,
     Pong,
     Release,
     Response {
@@ -361,6 +364,11 @@ mod tests {
             r#"{"type":"response","id":7,"status":200,"headers":[["content-type","application/json"]],"body":"e30="}"#
         );
         assert_eq!(NodeFrame::Pong.to_text(), r#"{"type":"pong"}"#);
+        assert_eq!(NodeFrame::Ping.to_text(), r#"{"type":"ping"}"#);
+        assert!(matches!(
+            serde_json::from_str::<RelayFrame>(r#"{"type":"pong"}"#),
+            Ok(RelayFrame::Pong)
+        ));
         assert_eq!(
             NodeFrame::Hello {
                 version: 1,

@@ -155,7 +155,7 @@ Node side (these are the ones that protect the operator's machine):
 - `public_url` RPC (start/stop/status/release) is admin-only and is never
   reachable through the tunnel (tunnel role is Guest).
 - The key file is created 0600 and the node refuses a key file that is group
-  or world readable.
+  or world readable, a symlink, or owned by another user.
 
 Relay side:
 
@@ -203,7 +203,9 @@ Details and deviations:
 - `[public_url]` keys: `enabled`, `name`, `relay`, `key_file`. Unknown keys
   and bad values fail startup. A key file that is group/world readable, a
   symlink, or not a 64-hex-digit seed fails startup (when enabled) and is
-  never rewritten. New keys are written to a private temp file (mode 0600,
+  never rewritten. The file is opened with `O_NOFOLLOW` and checked on the
+  open handle (`fstat`: regular file, owner is the effective uid, no group
+  or other bits), so the file read is the file checked. New keys are written to a private temp file (mode 0600,
   `create_new`) and hard-linked into place, so an existing file is never
   replaced.
 - The node always sends `?key=` and, when it requests one, `&name=`. A node
@@ -212,20 +214,35 @@ Details and deviations:
   `name_reserved`, `bad_signature` and `version` stop the client with
   `state: "error"`; others (`rate_limited`, unknown) reconnect with backoff
   1, 2, 4 … 60 s, ±20 % jitter, reset after a successful `ready`.
-- Liveness: no frame from the relay for 90 s (three missed pings) drops the
-  connection and reconnects. The node does not send its own pings.
+- Liveness: the node sends `{"type":"ping"}` every 30 s (the relay answers
+  `pong` by auto-response). Any frame from the relay (its pings, pongs,
+  traffic) resets a 90 s silence timer; when it runs out the node drops the
+  connection and reconnects. A ping is skipped when the outbound queue is
+  full.
 - Request methods `GET`, `POST`, `OPTIONS` only (else 405); `path` must be an
   origin-form target (`/…`, not `//…`, ≤ 2048 bytes; else 400); a body that
   is not base64 is 400. At most 32 allow-listed headers, values ≤ 4 KiB; the
   router sees `Host: <name>.quaxar.xyz`. Response headers passed back:
   `content-type` and `etag` only.
-- Node → relay size: response bodies over 6 MiB (8 MiB of base64) are
-  answered 502, and a node WebSocket message whose frame would exceed
+- Node → relay size: response bodies over 2 MiB (~2.7 MiB of base64) are
+  answered 502, a node WebSocket message over 2 MiB closes that stream with
+  1009, and a node WebSocket message whose frame would exceed
   8 MiB − 64 KiB closes that stream with 1009, so the node never sends a
   frame that makes the relay close the tunnel. Relay frames over 4 MiB are
   ignored (logged at debug).
 - Client WebSocket messages queued towards the node: 32 per stream and 64 MiB
-  across streams; a client over either is closed with 1008.
+  across streams; a client over either is closed with 1008. A queued
+  message gives its bytes back when it is dropped (written, or discarded
+  with a killed stream), so the 64 MiB count cannot leak.
+- Frames queued towards the relay: at most 1024 frames and 32 MiB not yet
+  written. A frame is charged when queued and released once the writer has
+  sent it (or when it is dropped unsent). A response that does not fit is
+  answered 503 (that small frame is charged too, and dropped with a debug
+  log if even it does not fit); a node WebSocket message that does not fit
+  closes the stream with 1013. Session frames (ping, pong, release, close)
+  are charged but never refused. Producing a response and queueing it share
+  the 30 s request deadline: a stalled writer ends the request (504 if the
+  queue has room, else dropped) instead of holding the stream forever.
 - `ws_reject` status is the router's 4xx/5xx, 503 at the stream cap, 504 if
   the upgrade takes over 30 s; anything else becomes 502.
 - `public_url` RPC: `action` defaults to `status`; `name` is accepted with

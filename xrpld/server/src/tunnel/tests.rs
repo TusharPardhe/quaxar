@@ -27,7 +27,7 @@ const B64URL: base64::engine::GeneralPurpose = base64::engine::general_purpose::
 
 /// Tests that dispatch RPCs hold the lock of the router test that counts
 /// requests waiting for a lane (a process-wide counter).
-fn lane_counter_lock() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) fn lane_counter_lock() -> std::sync::MutexGuard<'static, ()> {
     crate::transport::router::tests::WAITING_COUNTER
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
@@ -366,7 +366,7 @@ async fn wait_for(
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Default)]
-struct TestDispatcher {
+pub(crate) struct TestDispatcher {
     seen: Arc<Mutex<Vec<RequestMetadata>>>,
     methods: Arc<Mutex<Vec<String>>>,
 }
@@ -394,6 +394,10 @@ impl crate::RpcDispatcher for TestDispatcher {
         if request.method == "slow" {
             std::thread::sleep(Duration::from_secs(3));
         }
+        if request.method == "big" {
+            // A ~200 KiB result.
+            return RpcReply::result(::protocol::JsonValue::String("x".repeat(200 * 1024)));
+        }
         RpcReply::result(::protocol::JsonValue::Object(
             [(
                 "role".to_owned(),
@@ -405,7 +409,7 @@ impl crate::RpcDispatcher for TestDispatcher {
     }
 }
 
-fn test_router(dispatcher: &TestDispatcher) -> axum::Router {
+pub(crate) fn test_router(dispatcher: &TestDispatcher) -> axum::Router {
     public_url_router(
         dispatcher.clone(),
         Arc::new(SubscriptionManager::default()),
@@ -671,6 +675,50 @@ async fn release_frees_the_name_and_stops() {
     assert!(!status.enabled);
     assert_eq!(status.name, None);
     relay.no_new_conn(Duration::from_secs(3)).await;
+}
+
+fn fast_ping_limits() -> Limits {
+    Limits {
+        ping_interval: Duration::from_millis(200),
+        idle_timeout: Duration::from_secs(1),
+        ..Limits::default()
+    }
+}
+
+/// The fake relay never pings. Answering the node's own pings keeps the
+/// connection up well past the silence window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_pings_keep_a_quiet_relay_connection_up() {
+    let _lock = lane_counter_lock();
+    let dispatcher = TestDispatcher::default();
+    let (public_url, mut relay, mut conn) = online(&dispatcher, fast_ping_limits(), None).await;
+    let until = tokio::time::Instant::now() + Duration::from_secs(4);
+    let mut pings = 0;
+    while tokio::time::Instant::now() < until {
+        let ping = conn.recv_where(|frame| frame["type"] == "ping").await;
+        assert_eq!(ping, json!({"type": "ping"}));
+        pings += 1;
+        conn.send(json!({"type": "pong"})).await;
+    }
+    assert!(pings >= 10, "{pings} pings in 4 s");
+    relay.no_new_conn(Duration::from_millis(100)).await;
+    assert_eq!(public_url.status().state, State::Online);
+    let (status, body) = conn.rpc(1, "ping", json!({}), "203.0.113.9").await;
+    assert_eq!(status, 200, "{body}");
+}
+
+/// Pings go unanswered: the node gives up after the silence window and
+/// reconnects.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unanswered_pings_drop_the_connection() {
+    let _lock = lane_counter_lock();
+    let dispatcher = TestDispatcher::default();
+    let (public_url, mut relay, mut conn) = online(&dispatcher, fast_ping_limits(), None).await;
+    conn.recv_where(|frame| frame["type"] == "ping").await;
+    let started = std::time::Instant::now();
+    let _conn = relay.next_conn().await;
+    assert!(started.elapsed() < Duration::from_secs(5));
+    wait_for(&public_url, |status| status.state == State::Online).await;
 }
 
 // ---------------------------------------------------------------------------
