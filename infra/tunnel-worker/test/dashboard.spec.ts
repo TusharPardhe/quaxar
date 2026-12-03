@@ -51,6 +51,12 @@ describe("dashboard pages", () => {
     expect(await css.text()).toContain("oklch(52% 0.2 268)");
     expect((await get("/assets/logo-120.png")).status).toBe(200);
     expect((await get("/assets/DepartureMono-Regular.woff2")).status).toBe(200);
+    for (const f of ["quaxar-mark.webp", "google-g.svg", "favicon-32.png", "apple-touch-icon.png", "site.webmanifest"]) {
+      expect((await get(`/assets/${f}`)).status, f).toBe(200);
+    }
+    const ico = await get("/favicon.ico");
+    expect(ico.status).toBe(200);
+    expectSecurityHeaders(ico);
     expect((await get("/assets/../wrangler.jsonc")).status).toBe(404);
     expect((await get("/assets/secret.txt")).status).toBe(404);
   });

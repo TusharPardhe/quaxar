@@ -74,6 +74,7 @@ export interface PageOptions {
   body: Html;
 }
 
+/** Dashboard sections (second header row, signed in only). */
 const NAV: readonly [string, string][] = [
   ["/", "Overview"],
   ["/tokens", "API tokens"],
@@ -81,56 +82,77 @@ const NAV: readonly [string, string][] = [
   ["/plan", "Plan"],
 ];
 
+/** The quaxar.xyz header links, in the site's order. */
+const SITE_NAV: readonly [string, string][] = [
+  ["https://quaxar.xyz/why", "Why Rust"],
+  ["https://quaxar.xyz/improvements", "Improvements"],
+  ["https://quaxar.xyz/benchmarks", "Benchmarks"],
+  ["https://quaxar.xyz/run", "Run a node"],
+];
+
+/** Bumped when an asset changes so browsers drop the cached copy. */
+const ASSET_VERSION = "4";
+
+function navLink(href: string, label: string, current: string | undefined): Html {
+  return html`<a href="${href}"${current === href ? raw(' aria-current="page"') : ""}>${label}</a>`;
+}
+
 export function page(o: PageOptions): Html {
-  const links = o.user
-    ? [
-        ...NAV.map(
-          ([href, label]) =>
-            html`<a href="${href}"${o.current === href ? raw(' aria-current="page"') : ""}>${label}</a>`,
-        ),
-        o.user.admin
-          ? html`<a href="/admin"${o.current === "/admin" ? raw(' aria-current="page"') : ""}>Admin</a>`
-          : "",
-      ]
-    : [];
-  const who = o.user
-    ? html`<div class="who">
-        ${o.user.picture
-          ? html`<img class="avatar" src="${o.user.picture}" alt="" width="28" height="28" referrerpolicy="no-referrer">`
-          : ""}
-        <span class="who-name">${o.user.name || o.user.email}</span>
-        <form method="post" action="/auth/logout">
-          <input type="hidden" name="csrf" value="${o.csrf ?? ""}">
-          <button type="submit" class="link-button">Sign out</button>
-        </form>
-      </div>`
+  const v = ASSET_VERSION;
+  const subnav = o.user
+    ? html`<nav class="subnav" aria-label="Dashboard">
+    <div class="subnav-links">${NAV.map(([href, label]) => navLink(href, label, o.current))}${o.user.admin ? navLink("/admin", "Admin", o.current) : ""}</div>
+    <div class="who">
+      ${o.user.picture
+        ? html`<img class="avatar" src="${o.user.picture}" alt="" width="24" height="24" referrerpolicy="no-referrer">`
+        : ""}
+      <span class="who-name">${o.user.name || o.user.email}</span>
+      <form method="post" action="/auth/logout">
+        <input type="hidden" name="csrf" value="${o.csrf ?? ""}">
+        <button type="submit" class="link-button">Sign out</button>
+      </form>
+    </div>
+  </nav>`
     : "";
   return html`<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${o.title} · Quaxar</title>
-<link rel="stylesheet" href="/assets/dashboard.css">
-<link rel="icon" type="image/png" href="/assets/logo-120.png">
-<script src="/assets/dashboard.js" defer></script>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<meta name="theme-color" content="#f7f5ef">
+<title>${o.title} · quaxar dashboard</title>
+<link rel="icon" href="/favicon.ico?v=${v}" sizes="any">
+<link rel="icon" href="/assets/favicon-32.png?v=${v}" type="image/png" sizes="32x32">
+<link rel="icon" href="/assets/favicon-16.png?v=${v}" type="image/png" sizes="16x16">
+<link rel="apple-touch-icon" href="/assets/apple-touch-icon.png?v=${v}" sizes="180x180">
+<link rel="manifest" href="/assets/site.webmanifest?v=${v}">
+<link rel="stylesheet" href="/assets/dashboard.css?v=${v}">
+<script src="/assets/dashboard.js?v=${v}" defer></script>
 </head>
 <body>
 <a class="skip-link" href="#main">Skip to content</a>
 <header class="site-header">
-  <nav class="nav" aria-label="Main">
-    <a class="brand" href="/"><img class="brand-mark" src="/assets/logo-120.png" alt="" width="34" height="34"><span>quaxar dashboard</span></a>
-    <div class="nav-links">${links}</div>
-    ${who}
+  <nav class="nav" aria-label="quaxar.xyz">
+    <div class="brand-group">
+      <a class="brand" href="https://quaxar.xyz/"><img class="brand-mark" src="/assets/quaxar-mark.webp?v=${v}" width="34" height="34" alt="" aria-hidden="true"><span>quaxar</span></a>
+      <a class="brand-section" href="/"${o.current === "/" ? raw(' aria-current="page"') : ""}>dashboard</a>
+    </div>
+    <div class="nav-links">${SITE_NAV.map(([href, label]) => html`<a href="${href}">${label}</a>`)}</div>
   </nav>
+  ${subnav}
 </header>
-<main id="main" class="wrap">
+<main id="main" class="page">
 ${o.body}
 </main>
-<footer class="site-footer wrap">
-  <a href="https://quaxar.xyz">quaxar.xyz</a>
-  <a href="/privacy">Privacy</a>
-  <a href="/terms">Terms</a>
+<footer class="footer">
+  <p>quaxar / public URL dashboard</p>
+  <nav class="footer-links" aria-label="Footer">
+    <a href="https://quaxar.xyz/">quaxar.xyz</a>
+    <a href="https://github.com/TusharPardhe/quaxar">Source</a>
+    <a href="/privacy">Privacy</a>
+    <a href="/terms">Terms</a>
+  </nav>
 </footer>
 </body>
 </html>`;
