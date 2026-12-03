@@ -1,29 +1,39 @@
-use super::rpc_call;
+use crate::ui;
+use crate::{Rpc, call, show};
 use std::path::Path;
 
-pub fn run(url: &str, conf: Option<&str>) -> bool {
-    let result = match rpc_call(url, "get_counts", serde_json::json!({})) {
-        Ok(r) => r,
-        Err(e) => {
-            super::print_error(&e);
-            return false;
+pub fn run(rpc: &Rpc, conf: Option<&Path>) -> u8 {
+    let db_path = find_node_db_path(conf);
+    let result = call(
+        rpc,
+        "get_counts",
+        serde_json::json!({}),
+        "Fetching counts...",
+    )
+    .map(|mut result| {
+        if let Some(path) = &db_path {
+            result["node_db_path"] = serde_json::json!(path);
+            result["node_db_size_bytes"] = serde_json::json!(dir_size(Path::new(path)));
         }
-    };
+        result
+    });
+    show(result, |result| render(result, db_path.as_deref()))
+}
 
-    super::section_header("Database Statistics");
-    println!();
+fn render(result: &serde_json::Value, db_path: Option<&str>) {
+    ui::header("Database statistics");
 
-    if let Some(db_path) = find_node_db_path(conf) {
-        let total = dir_size(Path::new(&db_path));
-        super::kv("Node DB Path", &db_path);
-        super::kv("Store Size", &format_bytes(total));
-        println!();
-        super::section_separator();
-        println!();
+    if let Some(db_path) = db_path {
+        ui::kv("Node DB path", db_path);
+        ui::kv(
+            "Store size",
+            &format_bytes(json_u64(&result["node_db_size_bytes"]).unwrap_or(0)),
+        );
+        ui::gap();
     }
 
     if let Some(kind) = result["node_store"].as_str() {
-        super::kv("Node Store", kind);
+        ui::kv("Node store", kind);
     }
     kv_json_number_or_string("Earliest Seq", &result["node_db_earliest_seq"]);
     kv_json_number_or_string("Read Queue", &result["read_queue"]);
@@ -38,11 +48,9 @@ pub fn run(url: &str, conf: Option<&str>) -> bool {
         &result["node_reads_total"],
         &result["node_reads_hit"],
     );
-    println!();
-    super::section_separator();
-    println!();
+    ui::gap();
 
-    super::kv(
+    ui::kv(
         "Hist/min",
         &result["historical_perminute"]
             .as_u64()
@@ -51,18 +59,17 @@ pub fn run(url: &str, conf: Option<&str>) -> bool {
                     .as_i64()
                     .and_then(|v| v.try_into().ok())
             })
-            .map(super::format_number)
+            .map(ui::format_number)
             .unwrap_or_else(|| "—".to_string()),
     );
     kv_json_number_or_string("AL Size", &result["AL_size"]);
     kv_json_number_or_string("Tree Cache", &result["treenode_cache_size"]);
     kv_json_number_or_string("Full Below", &result["fullbelow_size"]);
-    super::kv("Uptime", result["uptime"].as_str().unwrap_or("—"));
-    true
+    ui::kv("Uptime", result["uptime"].as_str().unwrap_or("—"));
 }
 
-fn find_node_db_path(conf: Option<&str>) -> Option<String> {
-    let cfg_path = conf.map(Path::new).or_else(|| {
+fn find_node_db_path(conf: Option<&Path>) -> Option<String> {
+    let cfg_path = conf.or_else(|| {
         [Path::new("quaxar.cfg"), Path::new("/etc/quaxar/quaxar.cfg")]
             .into_iter()
             .find(|path| path.exists())
@@ -98,30 +105,30 @@ fn json_u64(value: &serde_json::Value) -> Option<u64> {
 
 fn kv_json_number_or_string(label: &str, value: &serde_json::Value) {
     let rendered = json_u64(value)
-        .map(super::format_number)
+        .map(ui::format_number)
         .or_else(|| value.as_str().map(ToOwned::to_owned))
         .unwrap_or_else(|| "—".to_owned());
-    super::kv(label, &rendered);
+    ui::kv(label, &rendered);
 }
 
 fn kv_json_bytes(label: &str, value: &serde_json::Value) {
     let rendered = json_u64(value)
         .map(format_bytes)
         .unwrap_or_else(|| "—".to_owned());
-    super::kv(label, &rendered);
+    ui::kv(label, &rendered);
 }
 
 fn kv_hit_rate(label: &str, total: &serde_json::Value, hits: &serde_json::Value) {
     let Some(total) = json_u64(total) else {
-        super::kv(label, "—");
+        ui::kv(label, "—");
         return;
     };
     let hits = json_u64(hits).unwrap_or(0);
     if total == 0 {
-        super::kv(label, "—");
+        ui::kv(label, "—");
         return;
     }
-    super::kv(
+    ui::kv(
         label,
         &format!("{:.1}%", hits as f64 * 100.0 / total as f64),
     );

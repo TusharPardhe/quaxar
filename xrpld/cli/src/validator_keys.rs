@@ -15,9 +15,6 @@ fn bold() -> Style {
 fn green() -> Style {
     Style::new().green()
 }
-fn red() -> Style {
-    Style::new().red()
-}
 
 fn read_keys_file() -> Result<serde_json::Value, String> {
     let data =
@@ -96,14 +93,14 @@ fn write_keys_file(keys: &serde_json::Value) -> Result<(), String> {
         .map_err(|error| format!("Cannot write {KEYS_FILE}: {error}"))
 }
 
-pub fn run_generate() {
+pub fn run_generate() -> bool {
     let seed = protocol::seed::random_seed();
     let created = chrono::Utc::now().to_rfc3339();
     let keys = generated_keys(&seed, &created);
 
     if let Err(error) = write_keys_file(&keys) {
-        eprintln!("  {} {error}", red().apply_to("●"));
-        return;
+        crate::ui::error(&error, None);
+        return false;
     }
 
     let public = keys["validation_public_key"].as_str().unwrap_or("unknown");
@@ -144,6 +141,7 @@ pub fn run_generate() {
         dim().apply_to("●"),
         dim().apply_to(KEYS_FILE)
     );
+    true
 }
 
 /// A built `[validator_token]`: the config value and the manifest inside it.
@@ -259,12 +257,12 @@ pub fn validate_domain(domain: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn run_create_token(secret_flag: Option<&str>) {
+pub fn run_create_token(secret_flag: Option<&str>) -> bool {
     let master_secret = match load_secret(secret_flag) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("  {} {e}", red().apply_to("●"));
-            return;
+            crate::ui::error(&e, None);
+            return false;
         }
     };
     let built = build_validator_token(&master_secret, 1, None);
@@ -276,6 +274,7 @@ pub fn run_create_token(secret_flag: Option<&str>) {
     );
     println!();
     println!("  {}", bold().apply_to(&built.token));
+    true
 }
 
 /// Rewrite the key file in place (mode 0600) after keeping a `.bak` copy.
@@ -301,8 +300,11 @@ fn update_keys_file(keys: &serde_json::Value) -> Result<(), String> {
 /// rippled validator-keys tool `set_domain` / `clear_domain`: record the
 /// domain and the next token sequence in the key file, issue a new token whose
 /// manifest carries sfDomain, and print the token and the attestation.
-pub fn run_set_domain(domain: &str) {
-    let fail = |e: String| eprintln!("  {} {e}", red().apply_to("●"));
+pub fn run_set_domain(domain: &str) -> bool {
+    let fail = |e: String| {
+        crate::ui::error(&e, None);
+        false
+    };
     let domain = domain.trim().to_ascii_lowercase();
     if !domain.is_empty()
         && let Err(e) = validate_domain(&domain)
@@ -318,7 +320,7 @@ pub fn run_set_domain(domain: &str) {
     }
     if keys["domain"].as_str().unwrap_or("") == domain {
         println!("  {} The domain is already set to '{domain}'", dim().apply_to("●"));
-        return;
+        return true;
     }
     let master_secret = match load_secret(None) {
         Ok(s) => s,
@@ -357,11 +359,15 @@ pub fn run_set_domain(domain: &str) {
     println!();
     println!("  [validator_token]");
     println!("  {}", built.token);
+    true
 }
 
 /// rippled validator-keys tool `attest_domain`.
-pub fn run_attest_domain() {
-    let fail = |e: String| eprintln!("  {} {e}", red().apply_to("●"));
+pub fn run_attest_domain() -> bool {
+    let fail = |e: String| {
+        crate::ui::error(&e, None);
+        false
+    };
     let keys = match read_keys_file() {
         Ok(k) => k,
         Err(e) => return fail(e),
@@ -374,14 +380,15 @@ pub fn run_attest_domain() {
         Err(e) => return fail(e),
     };
     println!("  attestation = \"{}\"", domain_attestation(&master_secret, domain));
+    true
 }
 
-pub fn run_sign(data: &str) {
+pub fn run_sign(data: &str) -> bool {
     let secret = match load_secret(None) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("  {} {e}", red().apply_to("●"));
-            return;
+            crate::ui::error(&e, None);
+            return false;
         }
     };
     let public = protocol::derive_public_key(protocol::KeyType::Ed25519, &secret)
@@ -397,14 +404,15 @@ pub fn run_sign(data: &str) {
         dim().apply_to("signature"),
         bold().apply_to(hex::encode(&signature))
     );
+    true
 }
 
-pub fn run_revoke() {
+pub fn run_revoke() -> bool {
     let secret = match load_secret(None) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("  {} {e}", red().apply_to("●"));
-            return;
+            crate::ui::error(&e, None);
+            return false;
         }
     };
     let public = protocol::derive_public_key(protocol::KeyType::Ed25519, &secret)
@@ -433,14 +441,15 @@ pub fn run_revoke() {
     );
     println!();
     println!("  {}", bold().apply_to(&token));
+    true
 }
 
-pub fn run_show() {
+pub fn run_show() -> bool {
     let keys = match read_keys_file() {
         Ok(k) => k,
         Err(e) => {
-            eprintln!("  {} {e}", red().apply_to("●"));
-            return;
+            crate::ui::error(&e, None);
+            return false;
         }
     };
 
@@ -461,6 +470,7 @@ pub fn run_show() {
     );
     println!();
     println!("  {} {}", dim().apply_to("file"), dim().apply_to(KEYS_FILE));
+    true
 }
 
 #[cfg(test)]
@@ -560,5 +570,24 @@ mod tests {
                 .expect("private key")
                 .starts_with('p')
         );
+    }
+}
+
+/// `quaxar validator-keys <action>`; exit 1 when the action fails.
+pub fn run(action: crate::ValidatorKeysAction) -> u8 {
+    use crate::ValidatorKeysAction;
+    let ok = match action {
+        ValidatorKeysAction::Generate => run_generate(),
+        ValidatorKeysAction::CreateToken { secret } => run_create_token(secret.as_deref()),
+        ValidatorKeysAction::Sign { data } => run_sign(&data),
+        ValidatorKeysAction::Revoke => run_revoke(),
+        ValidatorKeysAction::Show => run_show(),
+        ValidatorKeysAction::SetDomain { domain } => run_set_domain(&domain),
+        ValidatorKeysAction::AttestDomain => run_attest_domain(),
+    };
+    if ok {
+        crate::EXIT_OK
+    } else {
+        crate::EXIT_FAILURE
     }
 }

@@ -107,6 +107,19 @@ struct AmendmentStatusState {
 pub struct AmendmentStatus {
     majority_time: Duration,
     inner: Mutex<AmendmentStatusState>,
+    /// Wallet database holding the `FeatureVotes` table. Set once by
+    /// [`AmendmentStatus::load_votes`]; votes are kept in memory only until
+    /// then (tests and tools without a database).
+    vote_store: std::sync::OnceLock<VoteStore>,
+}
+
+/// The wallet database used to persist amendment votes.
+pub struct VoteStore(std::sync::Arc<quaxar_core::DatabaseCon>);
+
+impl std::fmt::Debug for VoteStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("VoteStore(wallet.db)")
+    }
 }
 
 impl Default for AmendmentStatus {
@@ -135,6 +148,150 @@ impl AmendmentStatus {
         Self {
             majority_time,
             inner: Mutex::new(inner),
+            vote_store: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// rippled `AmendmentTableImpl` constructor, database part: create the
+    /// wallet `FeatureVotes` table, copy the `[amendments]` (accept) and
+    /// `[veto_amendments]` (reject) config votes into it the first time, then
+    /// apply the stored votes. Later [`Self::veto`] / [`Self::unveto`] calls
+    /// are written to the same table, so votes survive a restart.
+    pub fn load_votes(
+        &self,
+        wallet_db: std::sync::Arc<quaxar_core::DatabaseCon>,
+        accepted: &[String],
+        vetoed: &[String],
+    ) -> Result<(), String> {
+        use super::feature_votes;
+
+        let (accepted, accepted_invalid) = feature_votes::parse_vote_section(accepted);
+        let (vetoed, vetoed_invalid) = feature_votes::parse_vote_section(vetoed);
+        for line in vetoed_invalid {
+            tracing::warn!(target: "amendments", line, "invalid [veto_amendments] entry ignored");
+        }
+        for line in accepted_invalid {
+            tracing::debug!(
+                target: "amendments",
+                line,
+                "[amendments] entry is not `<id> <name>`; not used as a vote"
+            );
+        }
+
+        let mut inner = self.inner.lock().expect("amendment status lock");
+        {
+            let conn = wallet_db.get_session();
+            let existed = feature_votes::create_feature_votes(&conn)?;
+            if existed {
+                if !accepted.is_empty() {
+                    tracing::warn!(
+                        target: "amendments",
+                        "[amendments] section in config file ignored in favor of data in wallet.db"
+                    );
+                }
+                if !vetoed.is_empty() {
+                    tracing::warn!(
+                        target: "amendments",
+                        "[veto_amendments] section in config file ignored in favor of data in wallet.db"
+                    );
+                }
+            } else {
+                let mut seen = HashSet::new();
+                for (id, name) in &accepted {
+                    seen.insert(*id);
+                    feature_votes::vote_amendment(&conn, id, name, AmendmentVote::Up)?;
+                }
+                for (id, name) in &vetoed {
+                    if seen.contains(id) {
+                        tracing::warn!(
+                            target: "amendments",
+                            amendment = %id,
+                            name,
+                            "amendment is in both [veto_amendments] and [amendments]"
+                        );
+                    } else {
+                        feature_votes::vote_amendment(&conn, id, name, AmendmentVote::Down)?;
+                    }
+                }
+            }
+
+            for (id, name, vote) in feature_votes::read_amendments(&conn)? {
+                match vote {
+                    AmendmentVote::Down => {
+                        // Unknown amendments are already vetoed.
+                        if let Some(state) = inner.amendments.get_mut(&id) {
+                            if !name.is_empty() {
+                                state.name = name;
+                            }
+                            if state.vote != AmendmentVote::Obsolete {
+                                state.vote = AmendmentVote::Down;
+                            }
+                        }
+                    }
+                    other => {
+                        let state = inner.amendments.entry(id).or_default();
+                        if !name.is_empty() {
+                            state.name = name;
+                        }
+                        if state.vote != AmendmentVote::Obsolete {
+                            state.vote = other;
+                        }
+                    }
+                }
+            }
+        }
+        let _ = self.vote_store.set(VoteStore(wallet_db));
+        Ok(())
+    }
+
+    /// The current vote for an amendment.
+    pub fn vote(&self, amendment: Uint256) -> Option<AmendmentVote> {
+        self.inner
+            .lock()
+            .expect("amendment status lock")
+            .amendments
+            .get(&amendment)
+            .map(|state| state.vote)
+    }
+
+    /// rippled `AmendmentTableImpl::veto`: an accepted amendment becomes
+    /// rejected and the vote is saved. Returns false when nothing changed.
+    pub fn veto(&self, amendment: Uint256) -> bool {
+        let mut inner = self.inner.lock().expect("amendment status lock");
+        let state = inner.amendments.entry(amendment).or_default();
+        if state.vote != AmendmentVote::Up {
+            return false;
+        }
+        state.vote = AmendmentVote::Down;
+        let name = state.name.clone();
+        self.persist_vote(amendment, &name, AmendmentVote::Down);
+        true
+    }
+
+    /// rippled `AmendmentTableImpl::unVeto`: a rejected amendment becomes
+    /// accepted and the vote is saved. Returns false when nothing changed.
+    pub fn unveto(&self, amendment: Uint256) -> bool {
+        let mut inner = self.inner.lock().expect("amendment status lock");
+        let Some(state) = inner.amendments.get_mut(&amendment) else {
+            return false;
+        };
+        if state.vote != AmendmentVote::Down {
+            return false;
+        }
+        state.vote = AmendmentVote::Up;
+        let name = state.name.clone();
+        self.persist_vote(amendment, &name, AmendmentVote::Up);
+        true
+    }
+
+    fn persist_vote(&self, amendment: Uint256, name: &str, vote: AmendmentVote) {
+        debug_assert!(vote != AmendmentVote::Obsolete);
+        let Some(VoteStore(db)) = self.vote_store.get() else {
+            return;
+        };
+        let conn = db.get_session();
+        if let Err(error) = super::feature_votes::vote_amendment(&conn, &amendment, name, vote) {
+            tracing::error!(target: "amendments", amendment = %amendment, %error, "amendment vote not saved");
         }
     }
 

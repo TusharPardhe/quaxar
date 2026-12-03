@@ -1,64 +1,106 @@
-#[allow(dead_code)]
-use console::Style;
-use std::io::{Write, stdout};
+//! The QUAXAR banner shown by the interactive shell.
+
+use std::io::{IsTerminal, Write, stdout};
 use std::thread;
 use std::time::Duration;
 
-#[allow(dead_code)]
-const LOGO_LINES: &[&str] = &[
-    r"██╗  ██╗██████╗ ██████╗ ██╗     ██████╗ ",
-    r"╚██╗██╔╝██╔══██╗██╔══██╗██║     ██╔══██╗",
-    r" ╚███╔╝ ██████╔╝██████╔╝██║     ██║  ██║",
-    r" ██╔██╗ ██╔══██╗██╔═══╝ ██║     ██║  ██║",
-    r"██╔╝ ██╗██║  ██║██║     ███████╗██████╔╝",
-    r"╚═╝  ╚═╝╚═╝  ╚═╝╚═╝     ╚══════╝╚═════╝ ",
+use crate::ui::{self, Tone};
+
+const Q: [&str; 6] = [
+    " ██████╗ ",
+    "██╔═══██╗",
+    "██║   ██║",
+    "██║▄▄ ██║",
+    "╚██████╔╝",
+    " ╚══▀▀═╝ ",
+];
+const U: [&str; 6] = [
+    "██╗   ██╗",
+    "██║   ██║",
+    "██║   ██║",
+    "██║   ██║",
+    "╚██████╔╝",
+    " ╚═════╝ ",
+];
+const A: [&str; 6] = [
+    " █████╗ ",
+    "██╔══██╗",
+    "███████║",
+    "██╔══██║",
+    "██║  ██║",
+    "╚═╝  ╚═╝",
+];
+const X: [&str; 6] = [
+    "██╗  ██╗",
+    "╚██╗██╔╝",
+    " ╚███╔╝ ",
+    " ██╔██╗ ",
+    "██╔╝ ██╗",
+    "╚═╝  ╚═╝",
+];
+const R: [&str; 6] = [
+    "██████╗ ",
+    "██╔══██╗",
+    "██████╔╝",
+    "██╔══██╗",
+    "██║  ██║",
+    "╚═╝  ╚═╝",
 ];
 
-fn center_pad() -> String {
-    let term_width = terminal_size::terminal_size()
-        .map(|(w, _)| w.0 as usize)
-        .unwrap_or(80);
-    let logo_width = 42;
-    let pad = term_width.saturating_sub(logo_width) / 2;
-    " ".repeat(pad)
+/// The six banner lines spelling QUAXAR.
+pub fn logo_lines() -> Vec<String> {
+    let letters = [Q, U, A, X, A, R];
+    (0..6)
+        .map(|row| letters.iter().map(|letter| letter[row]).collect::<String>())
+        .collect()
 }
 
-#[allow(dead_code)]
+fn terminal_width() -> usize {
+    terminal_size::terminal_size()
+        .map(|(width, _)| width.0 as usize)
+        .unwrap_or(80)
+}
+
+/// Print the banner without animation.
 pub fn print_logo() {
-    print_logo_animated(true);
+    print_logo_with(false);
 }
 
-#[allow(dead_code)]
-pub fn print_logo_static() {
-    print_logo_animated(false);
-}
-
-fn print_logo_animated(animate: bool) {
-    let colors: &[u8] = &[202, 202, 166, 166, 130, 88];
-    let pad = center_pad();
+/// Print the banner; animate line by line only when `animate` is set and
+/// stdout is a terminal.
+pub fn print_logo_with(animate: bool) {
+    let animate = animate && stdout().is_terminal();
+    let lines = logo_lines();
+    let logo_width = lines[0].chars().count();
+    let pad = " ".repeat(terminal_width().saturating_sub(logo_width) / 2);
     let mut out = stdout();
-
     println!();
-    for (i, line) in LOGO_LINES.iter().enumerate() {
-        let style = Style::new().color256(colors[i.min(colors.len() - 1)]);
-        println!("{}{}", pad, style.apply_to(line));
+    for line in &lines {
+        println!("{pad}{}", ui::paint_bold(Tone::Accent, line));
         if animate {
             out.flush().ok();
             thread::sleep(Duration::from_millis(40));
         }
     }
-
-    let dim = Style::new().dim();
-    let version_line = format!("v{}", env!("CARGO_PKG_VERSION"));
-    let tagline = "The fastest way to operate your XRPL node";
-
-    let term_width = terminal_size::terminal_size()
-        .map(|(w, _)| w.0 as usize)
-        .unwrap_or(80);
-    let ver_pad = " ".repeat(term_width.saturating_sub(version_line.len()) / 2);
-    let tag_pad = " ".repeat(term_width.saturating_sub(tagline.len()) / 2);
-
-    println!("{}{}", ver_pad, dim.apply_to(&version_line));
-    println!("{}{}", tag_pad, dim.apply_to(tagline));
+    let subtitle = format!("v{} · XRP Ledger node", env!("CARGO_PKG_VERSION"));
+    let sub_pad = " ".repeat(terminal_width().saturating_sub(subtitle.chars().count()) / 2);
     println!();
+    println!("{sub_pad}{}", ui::muted(&subtitle));
+    println!();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn logo_spells_quaxar_with_even_lines() {
+        let lines = logo_lines();
+        assert_eq!(lines.len(), 6);
+        let width = lines[0].chars().count();
+        assert!(lines.iter().all(|line| line.chars().count() == width));
+        // Six letters: Q U A X A R.
+        assert_eq!(width, 9 + 9 + 8 + 8 + 8 + 8);
+        print_logo();
+    }
 }
