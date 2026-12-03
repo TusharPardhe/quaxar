@@ -2020,3 +2020,43 @@ fn bootstrap_honours_nodeid_and_newnodeid_flags() {
         "--nodeid does not touch the wallet"
     );
 }
+
+/// rippled startGenesisLedger builds the genesis FeeSettings from
+/// `config.FEES`: the `[voting]` values, or the FeeSetup defaults (10 drops,
+/// 1 XRP, 0.2 XRP since #8292).
+#[test]
+fn genesis_ledger_fees_come_from_voting_config_like_rippled() {
+    let genesis_fees = |voting: &str| {
+        let temp = TempDir::new().expect("temp dir");
+        let config_path = temp.path().join("quaxar.cfg");
+        fs::write(
+            &config_path,
+            format!(
+                "[node_db]\ntype = Memory\npath = {}\n\n{voting}",
+                temp.path().join("nodes").display()
+            ),
+        )
+        .expect("config file");
+        let config = load_basic_config_file(&config_path).expect("config should parse");
+        let bootstrap = build_bootstrap_root(
+            &config,
+            &AppBootstrapOptions {
+                config_path,
+                standalone: true,
+                start_type: StartUpType::Fresh,
+                ..AppBootstrapOptions::default()
+            },
+        )
+        .expect("bootstrap root should build");
+        let fees = bootstrap.root.closed_ledger().expect("genesis").fees();
+        (fees.base, fees.reserve, fees.increment)
+    };
+
+    assert_eq!(genesis_fees(""), (10, 1_000_000, 200_000));
+    assert_eq!(
+        genesis_fees(
+            "[voting]\nreference_fee = 12\naccount_reserve = 5000000\nowner_reserve = 700000\n"
+        ),
+        (12, 5_000_000, 700_000)
+    );
+}
