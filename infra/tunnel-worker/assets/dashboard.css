@@ -328,11 +328,6 @@ pre code {
   line-height: 1.72;
 }
 
-/* Signed in: the eyebrow, then the dashboard tabs, then the heading. */
-.article > .kicker.kicker-tabs {
-  margin-bottom: var(--space-2xs);
-}
-
 h1,
 h2,
 h3 {
@@ -372,8 +367,7 @@ h1 {
   overflow-wrap: break-word;
 }
 
-/* Dashboard tabs: the site's section-label type ("01 / Overview"). */
-.dash-tabs,
+/* Settings sub-tabs (Account | Admin): the site's section-label type. */
 .sub-tabs {
   display: flex;
   flex-wrap: wrap;
@@ -387,7 +381,6 @@ h1 {
   text-transform: uppercase;
 }
 
-.dash-tabs a,
 .sub-tabs a {
   display: inline-flex;
   align-items: center;
@@ -399,23 +392,13 @@ h1 {
   white-space: nowrap;
 }
 
-.tab-num {
-  color: color-mix(in oklch, var(--color-accent), transparent 34%);
-}
-
-.dash-tabs a:hover,
 .sub-tabs a:hover {
   color: var(--color-accent);
   text-decoration: none;
 }
 
-.dash-tabs a[aria-current="page"],
 .sub-tabs a[aria-current="page"] {
   border-bottom-color: var(--color-accent);
-  color: var(--color-accent);
-}
-
-.dash-tabs a[aria-current="page"] .tab-num {
   color: var(--color-accent);
 }
 
@@ -1886,16 +1869,6 @@ textarea {
   }
 
 
-  .dash-tabs {
-    column-gap: var(--space-md);
-    font-size: 0.68rem;
-    letter-spacing: 0.02em;
-  }
-
-  .tab-num {
-    display: none;
-  }
-
   .footer {
     width: min(100% - 24px, 1180px);
     flex-direction: column;
@@ -1968,7 +1941,6 @@ textarea {
   .btn-danger,
   .btn-google,
   .btn-quiet,
-  .dash-tabs a,
   .sub-tabs a,
   input[type="text"],
   select,
@@ -2021,3 +1993,16 @@ textarea {
 .bar-90 span { --h: 90%; }
 .bar-95 span { --h: 95%; }
 .bar-100 span { --h: 100%; }
+
+/* The link back to the site at the end of the dashboard header, set apart
+   from the sections by a hairline. */
+.nav-links .nav-site {
+  padding-left: var(--space-md);
+  border-left: var(--rule-hair) solid var(--color-rule);
+}
+@media (max-width: 620px) {
+  .nav-links .nav-site {
+    padding-left: 0;
+    border-left: 0;
+  }
+}
