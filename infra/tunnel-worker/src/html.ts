@@ -93,7 +93,7 @@ const SITE_NAV: readonly [string, string][] = [
 ];
 
 /** Bumped when an asset changes so browsers drop the cached copy. */
-export const ASSET_VERSION = "6";
+export const ASSET_VERSION = "7";
 
 function current(on: boolean): Html | "" {
   return on ? raw(' aria-current="page"') : "";

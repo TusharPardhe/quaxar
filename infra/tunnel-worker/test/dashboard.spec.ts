@@ -179,12 +179,14 @@ describe("admin", () => {
       expect(text, path).not.toContain('href="/admin"');
     }
     const settings = await (await get("/settings", admin)).text();
-    expect(settings).toContain('<nav class="sub-tabs" aria-label="Settings">');
-    expect(settings).toContain('href="/settings/admin"');
+    // No second navigation row: admins get an Admin section with one link.
+    expect(settings).not.toContain("sub-tabs");
+    expect(settings).toContain('<a class="btn-secondary" href="/settings/admin">Open admin</a>');
     // On the admin page, Settings is the current tab.
     const page = await (await get("/settings/admin", admin)).text();
     expect(page).toContain('<a href="/settings" aria-current="page">Settings</a>');
-    expect(page).toContain('<a href="/settings/admin" aria-current="page">Admin</a>');
+    expect(page).toContain('<a href="/settings">← Settings</a>');
+    expect(page).not.toContain("sub-tabs");
     expect(page).toContain("Pending upgrade requests");
   });
 
