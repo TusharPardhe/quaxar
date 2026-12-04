@@ -93,17 +93,22 @@ const SITE_NAV: readonly [string, string][] = [
 ];
 
 /** Bumped when an asset changes so browsers drop the cached copy. */
-export const ASSET_VERSION = "5";
+export const ASSET_VERSION = "6";
 
 function current(on: boolean): Html | "" {
   return on ? raw(' aria-current="page"') : "";
 }
 
-function tabs(active: string | undefined): Html {
-  return html`<nav class="dash-tabs" aria-label="Dashboard">${TABS.map(
-    ([href, label], i) =>
-      html`<a href="${href}"${current(active === href)}><span class="tab-num" aria-hidden="true">${String(i + 1).padStart(2, "0")} /</span> ${label}</a>`,
-  )}</nav>`;
+/**
+ * The header links. One navbar: signed in, the header carries the dashboard
+ * sections (plus a link back to quaxar.xyz); signed out, it carries the
+ * quaxar.xyz links with Dashboard current, as on the site.
+ */
+function headerLinks(o: PageOptions): Html {
+  if (o.user) {
+    return html`${TABS.map(([href, label]) => html`<a href="${href}"${current(o.current === href)}>${label}</a>`)}<a class="nav-site" href="https://quaxar.xyz/">quaxar.xyz</a>`;
+  }
+  return html`${SITE_NAV.map(([href, label]) => html`<a href="${href}">${label}</a>`)}<a aria-current="page" href="/">Dashboard</a>`;
 }
 
 export function page(o: PageOptions): Html {
@@ -127,15 +132,14 @@ export function page(o: PageOptions): Html {
 <body>
 <a class="skip-link" href="#main">Skip to content</a>
 <header class="site-header">
-  <nav class="nav" aria-label="Primary">
+  <nav class="nav" aria-label="${o.user ? "Dashboard" : "Primary"}">
     <a class="brand" href="https://quaxar.xyz/"><img class="brand-mark" src="/assets/quaxar-mark.webp?v=${v}" width="34" height="34" alt="" aria-hidden="true"><span>quaxar</span></a>
-    <div class="nav-links">${SITE_NAV.map(([href, label]) => html`<a href="${href}">${label}</a>`)}<a aria-current="page" href="/">Dashboard</a></div>
+    <div class="nav-links">${headerLinks(o)}</div>
   </nav>
 </header>
 <main id="main" class="article-page">
 <div class="article">
-<p class="kicker${o.user ? " kicker-tabs" : ""}">${o.kicker ?? "Dashboard"}</p>
-${o.user ? tabs(o.current) : ""}
+<p class="kicker">${o.kicker ?? "Dashboard"}</p>
 ${o.body}
 </div>
 </main>

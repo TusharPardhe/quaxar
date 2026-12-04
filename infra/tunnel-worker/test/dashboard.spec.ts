@@ -183,7 +183,7 @@ describe("admin", () => {
     expect(settings).toContain('href="/settings/admin"');
     // On the admin page, Settings is the current tab.
     const page = await (await get("/settings/admin", admin)).text();
-    expect(page).toMatch(/<a href="\/settings" aria-current="page"><span class="tab-num"/);
+    expect(page).toContain('<a href="/settings" aria-current="page">Settings</a>');
     expect(page).toContain('<a href="/settings/admin" aria-current="page">Admin</a>');
     expect(page).toContain("Pending upgrade requests");
   });
@@ -289,11 +289,14 @@ describe("settings", () => {
     expect(overview).toContain('href="/settings"');
   });
 
-  it("the header is the quaxar.xyz header with Dashboard as the current page", async () => {
-    const s = await signIn();
-    for (const page of [await (await get("/", s)).text(), await (await get("/")).text(), await (await get("/privacy")).text()]) {
-      const header = /<header class="site-header">([\s\S]*?)<\/header>/.exec(page)![1]!;
-      const links = [...header.matchAll(/<a ([^>]*)>([^<]*(?:<img[^>]*><span>[^<]*<\/span>)?)<\/a>/g)].map((m) => m[1]);
+  const headerLinks = (page: string) => {
+    const header = /<header class="site-header">([\s\S]*?)<\/header>/.exec(page)![1]!;
+    return { header, links: [...header.matchAll(/<a ([^>]*)>([^<]*(?:<img[^>]*><span>[^<]*<\/span>)?)<\/a>/g)].map((m) => m[1]) };
+  };
+
+  it("signed out, the header is the quaxar.xyz header with Dashboard as the current page", async () => {
+    for (const page of [await (await get("/")).text(), await (await get("/privacy")).text()]) {
+      const { header, links } = headerLinks(page);
       expect(links).toEqual([
         'class="brand" href="https://quaxar.xyz/"',
         'href="https://quaxar.xyz/why"',
@@ -303,10 +306,29 @@ describe("settings", () => {
         'aria-current="page" href="/"',
       ]);
       expect(header).toContain(">Dashboard</a>");
-      // Nothing about the signed-in user lives in the header.
-      expect(header).not.toContain("avatar");
-      expect(header).not.toContain("Sign out");
     }
+  });
+
+  it("signed in, there is one navbar: the header carries the dashboard sections", async () => {
+    const s = await signIn();
+    const page = await (await get("/usage", s)).text();
+    const { header, links } = headerLinks(page);
+    expect(links).toEqual([
+      'class="brand" href="https://quaxar.xyz/"',
+      'href="/"',
+      'href="/tokens"',
+      'href="/usage" aria-current="page"',
+      'href="/plan"',
+      'href="/settings"',
+      'class="nav-site" href="https://quaxar.xyz/"',
+    ]);
+    // No second navigation bar under the header.
+    const main = /<main[\s\S]*<\/main>/.exec(page)![0];
+    expect(main).not.toContain('aria-label="Dashboard"');
+    expect(main).not.toContain("dash-tabs");
+    // Nothing about the signed-in user lives in the header.
+    expect(header).not.toContain("avatar");
+    expect(header).not.toContain("Sign out");
   });
 });
 
