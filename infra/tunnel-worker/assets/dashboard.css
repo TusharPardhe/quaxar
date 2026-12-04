@@ -1,4 +1,4 @@
-/* Hallmark · pre-emit critique: P4 H4 E5 S4 R5 V3
+/* Hallmark · pre-emit critique: P4 H4 E5 S5 R5 V4
  * macrostructure: app pages inside the quaxar.xyz technical-manual system
  * frame: header, article column and footer copied from quaxar.xyz styles.css (identical geometry)
  * theme: quaxar.xyz tokens (studied: yes · DNA-source: user's own site, tokens.css + styles.css)
@@ -989,6 +989,7 @@ label strong {
 }
 
 input[type="text"],
+input[type="number"],
 select,
 textarea {
   width: 100%;
@@ -1008,12 +1009,14 @@ textarea::placeholder {
 }
 
 input[type="text"]:hover,
+input[type="number"]:hover,
 select:hover,
 textarea:hover {
   border-color: var(--color-ink-muted);
 }
 
 input[type="text"]:focus-visible,
+input[type="number"]:focus-visible,
 select:focus-visible,
 textarea:focus-visible {
   border-color: var(--color-accent);
@@ -1653,6 +1656,320 @@ textarea {
   position: absolute;
   inset: -15px calc(var(--space-lg) / -2);
   content: "";
+}
+
+/* ------------------------------------------------------------ self-host / hosted
+   The product model in two columns: self-hosting (free forever) on the left,
+   the hosted API (paid plans) on the right. Rule-led like the ledger: a
+   strong rule on top, hairlines inside, no shadows, no fill. */
+
+.offers {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-xl);
+  margin: 0;
+}
+
+.offer {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  padding-top: var(--space-md);
+  border-top: var(--rule-thin) solid var(--color-ink);
+}
+
+.offer + .offer {
+  border-top-color: var(--color-rule-strong);
+}
+
+.offer-label {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-xs) var(--space-md);
+  min-height: 1.75rem;
+  margin: 0 0 var(--space-md);
+  color: var(--color-ink-muted);
+  font-family: var(--font-display);
+  font-size: var(--text-xs);
+  letter-spacing: 0.08em;
+  line-height: 1.4;
+  text-transform: uppercase;
+}
+
+.badge-free {
+  display: inline-block;
+  padding: 0.1rem 0.5rem;
+  font-family: var(--font-display);
+  font-weight: 400;
+  line-height: 1.4;
+  text-transform: uppercase;
+  border: var(--rule-hair) solid var(--color-success);
+  border-radius: 999px;
+  color: var(--color-success);
+  font-size: 0.68rem;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
+}
+
+/* "Free forever" next to a page heading (Nodes). */
+.page-head h1 .badge-free {
+  margin-left: 0.2em;
+  font-size: var(--text-xs);
+  letter-spacing: 0.08em;
+  vertical-align: 0.6em;
+}
+
+.offer-title {
+  margin: 0 0 var(--space-md);
+  color: var(--color-ink);
+  font-family: var(--font-body);
+  font-size: var(--text-xl);
+  font-weight: 500;
+  letter-spacing: -0.015em;
+  line-height: 1.2;
+}
+
+.offer-list {
+  margin: 0 0 var(--space-lg);
+  padding: 0;
+  list-style: none;
+  font-size: var(--text-md);
+  line-height: 1.55;
+}
+
+.offer-list li {
+  padding: var(--space-xs) 0;
+  border-bottom: var(--rule-hair) dotted var(--color-rule-strong);
+}
+
+.offer-list li:first-child {
+  padding-top: 0;
+}
+
+.offer pre {
+  margin-bottom: var(--space-md);
+}
+
+.offer-facts {
+  margin: 0 0 var(--space-lg);
+  border-top: var(--rule-hair) solid var(--color-rule);
+}
+
+.offer-facts > div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-md);
+  padding: var(--space-sm) 0;
+  border-bottom: var(--rule-hair) solid var(--color-rule);
+}
+
+.offer-facts dt {
+  color: var(--color-ink-muted);
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+}
+
+.offer-facts dd {
+  margin: 0;
+  color: var(--color-accent);
+  font-family: var(--font-display);
+  font-size: var(--text-md);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.offer-facts .of {
+  color: var(--color-ink-muted);
+  font-size: var(--text-sm);
+}
+
+.offer-note {
+  margin: 0 0 var(--space-md);
+  color: var(--color-ink-muted);
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+
+/* Links sit at the bottom of the column so the two columns end level. */
+.offer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-sm) var(--space-lg);
+  margin: auto 0 0;
+  padding-top: var(--space-xs);
+}
+
+.signin-panel .split {
+  align-items: start;
+}
+
+.signin-panel .split-copy {
+  color: var(--color-ink);
+  font-size: var(--text-md);
+}
+
+/* Pricing: the self-host row before the hosted API table. */
+.free-row {
+  display: grid;
+  grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.3fr);
+  gap: var(--space-md) var(--space-xl);
+  padding: var(--space-md) 0 var(--space-lg);
+  border-top: var(--rule-thin) solid var(--color-ink);
+  border-bottom: var(--rule-hair) solid var(--color-rule-strong);
+}
+
+.free-head .offer-title {
+  margin-bottom: var(--space-xs);
+}
+
+.free-price {
+  margin: 0;
+  color: var(--color-accent);
+  font-family: var(--font-display);
+  font-size: var(--text-2xl);
+  line-height: 1.1;
+}
+
+.free-price .of {
+  color: var(--color-ink-muted);
+  font-size: var(--text-sm);
+}
+
+.free-row .offer-list {
+  margin-bottom: 0;
+}
+
+.free-limits {
+  grid-column: 2;
+}
+
+.free-limits .subhead {
+  margin-top: 0;
+}
+
+.fair-use {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0 var(--space-lg);
+  margin: 0 0 var(--space-md);
+  padding: 0;
+  list-style: none;
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  line-height: 1.45;
+}
+
+.fair-use li {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-xs);
+  padding: var(--space-xs) 0;
+  border-bottom: var(--rule-hair) dotted var(--color-rule-strong);
+}
+
+.fair-num {
+  min-width: 2.6rem;
+  color: var(--color-accent);
+  font-family: var(--font-display);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.free-limits .fair-use {
+  grid-template-columns: minmax(0, 1fr);
+  margin-bottom: 0;
+}
+
+/* Questions: question in the display face, answer in the body face. */
+.faq {
+  margin: 0;
+  border-top: var(--rule-hair) solid var(--color-rule-strong);
+}
+
+.faq > div {
+  display: grid;
+  grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.3fr);
+  gap: var(--space-xs) var(--space-xl);
+  padding: var(--space-md) 0;
+  border-bottom: var(--rule-hair) solid var(--color-rule);
+}
+
+.faq dt {
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  font-size: var(--text-base);
+  font-weight: 600;
+  line-height: 1.45;
+}
+
+.faq dd {
+  margin: 0;
+  color: var(--color-ink-muted);
+  font-size: var(--text-md);
+  line-height: 1.55;
+}
+
+.callout .status {
+  margin-right: var(--space-xs);
+}
+
+/* Admin: custom-name limit per account, inline in its table cell. */
+.limit-form {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-xs);
+  margin: 0;
+}
+
+.limit-form input[type="number"] {
+  width: 5rem;
+  font-family: var(--font-display);
+  font-size: var(--text-sm);
+}
+
+@media (max-width: 760px) {
+  .offers,
+  .free-row,
+  .faq > div {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .offers {
+    gap: var(--space-2xl);
+  }
+
+  .free-limits {
+    grid-column: auto;
+  }
+}
+
+@media (max-width: 420px) {
+  .fair-use {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* Signed in, the header has seven links: four columns keep it to two rows
+   on phones (the site's three columns would need a third). */
+@media (max-width: 620px) {
+  .nav-links.nav-app {
+    grid-template-columns: repeat(4, auto);
+  }
+
+  .nav-links.nav-app a:nth-child(-n + 4)::after {
+    top: -12px;
+    bottom: -4px;
+  }
+
+  .nav-links.nav-app a:nth-child(n + 5)::after {
+    top: -4px;
+    bottom: -12px;
+  }
 }
 
 /* ------------------------------------------------------------ responsive

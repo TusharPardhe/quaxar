@@ -37,10 +37,10 @@ describe("device linking", () => {
     expect(res.status).toBe(200);
     expect(await res.text()).toContain("Node linked");
     expect(await poll(st.link_code)).toEqual({ status: "linked", email: "a***@gmail.com" });
-    expect(await accountsStub().accountForKey(kp.publicKey)).toEqual({ sub: s.sub, suspended: false, tier: "free" });
+    expect(await accountsStub().accountForKey(kp.publicKey)).toEqual({ sub: s.sub, suspended: false, tier: "free", customNamesLimit: null });
 
-    // The overview lists the node.
-    expect(await (await get("/", s)).text()).toContain(kp.publicKey.slice(0, 8));
+    // The Nodes page lists the node.
+    expect(await (await get("/nodes", s)).text()).toContain(kp.publicKey.slice(0, 8));
   });
 
   it("deny is reported to the node", async () => {

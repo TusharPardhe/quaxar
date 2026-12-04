@@ -39,7 +39,7 @@ describe("escape helper", () => {
 describe("dashboard pages", () => {
   it("serve security headers everywhere and no-store on pages", async () => {
     const s = await signIn();
-    for (const path of ["/", "/tokens", "/usage", "/plan", "/settings", "/settings/admin", "/link", "/privacy", "/terms", "/nope"]) {
+    for (const path of ["/", "/nodes", "/keys", "/usage", "/pricing", "/settings", "/settings/admin", "/link", "/privacy", "/terms", "/nope"]) {
       const res = await get(path, s);
       expectSecurityHeaders(res);
       expect(res.headers.get("cache-control"), path).toBe("no-store");
@@ -64,13 +64,64 @@ describe("dashboard pages", () => {
   it("pages have no inline script or style", async () => {
     const s = await signIn();
     const admin = await signIn({ email: "admin@example.com" });
-    for (const [path, who] of [["/", s], ["/tokens", s], ["/usage", s], ["/plan", s], ["/settings", s], ["/settings/admin", admin], ["/privacy", s]] as const) {
+    for (const [path, who] of [["/", s], ["/", null], ["/nodes", s], ["/keys", s], ["/usage", s], ["/pricing", s], ["/settings", s], ["/settings/admin", admin], ["/privacy", s]] as const) {
       const text = await (await get(path, who)).text();
       expect(text).not.toMatch(/<script(?![^>]*\bsrc=)/);
       expect(text).not.toMatch(/\sstyle=/);
       expect(text).not.toMatch(/\son[a-z]+=/);
-      if (["/tokens", "/plan", "/settings"].includes(path)) expect(text).toMatch(/<label for=/);
+      if (["/keys", "/pricing", "/settings"].includes(path) && who) expect(text).toMatch(/<label for=/);
     }
+  });
+
+  it("old addresses of API keys and Pricing redirect", async () => {
+    for (const [from, to] of [["/tokens", "/keys"], ["/plan", "/pricing"]] as const) {
+      const res = await get(from);
+      expect(res.status, from).toBe(303);
+      expect(res.headers.get("location"), from).toBe(to);
+    }
+    for (const path of ["/nodes", "/keys", "/pricing"]) {
+      const res = await get(path);
+      expect(res.status, path).toBe(303);
+      expect(res.headers.get("location"), path).toBe("/");
+    }
+  });
+
+  it("signed out, the landing page explains the model: free self-hosting, the hosted API, and why to sign in", async () => {
+    const page = await (await get("/")).text();
+    for (const text of [
+      "Run your own node", "Free forever", "my-node.quaxar.xyz", "quaxar public-url start", 'href="https://quaxar.xyz/run"',
+      "Hosted API", "api.quaxar.xyz", "Not live yet", "Early access: the hosted API opens once our first API node is online. Until then, run your own node for free.",
+      "Random names need no account.", "Sign in with Google", "custom names", "API keys",
+    ]) {
+      expect(page, text).toContain(text);
+    }
+    expect(page).not.toContain("API tokens");
+  });
+
+  it("the Nodes page is free: no prices, the custom names used and how to link and run", async () => {
+    const s = await signIn();
+    const kp = await newKeypair();
+    await linkKey(kp, s.sub);
+    const live = await readyNode(kp, { name: freshName(), link: false });
+    const page = await (await get("/nodes", s)).text();
+    for (const text of ["Free forever", "no plan and no API key", kp.publicKey.slice(0, 8), "quaxar public-url login", "quaxar public-url start", 'href="https://quaxar.xyz/run"', "team@quaxar.xyz", "Fair use, per public URL"]) {
+      expect(page, text).toContain(text);
+    }
+    expect(page).toMatch(/<dt>Custom names<\/dt><dd>1<span class="of"> \/ 3<\/span>/);
+    expect(page).toMatch(/<dt>Linked nodes<\/dt><dd>1<span class="of"> \/ 10<\/span>/);
+    expect(page).not.toMatch(/\$\d/);
+    const overview = await (await get("/", s)).text();
+    for (const text of ["Your nodes", "Hosted API", "api.quaxar.xyz", "Free forever", 'href="/nodes"', 'href="/keys"']) {
+      expect(overview, text).toContain(text);
+    }
+    live.peer.ws.close();
+  });
+
+  it("the Usage page is hosted-API only, and says your own URL is not metered", async () => {
+    const s = await signIn();
+    const page = await (await get("/usage", s)).text();
+    expect(page).toContain("Hosted API usage");
+    expect(page).toContain("not metered");
   });
 
   it("assets are only served on the dashboard host", async () => {
@@ -80,10 +131,13 @@ describe("dashboard pages", () => {
 
   it("privacy and terms are public, honest and give the contact", async () => {
     const privacy = await (await get("/privacy")).text();
-    for (const s of ["Google account id", "email address", "profile picture", "public keys", "hash", "Request counts", "do not sell", "Delete my account", "team@quaxar.xyz"]) {
+    for (const s of ["Google account id", "email address", "profile picture", "public keys", "hash", "request counts per API key", "do not sell", "Delete my account", "team@quaxar.xyz", "not counted per account"]) {
       expect(privacy).toContain(s);
     }
-    expect(await (await get("/terms")).text()).toContain("team@quaxar.xyz");
+    const terms = await (await get("/terms")).text();
+    for (const s of ["team@quaxar.xyz", "Public URLs and custom names for nodes you run are free. We do not charge for them", "Only the hosted API has paid plans"]) {
+      expect(terms).toContain(s);
+    }
   });
 
   it("never redirects to a user-supplied location", async () => {
@@ -108,6 +162,7 @@ describe("CSRF", () => {
     ["/account/delete", { confirm: "delete" }],
     ["/admin/upgrade", { id: "1", decision: "approve" }],
     ["/admin/suspend", { sub: "x", action: "suspend" }],
+    ["/admin/limits", { sub: "x", limit: "5" }],
   ];
 
   it("every POST needs the session's CSRF token and a same-origin Origin", async () => {
@@ -166,14 +221,14 @@ describe("admin", () => {
 
   it("the Admin entry is only rendered for admins, and only inside Settings", async () => {
     const user = await signIn({ email: "someone@example.com" });
-    for (const path of ["/", "/tokens", "/usage", "/plan", "/settings"]) {
+    for (const path of ["/", "/keys", "/usage", "/pricing", "/settings"]) {
       const text = await (await get(path, user)).text();
       expect(text, path).not.toContain('href="/settings/admin"');
       expect(text, path).not.toContain('href="/admin"');
       expect(text, path).not.toMatch(/>\s*Admin\s*</);
     }
     const admin = await signIn({ email: "admin@example.com" });
-    for (const path of ["/", "/tokens", "/usage", "/plan"]) {
+    for (const path of ["/", "/keys", "/usage", "/pricing"]) {
       const text = await (await get(path, admin)).text();
       expect(text, path).not.toContain('href="/settings/admin"');
       expect(text, path).not.toContain('href="/admin"');
@@ -187,7 +242,25 @@ describe("admin", () => {
     expect(page).toContain('<a href="/settings" aria-current="page">Settings</a>');
     expect(page).not.toContain("← Settings");
     expect(page).not.toContain("sub-tabs");
-    expect(page).toContain("Pending upgrade requests");
+    expect(page).toContain("Pending plan requests");
+  });
+
+  it("an admin sets one account's custom-name limit; others cannot", async () => {
+    const admin = await signIn({ email: "admin@example.com" });
+    const user = await signIn();
+    expect((await post("/admin/limits", { sub: user.sub, limit: "7" }, user)).status).toBe(403);
+    expect((await accountsStub().user(user.sub))?.customNamesLimit).toBeNull();
+    const res = await post("/admin/limits", { sub: user.sub, limit: "7" }, admin);
+    expect(res.status).toBe(303);
+    expect(res.headers.get("location")).toBe("/settings/admin");
+    expect((await accountsStub().user(user.sub))?.customNamesLimit).toBe(7);
+    expect(await (await get("/nodes", user)).text()).toMatch(/<dt>Custom names<\/dt><dd>0<span class="of"> \/ 7<\/span>/);
+    for (const bad of ["-1", "101", "1.5", "abc", "1e3"]) {
+      expect((await post("/admin/limits", { sub: user.sub, limit: bad }, admin)).status, bad).toBe(400);
+    }
+    expect((await post("/admin/limits", { sub: "no-such-account", limit: "2" }, admin)).status).toBe(400);
+    expect((await post("/admin/limits", { sub: user.sub, limit: "" }, admin)).status).toBe(303);
+    expect((await accountsStub().user(user.sub))?.customNamesLimit).toBeNull();
   });
 
   it("admin actions return to the admin page inside Settings", async () => {
@@ -206,7 +279,7 @@ describe("admin", () => {
     expect((await post("/plan/upgrade", { tier: "pro", reason }, user)).status).toBe(303);
     expect((await post("/plan/upgrade", { tier: "pro", reason: "again" }, user)).status).toBe(400);
     expect((await post("/plan/upgrade", { tier: "free", reason: "x" }, user)).status).toBe(400);
-    const plan = await (await get("/plan", user)).text();
+    const plan = await (await get("/pricing", user)).text();
     expect(plan).toContain("pending");
     expect(plan).not.toContain("<script>alert");
 
@@ -257,7 +330,7 @@ describe("XSS", () => {
   it("escapes token names", async () => {
     const s = await signIn();
     await post("/tokens/create", { name: "<img src=x onerror=alert(1)>" }, s);
-    const page = await (await get("/tokens", s)).text();
+    const page = await (await get("/keys", s)).text();
     expect(page).not.toContain("<img src=x");
   });
 });
@@ -296,7 +369,7 @@ describe("settings", () => {
     return { header, links: [...header.matchAll(/<a ([^>]*)>([^<]*(?:<img[^>]*><span>[^<]*<\/span>)?)<\/a>/g)].map((m) => m[1]) };
   };
 
-  it("signed out, the header is the quaxar.xyz header with Dashboard as the current page", async () => {
+  it("signed out, the header is the quaxar.xyz header (which does not link the dashboard for now)", async () => {
     for (const page of [await (await get("/")).text(), await (await get("/privacy")).text()]) {
       const { header, links } = headerLinks(page);
       expect(links).toEqual([
@@ -305,9 +378,10 @@ describe("settings", () => {
         'href="https://quaxar.xyz/improvements"',
         'href="https://quaxar.xyz/benchmarks"',
         'href="https://quaxar.xyz/run"',
-        'aria-current="page" href="/"',
+        'href="https://quaxar.xyz/pricing"',
       ]);
-      expect(header).toContain(">Dashboard</a>");
+      expect(header).toContain(">Pricing</a>");
+      expect(header).not.toContain(">Dashboard</a>");
     }
   });
 
@@ -318,14 +392,18 @@ describe("settings", () => {
     expect(links).toEqual([
       'class="brand" href="https://quaxar.xyz/"',
       'href="/"',
-      'href="/tokens"',
+      'href="/nodes"',
+      'href="/keys"',
       'href="/usage" aria-current="page"',
-      'href="/plan"',
+      'href="/pricing"',
       'href="/settings"',
       'class="nav-site" href="https://quaxar.xyz/"',
     ]);
+    expect(header).toContain(">API keys</a>");
+    expect(header).toContain(">Pricing</a>");
+    expect(header).not.toContain("API tokens");
     // No eyebrow, no "signed in as" line: the heading comes right after the header.
-    for (const path of ["/", "/tokens", "/usage", "/plan", "/settings"]) {
+    for (const path of ["/", "/nodes", "/keys", "/usage", "/pricing", "/settings"]) {
       const body = /<main[\s\S]*<\/main>/.exec(await (await get(path, s)).text())![0];
       expect(body, path).not.toContain('class="kicker"');
       expect(body, path).not.toContain("Signed in as");

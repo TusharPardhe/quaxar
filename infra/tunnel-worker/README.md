@@ -6,6 +6,15 @@ node dials out to `wss://tunnel.quaxar.xyz/v1/connect`; client traffic for
 `<name>.quaxar.xyz` is relayed over that socket. The protocol and the security
 rules are in [`docs/design/2026-12-03-public-urls.md`](../../docs/design/2026-12-03-public-urls.md).
 
+The product model in one paragraph: **self-hosting is free forever.** A node
+on your own machine gets `<name>.quaxar.xyz` for free; random names need no
+account, custom names need a Google sign-in (3 per account, 10 linked nodes,
+more on request by email, also free). There are no tiers, prices or API keys
+on `<name>.quaxar.xyz`, only fair-use limits that protect the relay. **The
+hosted API at `https://api.quaxar.xyz` is what costs money:** quaxar-operated
+nodes serve it through this relay under the reserved name `api`, and it is
+the only host where API keys, tiers, quotas and usage counting apply.
+
 Parts:
 
 - `src/index.ts`: the Worker. Host routing, CORS preflight, 405/413, header
@@ -18,18 +27,21 @@ Parts:
   every per-address limit, and the Worker's per-isolate edge limiter.
 - `src/tunnel.ts`: `Tunnel` Durable Object (one per name). Challenge and
   Ed25519 hello check, the node socket and the client WebSockets (Hibernation
-  API), request/response relay, rate limits, response header policy.
+  API), request/response relay, fair-use limits on every name, API keys,
+  tiers, quotas and usage on the hosted API name `api` only, response header
+  policy.
 - `src/accounts.ts`: `Accounts` Durable Object (one instance). Users (Google
   `sub`), sessions and API tokens (SHA-256 hashes only), linked node keys,
   link codes, usage counters, upgrade requests.
-- `src/dashboard.ts`: `dashboard.quaxar.xyz` (sign-in, overview, tokens,
-  usage, plan, settings with admin inside it, link approval, privacy,
-  terms). `src/html.ts`: the escaping template and page layout (the
+- `src/dashboard.ts`: `dashboard.quaxar.xyz` (sign-in landing with the
+  self-host / hosted split, overview, nodes, API keys, usage, pricing,
+  settings with admin inside it, link approval, privacy, terms). `src/html.ts`: the escaping template and page layout (the
   quaxar.xyz header, article column and footer). `src/compare.ts`: the
-  "How this compares" figures on the plan page. `src/oidc.ts`: Google OpenID Connect
+  "How this compares" figures on the pricing page. `src/oidc.ts`: Google OpenID Connect
   (PKCE, signed state cookie, JWKS, ID token checks).
 - `src/link.ts`: `/v1/link/start|poll|remove` on `tunnel.quaxar.xyz`.
-- `src/tiers.ts`: tiers, prices and account limits (see "Plans and costs").
+- `src/tiers.ts`: hosted API tiers and prices, and the per-account
+  self-hosting limits (see "Plans and costs").
 - `src/names.ts`, `src/words.ts`, `src/protocol.ts`, `src/crypto.ts`: name
   rules, word lists, frame validation, WebCrypto helpers.
 - `assets/`: dashboard CSS and JS (design tokens copied from the quaxar.xyz
@@ -165,7 +177,45 @@ reconnect on their own (backoff 1 to 60 s) and keep their names.
 
 ## Plans and costs
 
-The paid tiers need Cloudflare **Workers Paid** ($5 a month). Prices as
+Two offers, and only the second has prices:
+
+| | Self-host: `<name>.quaxar.xyz` | Hosted API: `api.quaxar.xyz` |
+|---|---|---|
+| Who runs the node | you | quaxar (operator nodes, `OPERATOR_KEYS`) |
+| Price | free forever | Free plan with a key, paid plans below |
+| Account | random names: none; custom names: Google sign-in | Google sign-in, API key required |
+| API keys | not used (ignored, never forwarded) | required: `401 api_key_required` without one |
+| Limits | fair use, the same for everyone | the plan's requests/s per key and requests/day per account |
+
+**Self-host fair use** (`src/tunnel.ts`, per name, every client together):
+100 requests/s (`NAME_RPS`), 200 client WebSockets, 128 HTTP requests in
+flight (the node's own `max_streams`, 256 today, answers 503 above it), and
+5 requests/s per client IP (IPv6: per /64) per name (`IP_RPS`). Over a limit
+the relay answers 429 with `Retry-After`; nothing is billed. Per account
+(`src/tiers.ts`): 3 custom names (`CUSTOM_NAMES_PER_ACCOUNT`) and 10 linked
+nodes (`LINKED_KEYS_PER_ACCOUNT`), whatever the account's hosted API plan.
+An admin can raise or lower the custom-name limit of one account on the
+admin page (`users.custom_names_limit`, 0 to 100, empty = default). The
+linked-node limit has no override yet; raise `LINKED_KEYS_PER_ACCOUNT` if
+needed.
+
+**Hosted API plans** (`src/tiers.ts`; months are 30 days; requests/day
+count every key of the account):
+
+| Plan | Price/month | Requests/day per account | ≈ per month | Requests/s per key | Active keys |
+|---|---|---|---|---|---|
+| Free | $0 | 10,000 | 300,000 | 5 | 3 |
+| Standard | $19 | 100,000 | 3,000,000 | 20 | 10 |
+| Pro | $49 | 400,000 | 12,000,000 | 40 | 25 |
+| Scale | $149 | 1,000,000 | 30,000,000 | 80 | 50 |
+| Enterprise | custom | custom | custom | custom | custom |
+
+Enterprise: write to team@quaxar.xyz. The `api` name also has the per-name
+total of 100 requests/s over all keys, sized for one operator node. Paid
+plans are granted by an admin from a plan request; payment is arranged by
+email after approval. There is no payment integration.
+
+The paid plans need Cloudflare **Workers Paid** ($5 a month). Prices as
 checked in December 2026 (see
 [Workers pricing](https://developers.cloudflare.com/workers/platform/pricing/)
 and [Durable Objects pricing](https://developers.cloudflare.com/durable-objects/platform/pricing/)):
@@ -176,25 +226,19 @@ and [Durable Objects pricing](https://developers.cloudflare.com/durable-objects/
   request). Duration: 400,000 GB-s a month included, then $12.50 per
   million GB-s.
 
-Tiers (`src/tiers.ts`; months are 30 days; requests/day count every token
-of the account on every name):
-
-| Tier | Price/month | Requests/day per account | ≈ per month | Requests/s per token | Active tokens | Custom names | Linked nodes |
-|---|---|---|---|---|---|---|---|
-| no token | free | none | - | 5 per client IP per name | - | - | - |
-| Free | $0 | 10,000 | 300,000 | 5 | 3 | 1 | 3 |
-| Standard | $19 | 100,000 | 3,000,000 | 20 | 10 | 5 | 10 |
-| Pro | $49 | 400,000 | 12,000,000 | 40 | 25 | 15 | 25 |
-| Scale | $149 | 1,000,000 | 30,000,000 | 80 | 50 | 50 | 100 |
-| Enterprise | custom | custom | custom | custom | custom | custom | custom |
-
-Enterprise: write to team@quaxar.xyz.
-
-Per name, all traffic together: 100 requests/s, 200 client WebSockets,
-128 HTTP requests in flight (the node's own `max_streams`, 256 today,
-answers 503 above it). These follow from the node capacity measured below.
-Paid tiers are granted by an admin from an upgrade request; payment is
-arranged by email after approval. There is no payment integration.
+**Hosted API status.** `api.quaxar.xyz` is served only while a node whose
+key is in `OPERATOR_KEYS` (comma-separated base64url Ed25519 public keys in
+`wrangler.jsonc`, empty today) is connected under the name `api`. Without
+one it answers `503 {"error":"hosted_api_offline", ...}` and the dashboard
+shows the hosted API as "Not live yet" (it reads `Tunnel("api").status()`).
+To open it: add the operator node's public key to `OPERATOR_KEYS`, deploy,
+and connect that node with the name `api` (no account link needed). Not
+possible yet: the node's own name check (`validate_name` in
+`xrpld/server/src/tunnel/protocol.rs`) still refuses `api` as reserved, so
+the node needs an operator exception there first (the relay enforces
+`OPERATOR_KEYS` either way). One operator node serves `api` at a time; a newer connection of
+the same key replaces the older one. Serving it from several operator nodes
+at once (load balancing, failover between different keys) is not built.
 
 ### Capacity
 
@@ -221,8 +265,8 @@ Budget rule: public traffic for one name may use at most about 20% of the
 node's heavy-read capacity, 100 requests/s (`NAME_RPS`), so the node keeps
 headroom for consensus. Memory is the tightest resource (about 400 MB
 free), which is why client WebSockets (200) and requests in flight (128)
-are capped well below the old values. Every tier's per-token rate is below
-the per-name total.
+are capped well below the old values. Every hosted API plan's per-key rate
+is below the per-name total.
 
 A validator should not serve public traffic in production. Run a separate
 non-validating node for public URLs; the measurement above used a validator
@@ -248,13 +292,15 @@ about $4 a month per busy name once the 400,000 GB-s included are used
 request and one row write per token per name per minute at most. Free
 accounts are covered by the $5 base plan and the included requests.
 
-The plan page compares request volume and rate with Quicknode and Bithomp
-at similar prices (`src/compare.ts`, figures from their published pricing
-pages, December 2026). Our requests/s per token are lower than Quicknode's
-at each price point, so the page states a requests/s difference only where
-ours is higher (the tables still show both rates). It compares volume and rate only: those providers
-run their own infrastructure with archive data and SLAs; quaxar URLs relay
-community-run nodes.
+The pricing page compares the hosted API's request volume and rate with
+Quicknode and Bithomp at similar prices (`src/compare.ts`, figures from
+their published pricing pages, December 2026). That is the like-for-like
+comparison: all three are provider-run endpoints. Our requests/s per key
+are lower than Quicknode's at each price point, so the page states a
+requests/s difference only where ours is higher (the tables still show both
+rates). It compares volume and rate only: those providers run their own
+infrastructure with archive data and SLAs, and the quaxar hosted API has no
+SLA. Self-hosting is free and not part of the comparison.
 
 ## Platform limits
 
@@ -294,54 +340,63 @@ for current values):
   client that sends exactly `{"type":"ping"}` gets `{"type":"pong"}` from
   the relay instead of the node. rippled-style APIs never send that frame.
 
-## Accounts, dashboard and API tokens
+## Accounts, dashboard and API keys
 
-See "Accounts, dashboard and API tokens" in the spec. Summary:
+See "Accounts, dashboard and API keys" in the spec. The UI says "API key";
+the code, the form routes and the `qx_` format keep the older name "token".
+Summary:
 
-- `https://dashboard.quaxar.xyz`: Google sign-in, linked nodes (unlink),
-  API tokens (secret shown once), usage per token per day (30 days), plan
-  and upgrade requests, link approval (`/link?code=ABCD-EFGH`),
-  `/settings` (account details, sign out, account deletion: deletes the
-  user, sessions, tokens, usage and upgrade requests, unlinks keys, frees
-  custom names), `/settings/admin` for admins, `/privacy`, `/terms`. The
-  header is the quaxar.xyz header with "Dashboard" as the current page;
-  the dashboard sections are a tab row under the page eyebrow.
+- `https://dashboard.quaxar.xyz`, signed out: a landing page with the two
+  offers side by side (Run your own node, free forever; Hosted API, with its
+  live status) and Google sign-in, explained as needed for custom names and
+  API keys only. Signed in, the header carries Overview (`/`), Nodes
+  (`/nodes`: linked nodes, public URLs, unlink, custom names used, how to
+  link and run), API keys (`/keys`, for `api.quaxar.xyz`; secret shown
+  once), Usage (`/usage`, hosted API only, 30 days per key), Pricing
+  (`/pricing`: the free self-host row, the hosted API plans, plan requests,
+  "How this compares", questions) and Settings (`/settings`: account, sign
+  out, deletion; `/settings/admin` for admins). `/tokens` and `/plan`
+  redirect to `/keys` and `/pricing`. Also `/link?code=ABCD-EFGH`,
+  `/privacy`, `/terms`. Signed out, the header is the quaxar.xyz header,
+  which does not link the dashboard for now.
 - Admin = signed in with an email in `ADMIN_EMAILS` that Google reports as
   verified. The admin page (`/settings/admin`, linked from Settings for
-  admins only; `/admin` redirects there after the same check) lists upgrade requests (approve sets the tier,
-  deny records it) and accounts (suspend/unsuspend). Every admin action is a
-  POST with CSRF and the admin check. There are no admin HTTP endpoints
-  outside the signed-in dashboard.
+  admins only; `/admin` redirects there after the same check) lists plan
+  requests (approve sets the tier, deny records it) and accounts
+  (suspend/unsuspend, custom-name limit). Every admin action is a POST with
+  CSRF and the admin check. There are no admin HTTP endpoints outside the
+  signed-in dashboard.
 - Custom names need a linked account (`login_required`), at most 3 per
-  free account, more on paid tiers (`name_limit`). Random names need
-  nothing.
+  account whatever its plan (`name_limit`: "custom names are free; an
+  account can hold 3. Write to team@quaxar.xyz for more"). Random names need
+  nothing. The reserved name `api` is claimable only by `OPERATOR_KEYS` and
+  is never an account's custom name.
 - Suspending an account (admin page) suspends, in the Registry, its linked
   keys and every name they hold (random included) plus its custom names:
   they answer 404, the live nodes are dropped, and a hello gets
   `login_required` / `this name is suspended` whatever account the key is
   linked to later. Suspended accounts cannot unlink nodes or delete
   themselves; suspended names never expire. Only unsuspend lifts it, and it
-  restores exactly what that suspension took.
+  restores exactly what that suspension took. Their API keys are refused.
 - Link approval: `/link?code=...` (GET) only shows the code and a Continue
   button; the lookup (which counts wrong codes) is the CSRF-protected POST.
   The review page shows the key fingerprint, the address (IPv4 or IPv6 /64)
   and Cloudflare country the CLI started from, and when, with a warning to
   approve only a `quaxar public-url login` you just ran yourself.
-- Tokens: `x-quaxar-token: qx_...` or `Authorization: Bearer qx_...` on any
-  `<name>.quaxar.xyz` request. Never forwarded to the node. Tiers: see
-  "Plans and costs" (free 5/s per token, 10,000/day per account, 3
-  tokens; up to scale 80/s, 1,000,000/day, 50 tokens). The daily quota counts
-  all tokens of the account on all names. Anonymous: 5/s per IP (IPv6 /64)
-  per name. 401 for an
-  invalid or revoked token, 429 with `Retry-After`, `x-quaxar-quota-limit`
-  and `x-quaxar-quota-remaining` over a limit.
-- Approximate by design (free plan write budget): each tunnel caches token
-  lookups for 60 s (each lookup also brings the account's total for today)
-  and flushes aggregated counts to `Accounts` at most once a minute.
-  Revocation, suspension and tier changes take up to 60 s; daily quotas can
-  be exceeded by about a minute of traffic spread across names;
-  counts not yet flushed are lost if a tunnel object restarts. Per-second
-  limits are per token per name.
+- API keys: `x-quaxar-token: qx_...` or `Authorization: Bearer qx_...` on
+  `api.quaxar.xyz` requests. Never forwarded to the node. Without a key:
+  `401 {"error":"api_key_required"}` pointing to the dashboard (checked in
+  the Worker, before any Durable Object call); a malformed, unknown or
+  revoked key: `401 {"error":"invalid_api_key"}`; over a limit: 429 JSON
+  with `Retry-After`, `x-quaxar-quota-limit` and `x-quaxar-quota-remaining`.
+  The daily quota counts all keys of the account. On `<name>.quaxar.xyz` a
+  key header is ignored (stripped like every header outside the allow-list,
+  never looked up, never counted) and only fair use applies.
+- Approximate by design (free plan write budget): the `api` tunnel caches
+  key lookups for 60 s (each lookup also brings the account's total for
+  today) and flushes aggregated counts to `Accounts` at most once a minute.
+  Revocation, suspension and plan changes take up to 60 s; counts not yet
+  flushed are lost if the tunnel object restarts.
 - Security: sessions are random 32-byte ids in `__Host-qx_session`
   (`Secure; HttpOnly; SameSite=Lax; Path=/`, no `Domain`), stored as SHA-256,
   30 days. CSRF token = HMAC(`SESSION_SECRET`, session id) plus a
@@ -350,9 +405,11 @@ See "Accounts, dashboard and API tokens" in the spec. Summary:
   Redirects only go to fixed paths.
 
 Free plan cost of accounts: a page view is one `Accounts` request (session
-lookup) plus a few more; a token's first request on a name per minute is one
-`Accounts` request; each active tunnel flushes usage at most once a minute
-(one request, one row write per token). Rows are cleaned by a daily alarm.
+lookup) plus a few more, and one `Tunnel("api")` status call on pages that
+show the hosted API status; a key's first request per minute is one
+`Accounts` request; the `api` tunnel flushes usage at most once a minute
+(one request, one row write per key). Self-hosted names never call
+`Accounts` for client traffic. Rows are cleaned by a daily alarm.
 
 ## Blocking an abusive name
 
@@ -377,12 +434,15 @@ Variables), which creates a new deployment the same way.
 - `<name>.quaxar.xyz`: `GET`/`POST` proxied, `OPTIONS` answered with CORS,
   others 405. Body over 1 MiB: 413. No node: 502 `this node is offline`.
   No answer in 30 s: 504. Over 100 req/s per name, 5 req/s per client IP
-  (IPv6: per /64) per name (anonymous), the token's tier limit, or 128
-  in-flight requests: 429
-  with `Retry-After`. Over 200 client
-  WebSockets per name: 429.
-- Apex, `www`, reserved, invalid and blocked names, and `a.b.quaxar.xyz`:
-  404, never proxied.
+  (IPv6: per /64) per name, or 128 in-flight requests: 429 with
+  `Retry-After` (fair use). Over 200 client WebSockets per name: 429. API
+  key headers are ignored.
+- `api.quaxar.xyz`: the hosted API. No key: 401 JSON. No operator node
+  connected: 503 `hosted_api_offline` JSON. Otherwise as a name above, with
+  the key's plan limits (requests/s per key, requests/day per account) and
+  the per-name totals; JSON error bodies.
+- Apex, `www`, reserved (other than `api`), invalid and blocked names, and
+  `a.b.quaxar.xyz`: 404, never proxied.
 - Only `content-type`, `accept`, `user-agent`, `origin` (plus
   `sec-websocket-protocol` on `ws_open`) reach the node. `client_ip` is
   `CF-Connecting-IP`.

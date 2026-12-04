@@ -1,5 +1,9 @@
-// dashboard.<base>: Google sign-in, linked nodes, API tokens, usage, plan,
-// link approval, admin. Server-rendered HTML, no inline script or style.
+// dashboard.<base>: Google sign-in, linked nodes (self-hosting, free), API
+// keys, usage and plans of the hosted API (api.<base>, paid tiers), link
+// approval, admin. Server-rendered HTML, no inline script or style.
+//
+// UI text says "API key"; the code, routes of the forms and the `qx_` format
+// keep the older name "token".
 //
 // Rules applied to every request:
 // - Responses carry DASHBOARD_HEADERS and `Cache-Control: no-store`.
@@ -42,10 +46,21 @@ import {
   type OidcConfig,
 } from "./oidc";
 import { isPublicKey, readBounded } from "./protocol";
+import { API_NAME } from "./names";
 import { REGISTRY_INSTANCE } from "./registry";
 import { COMPARED_ON, PRICE_POINTS, SOURCES, differences, formatRps, type OtherPlan } from "./compare";
 import { IP_RPS, MAX_CLIENT_WEBSOCKETS, MAX_PENDING_HTTP, NAME_RPS } from "./tunnel";
-import { TIERS, TIER_LIMITS, isTier, perMonth, utcDay, type Tier } from "./tiers";
+import {
+  LINKED_KEYS_PER_ACCOUNT,
+  MAX_CUSTOM_NAMES_OVERRIDE,
+  TIERS,
+  TIER_LIMITS,
+  customNamesLimit,
+  isTier,
+  perMonth,
+  utcDay,
+  type Tier,
+} from "./tiers";
 
 export const SESSION_COOKIE = "__Host-qx_session";
 const SESSION_MAX_AGE_S = 30 * 24 * 3600;
@@ -229,6 +244,115 @@ function confirmAction(
 const accounts = (env: Env) => env.ACCOUNTS.getByName(ACCOUNTS_INSTANCE);
 const registry = (env: Env) => env.REGISTRY.getByName(REGISTRY_INSTANCE);
 
+// ------------------------------------------------------------- the model
+//
+// Self-hosting is free: a node on your own machine, its public URL
+// <name>.<base>, custom names with sign-in. The hosted API (api.<base>) is
+// the only thing with API keys, tiers and prices.
+
+const EARLY_ACCESS =
+  "Early access: the hosted API opens once our first API node is online. Until then, run your own node for free.";
+
+/** True while an operator node serves api.<base> (Tunnel(API_NAME) online). */
+async function hostedApiLive(env: Env): Promise<boolean> {
+  try {
+    return (await env.TUNNEL.getByName(API_NAME).status()).online;
+  } catch {
+    return false;
+  }
+}
+
+function apiStatus(live: boolean): Html {
+  return live
+    ? html`<span class="status status-online">Live</span>`
+    : html`<span class="status status-pending">Not live yet</span>`;
+}
+
+function apiHost(env: Env): string {
+  return `api.${env.BASE_DOMAIN}`;
+}
+
+/** The fair-use limits of a self-hosted public URL, as a list. */
+function fairUseList(): Html {
+  return html`<ul class="fair-use">
+      <li><span class="fair-num">${formatNumber(NAME_RPS)}</span> requests a second per name</li>
+      <li><span class="fair-num">${formatNumber(MAX_CLIENT_WEBSOCKETS)}</span> open WebSockets per name</li>
+      <li><span class="fair-num">${formatNumber(MAX_PENDING_HTTP)}</span> requests in flight per name</li>
+      <li><span class="fair-num">${formatNumber(IP_RPS)}</span> requests a second per visitor IP per name</li>
+    </ul>`;
+}
+
+/** The label row of a self-host / hosted card. */
+function offerLabel(label: string, mark: Html): Html {
+  return html`<p class="offer-label"><span>${label}</span>${mark}</p>`;
+}
+
+const FREE_BADGE = raw('<span class="badge-free">Free forever</span>');
+
+interface NodeSummary {
+  keys: { pubkey: string; linkedAt: number }[];
+  rows: Html[];
+  online: number;
+  custom: number;
+  customLimit: number;
+}
+
+/** Linked nodes of the signed-in account with their names and live status. */
+async function loadNodes(c: Ctx): Promise<NodeSummary> {
+  const user = c.user!;
+  const keys = await accounts(c.env).linkedKeys(user.sub);
+  const names = await registry(c.env).namesForKeys(keys.map((k) => k.pubkey));
+  const byKey = new Map(names.map((n) => [n.key, n]));
+  const rows: Html[] = [];
+  let online = 0;
+  for (const k of keys) {
+    const n = byKey.get(k.pubkey);
+    let up = false;
+    if (n) {
+      try {
+        up = (await c.env.TUNNEL.getByName(n.name).status()).online;
+      } catch {
+        up = false;
+      }
+    }
+    if (up) online++;
+    const fp = fingerprint(k.pubkey);
+    rows.push(html`<tr>
+      <td data-label="Public URL">${n
+        ? html`<a class="host" href="https://${n.name}.${c.env.BASE_DOMAIN}">${n.name}<span class="host-base">.${c.env.BASE_DOMAIN}</span></a> <span class="tag">${n.custom ? "custom" : "random"}</span>`
+        : html`<span class="muted">No name yet</span>`}</td>
+      <td data-label="Key"><code class="fp">${fp}</code></td>
+      <td data-label="Status">${n
+        ? html`<span class="status ${up ? "status-online" : "status-offline"}">${up ? "online" : "offline"}</span>`
+        : html`<span class="status status-offline">no tunnel</span>`}</td>
+      <td data-label="Linked" class="time">${formatTime(k.linkedAt)}</td>
+      <td class="actions">${confirmAction(c, {
+        label: "Unlink",
+        subject: `node ${fp}`,
+        question: html`Unlink <code>${fp}</code>? The node is disconnected and loses its custom name.`,
+        action: "/nodes/unlink",
+        fields: html`<input type="hidden" name="key" value="${k.pubkey}">`,
+        submit: "Unlink node",
+      })}</td>
+    </tr>`);
+  }
+  return {
+    keys,
+    rows,
+    online,
+    custom: names.filter((n) => n.custom).length,
+    customLimit: customNamesLimit(user.customNamesLimit),
+  };
+}
+
+/** Hosted API requests of the account today (all keys). */
+async function usedToday(c: Ctx): Promise<number> {
+  const today = utcDay(Date.now());
+  return (await accounts(c.env).usage(c.user!.sub))
+    .filter((r) => r.day === today)
+    .reduce((a, r) => a + r.count, 0);
+}
+
 // ------------------------------------------------------------- entry
 
 export async function handleDashboard(request: Request, url: URL, env: Env): Promise<Response> {
@@ -291,12 +415,19 @@ export async function handleDashboard(request: Request, url: URL, env: Env): Pro
       return authCallback(c);
     case "/link":
       return linkPage(c);
-    case "/tokens":
+    case "/nodes":
+      return user ? nodesPage(c) : redirect("/");
+    case "/keys":
       return user ? tokensPage(c, null) : redirect("/");
     case "/usage":
       return user ? usagePage(c) : redirect("/");
-    case "/plan":
+    case "/pricing":
       return user ? planPage(c, null) : redirect("/");
+    // Old addresses of API keys and Pricing.
+    case "/tokens":
+      return redirect("/keys");
+    case "/plan":
+      return redirect("/pricing");
     case "/settings":
       return user ? settingsPage(c) : redirect("/");
     case "/settings/admin":
@@ -324,30 +455,62 @@ async function serveAsset(request: Request, file: string, env: Env): Promise<Res
 
 // ------------------------------------------------------------- sign in
 
-function signInPage(c: Ctx, next: string): Response {
+function signInPage(c: Ctx, next: string): Promise<Response> {
   const href = next ? `/auth/start?next=${next}` : "/auth/start";
   const base = c.env.BASE_DOMAIN;
-  return view(
-    c,
-    200,
-    "Sign in",
-    "/",
-    html`<section class="signin">
-      <div class="signin-copy">
-        <h1>Public URLs and API tokens for your quaxar node.</h1>
-        <p class="lede">Every quaxar node can get a public address like <code>my-node.${base}</code>.
-        Here you link your nodes to your account, claim custom names and create API tokens with higher limits.
-        Random names stay free without an account.</p>
-        <p class="signin-action">${googleButton(href)}</p>
-        <p class="fine">We only ask Google for your name, email address and profile picture.
-        See the <a href="/privacy">privacy notice</a>.</p>
+  return hostedApiLive(c.env).then((live) =>
+    view(
+      c,
+      200,
+      "Sign in",
+      "/",
+      html`<section class="signin">
+      <header class="page-head">
+        <h1>Run a node for free, or use ours.</h1>
+        <p class="lede">quaxar is open source. Your own node and its public URL cost nothing. The hosted API is for people who would rather not run a node.</p>
+      </header>
+      <div class="offers">
+        <section class="offer" aria-labelledby="offer-self">
+          ${offerLabel("Self-host", FREE_BADGE)}
+          <h2 class="offer-title" id="offer-self">Run your own node</h2>
+          <ul class="offer-list">
+            <li>quaxar on your own machine, with every method of the node.</li>
+            <li>A public URL like <code>my-node.${base}</code> through our relay. Random names need no account.</li>
+            <li>Custom names with Google sign-in, ${formatNumber(customNamesLimit(null))} per account, first come first served.</li>
+          </ul>
+          <pre><code>quaxar public-url start</code></pre>
+          <p class="offer-actions"><a class="action-link" href="https://quaxar.xyz/run">How to run a node</a></p>
+        </section>
+        <section class="offer" aria-labelledby="offer-hosted">
+          ${offerLabel("Hosted", apiStatus(live))}
+          <h2 class="offer-title" id="offer-hosted">Hosted API</h2>
+          <ul class="offer-list">
+            <li>JSON-RPC and WebSocket at <code>${apiHost(c.env)}</code>, run by us. No node needed.</li>
+            <li>A free API key with ${formatNumber(TIER_LIMITS.free.perDay)} requests a day.</li>
+            <li>Paid plans from $${TIER_LIMITS.standard.priceUsd} a month for more.</li>
+          </ul>
+          ${live ? "" : html`<p class="offer-note">${EARLY_ACCESS}</p>`}
+          <p class="offer-actions"><a class="action-link" href="https://quaxar.xyz/pricing">See plans</a></p>
+        </section>
       </div>
-      <ol class="steps" aria-label="How linking works">
-        <li><span class="step-num" aria-hidden="true">01</span><div><strong>Run the CLI</strong><p>On your node, run <code>quaxar public-url login</code>.</p></div></li>
-        <li><span class="step-num" aria-hidden="true">02</span><div><strong>Sign in</strong><p>Open the link it prints and sign in with Google.</p></div></li>
-        <li><span class="step-num" aria-hidden="true">03</span><div><strong>Approve</strong><p>Check the code and key fingerprint, then approve.</p></div></li>
-      </ol>
+      <section class="section signin-panel" aria-labelledby="signin-title">
+        ${sectionTitle("signin-title", 1, "Sign in")}
+        <div class="split">
+          <div>
+            <p class="split-copy">Sign in to claim custom names, link your nodes and create API keys for the hosted API. Random names need no account.</p>
+            <p class="signin-action">${googleButton(href)}</p>
+            <p class="fine">We only ask Google for your name, email address and profile picture.
+            See the <a href="/privacy">privacy notice</a>.</p>
+          </div>
+          <ol class="steps" aria-label="How linking a node works">
+            <li><span class="step-num" aria-hidden="true">01</span><div><strong>Run the CLI</strong><p>On your node, run <code>quaxar public-url login</code>.</p></div></li>
+            <li><span class="step-num" aria-hidden="true">02</span><div><strong>Sign in</strong><p>Open the link it prints and sign in with Google.</p></div></li>
+            <li><span class="step-num" aria-hidden="true">03</span><div><strong>Approve</strong><p>Check the code and key fingerprint, then approve.</p></div></li>
+          </ol>
+        </div>
+      </section>
     </section>`,
+    ),
   );
 }
 
@@ -423,10 +586,10 @@ async function handlePost(c: Ctx, path: string): Promise<Response> {
       return redirect("/", [clearCookie(SESSION_COOKIE)]);
 
     case "/tokens/create": {
-      if (user.suspended) return messagePage(c, 403, "Account suspended", "Suspended accounts cannot create tokens.");
+      if (user.suspended) return messagePage(c, 403, "Account suspended", "Suspended accounts cannot create API keys.");
       const name = (form.get("name") ?? "").trim();
       if (name.length < 1 || name.length > 64 || /[\u0000-\u001f\u007f]/.test(name)) {
-        return tokensPage(c, { error: "Give the token a name of 1 to 64 characters." });
+        return tokensPage(c, { error: "Give the key a name of 1 to 64 characters." });
       }
       const secret = newApiToken();
       const res = await accounts(c.env).createToken(user.sub, name, await sha256Hex(secret), secret.slice(0, 7));
@@ -437,7 +600,7 @@ async function handlePost(c: Ctx, path: string): Promise<Response> {
     case "/tokens/revoke": {
       const id = form.get("id") ?? "";
       if (UUID_RE.test(id)) await accounts(c.env).revokeToken(user.sub, id);
-      return redirect("/tokens");
+      return redirect("/keys");
     }
 
     case "/nodes/unlink": {
@@ -450,7 +613,7 @@ async function handlePost(c: Ctx, path: string): Promise<Response> {
       if (isPublicKey(key) && (await accounts(c.env).unlinkForUser(user.sub, key))) {
         await detachAndEvict(c.env, key);
       }
-      return redirect("/");
+      return redirect("/nodes");
     }
 
     case "/link/review": {
@@ -479,12 +642,12 @@ async function handlePost(c: Ctx, path: string): Promise<Response> {
           ? notice(
               "Node linked",
               html`The node with key fingerprint <code>${fingerprint(res.pubkey)}</code> is now linked to your account. The CLI will notice within a few seconds.`,
-              html`<a class="action-link" href="/">Back to the overview</a>`,
+              html`<a class="action-link" href="/nodes">Your nodes</a>`,
             )
           : notice(
               "Link denied",
               "The node was not linked. The CLI will report that the request was denied.",
-              html`<a class="action-link" href="/">Back to the overview</a>`,
+              html`<a class="action-link" href="/nodes">Your nodes</a>`,
             ),
         { kicker: "Link a node" },
       );
@@ -494,13 +657,13 @@ async function handlePost(c: Ctx, path: string): Promise<Response> {
       if (user.suspended) return messagePage(c, 403, "Account suspended", "Suspended accounts cannot request upgrades.");
       const tier = form.get("tier");
       const reason = (form.get("reason") ?? "").trim();
-      if (!isTier(tier) || tier === "free") return planPage(c, "Pick the Standard, Pro or Scale tier.");
+      if (!isTier(tier) || tier === "free") return planPage(c, "Pick the Standard, Pro or Scale plan.");
       if (reason.length < 1 || reason.length > REASON_MAX) {
         return planPage(c, `Describe what you need in 1 to ${REASON_MAX} characters.`);
       }
       const res = await accounts(c.env).requestUpgrade(user.sub, tier, reason);
       if (!res.ok) return planPage(c, res.message);
-      return redirect("/plan");
+      return redirect("/pricing");
     }
 
     case "/account/delete": {
@@ -519,7 +682,7 @@ async function handlePost(c: Ctx, path: string): Promise<Response> {
           kicker: "Account",
           body: notice(
             "Account deleted",
-            "Your account, sessions, API tokens, usage records and upgrade requests are gone, your nodes are unlinked and your custom names are free again.",
+            "Your account, sessions, API keys, usage records and upgrade requests are gone, your nodes are unlinked and your custom names are free again.",
             html`<a class="action-link" href="https://quaxar.xyz/">quaxar.xyz</a>`,
           ),
         }),
@@ -529,6 +692,7 @@ async function handlePost(c: Ctx, path: string): Promise<Response> {
 
     case "/admin/upgrade":
     case "/admin/suspend":
+    case "/admin/limits":
       return adminPost(c, path, form);
 
     default:
@@ -571,62 +735,70 @@ export async function setAccountSuspended(env: Env, sub: string, suspended: bool
 
 // ------------------------------------------------------------- pages
 
+function suspendedCallout(c: Ctx): Html | "" {
+  return c.user!.suspended
+    ? html`<p class="callout callout-danger" role="alert"><strong>This account is suspended.</strong> Its custom names are offline and its API keys are refused. Contact team@quaxar.xyz.</p>`
+    : "";
+}
+
 async function overview(c: Ctx): Promise<Response> {
   const user = c.user!;
-  const keys = await accounts(c.env).linkedKeys(user.sub);
-  const names = await registry(c.env).namesForKeys(keys.map((k) => k.pubkey));
-  const byKey = new Map(names.map((n) => [n.key, n]));
-  const rows: Html[] = [];
-  let onlineCount = 0;
-  for (const k of keys) {
-    const n = byKey.get(k.pubkey);
-    let online = false;
-    if (n) {
-      try {
-        online = (await c.env.TUNNEL.getByName(n.name).status()).online;
-      } catch {
-        online = false;
-      }
-    }
-    if (online) onlineCount++;
-    const fp = fingerprint(k.pubkey);
-    rows.push(html`<tr>
-      <td data-label="Public URL">${n
-        ? html`<a class="host" href="https://${n.name}.${c.env.BASE_DOMAIN}">${n.name}<span class="host-base">.${c.env.BASE_DOMAIN}</span></a> <span class="tag">${n.custom ? "custom" : "random"}</span>`
-        : html`<span class="muted">No name yet</span>`}</td>
-      <td data-label="Key"><code class="fp">${fp}</code></td>
-      <td data-label="Status">${n
-        ? html`<span class="status ${online ? "status-online" : "status-offline"}">${online ? "online" : "offline"}</span>`
-        : html`<span class="status status-offline">no tunnel</span>`}</td>
-      <td data-label="Linked" class="time">${formatTime(k.linkedAt)}</td>
-      <td class="actions">${confirmAction(c, {
-        label: "Unlink",
-        subject: `node ${fp}`,
-        question: html`Unlink <code>${fp}</code>? The node is disconnected and loses its custom name.`,
-        action: "/nodes/unlink",
-        fields: html`<input type="hidden" name="key" value="${k.pubkey}">`,
-        submit: "Unlink node",
-      })}</td>
-    </tr>`);
-  }
-  const custom = names.filter((n) => n.custom).length;
+  const nodes = await loadNodes(c);
+  const live = await hostedApiLive(c.env);
+  const keys = (await accounts(c.env).listTokens(user.sub)).filter((t) => t.revokedAt === null).length;
+  const today = await usedToday(c);
   const limits = TIER_LIMITS[user.tier];
   return view(
     c,
     200,
     "Overview",
     "/",
-    html`${user.suspended ? html`<p class="callout callout-danger" role="alert"><strong>This account is suspended.</strong> Its custom names are offline and its API tokens are refused. Contact team@quaxar.xyz.</p>` : ""}
+    html`${suspendedCallout(c)}
     ${pageHead(html`Hello, ${user.name || user.email}`)}
-    <dl class="ledger">
-      <div><dt>Plan</dt><dd>${limits.label}</dd></div>
-      <div><dt>Linked nodes</dt><dd>${keys.length}<span class="of"> / ${limits.maxLinkedKeys}</span></dd></div>
-      <div><dt>Online now</dt><dd>${onlineCount}</dd></div>
-      <div><dt>Custom names</dt><dd>${custom}<span class="of"> / ${limits.maxCustomNames}</span></dd></div>
+    <div class="offers">
+      <section class="offer" aria-labelledby="ov-nodes">
+        ${offerLabel("Self-host", FREE_BADGE)}
+        <h2 class="offer-title" id="ov-nodes">Your nodes</h2>
+        <dl class="offer-facts">
+          <div><dt>Linked nodes</dt><dd>${nodes.keys.length}<span class="of"> / ${LINKED_KEYS_PER_ACCOUNT}</span></dd></div>
+          <div><dt>Online now</dt><dd>${nodes.online}</dd></div>
+          <div><dt>Custom names</dt><dd>${nodes.custom}<span class="of"> / ${nodes.customLimit}</span></dd></div>
+        </dl>
+        <p class="offer-note">Public URLs of your own nodes are free. No plan, no API key, only fair-use limits.</p>
+        <p class="offer-actions"><a class="action-link" href="/nodes">Your nodes</a></p>
+      </section>
+      <section class="offer" aria-labelledby="ov-api">
+        ${offerLabel("Hosted API", apiStatus(live))}
+        <h2 class="offer-title" id="ov-api">${apiHost(c.env)}</h2>
+        <dl class="offer-facts">
+          <div><dt>Plan</dt><dd>${limits.label}</dd></div>
+          <div><dt>Today</dt><dd>${formatNumber(today)}<span class="of"> / ${formatNumber(limits.perDay)}</span></dd></div>
+          <div><dt>API keys</dt><dd>${keys}<span class="of"> / ${limits.maxTokens}</span></dd></div>
+        </dl>
+        <p class="offer-note">${live ? "Send one of your API keys with every request. Usage counts towards your plan." : EARLY_ACCESS}</p>
+        <p class="offer-actions"><a class="action-link" href="/keys">API keys</a><a class="action-link" href="/pricing">Plans</a></p>
+      </section>
+    </div>`,
+  );
+}
+
+async function nodesPage(c: Ctx): Promise<Response> {
+  const nodes = await loadNodes(c);
+  return view(
+    c,
+    200,
+    "Nodes",
+    "/nodes",
+    html`${suspendedCallout(c)}
+    ${pageHead(html`Nodes ${FREE_BADGE}`, html`Your linked nodes and their public URLs. Self-hosting is free: there is no plan and no API key for <code>&lt;name&gt;.${c.env.BASE_DOMAIN}</code>.`)}
+    <dl class="ledger ledger-3">
+      <div><dt>Linked nodes</dt><dd>${nodes.keys.length}<span class="of"> / ${LINKED_KEYS_PER_ACCOUNT}</span></dd></div>
+      <div><dt>Online now</dt><dd>${nodes.online}</dd></div>
+      <div><dt>Custom names</dt><dd>${nodes.custom}<span class="of"> / ${nodes.customLimit}</span></dd></div>
     </dl>
     <section class="section" aria-labelledby="nodes-title">
       ${sectionTitle("nodes-title", 1, "Linked nodes")}
-      ${keys.length === 0
+      ${nodes.keys.length === 0
         ? html`<div class="empty">
             <p>No nodes yet. On your node, run</p>
             <pre><code>quaxar public-url login</code></pre>
@@ -634,8 +806,28 @@ async function overview(c: Ctx): Promise<Response> {
         : html`<div class="table-wrap"><table class="data-table stack">
           <caption class="sr-only">Linked nodes</caption>
           <thead><tr><th scope="col">Public URL</th><th scope="col">Key</th><th scope="col">Status</th><th scope="col">Linked</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
-          <tbody>${rows}</tbody></table></div>
-          <p class="fine">To link another node, run <code>quaxar public-url login</code> on it.</p>`}
+          <tbody>${nodes.rows}</tbody></table></div>`}
+      <p class="fine">Custom names are free: ${nodes.customLimit} per account and ${LINKED_KEYS_PER_ACCOUNT} linked nodes. For more, write to <a href="mailto:team@quaxar.xyz">team@quaxar.xyz</a>.</p>
+    </section>
+    <section class="section" aria-labelledby="link-title">
+      ${sectionTitle("link-title", 2, "Link another node")}
+      <div class="split">
+        <p class="split-copy">On the node, run this and open the link it prints. Linking lets the node take a custom name.</p>
+        <pre><code>quaxar public-url login</code></pre>
+      </div>
+    </section>
+    <section class="section" aria-labelledby="run-title">
+      ${sectionTitle("run-title", 3, "Run a node")}
+      <div class="split">
+        <div>
+          <p class="split-copy">Start the public URL on any running quaxar node. A random name needs no account.</p>
+          <p class="offer-actions"><a class="action-link" href="https://quaxar.xyz/run">How to run a node</a></p>
+        </div>
+        <pre><code>quaxar public-url start</code></pre>
+      </div>
+      <h3 class="subhead">Fair use, per public URL</h3>
+      ${fairUseList()}
+      <p class="fine">These limits keep the shared relay fast for everyone. Above them the relay answers 429 for a moment. Nothing is billed.</p>
     </section>`,
   );
 }
@@ -650,60 +842,62 @@ async function tokensPage(
   const created =
     notice && "secret" in notice
       ? html`<section class="callout callout-accent secret-panel" aria-labelledby="secret-title">
-          <h2 id="secret-title">Token “${notice.name}” created</h2>
+          <h2 id="secret-title">API key “${notice.name}” created</h2>
           <p><strong>Copy it now. You will not see it again:</strong> we keep only a hash.</p>
           <div class="secret-row">
             <code id="new-token" class="secret">${notice.secret}</code>
             <button type="button" class="btn-secondary" data-copy="new-token" data-copied="copy-status">Copy</button>
           </div>
           <p id="copy-status" class="copy-status" role="status" aria-live="polite"></p>
-          <p class="fine">Send it as <code>x-quaxar-token: &lt;token&gt;</code> or <code>Authorization: Bearer &lt;token&gt;</code>.</p>
+          <p class="fine">Send it to <code>https://${apiHost(c.env)}</code> as <code>x-quaxar-token: &lt;key&gt;</code> or <code>Authorization: Bearer &lt;key&gt;</code>.</p>
         </section>`
       : "";
   const error = notice && "error" in notice ? html`<p class="callout callout-danger" role="alert">${notice.error}</p>` : "";
+  const live = await hostedApiLive(c.env);
   return view(
     c,
     notice && "error" in notice ? 400 : 200,
-    "API tokens",
-    "/tokens",
+    "API keys",
+    "/keys",
     html`${pageHead(
-      "API tokens",
-      html`Tokens raise your limits on any <code>&lt;name&gt;.${c.env.BASE_DOMAIN}</code> URL. The relay reads the header and never forwards it to the node.`,
+      "API keys",
+      html`For the hosted API at <code>${apiHost(c.env)}</code> only. Your own node's public URL needs no key. The relay reads the key and never forwards it to the node.`,
     )}
+    ${live ? "" : html`<p class="callout callout-warning" role="note">${apiStatus(false)} ${EARLY_ACCESS} Keys you create now will work from the first day.</p>`}
     ${created}${error}
     <section class="section" aria-labelledby="create-title">
-      ${sectionTitle("create-title", 1, "Create a token")}
+      ${sectionTitle("create-title", 1, "Create a key")}
       <form method="post" action="/tokens/create" class="form-line">${csrfField(c)}
         <div class="field field-grow">
           <label for="token-name">Name</label>
           <input id="token-name" name="name" type="text" maxlength="64" autocomplete="off" required placeholder="e.g. my explorer">
         </div>
-        <button type="submit" class="btn">Create token</button>
+        <button type="submit" class="btn">Create key</button>
       </form>
-      <p class="fine">${active} of ${max} active tokens on the ${TIER_LIMITS[c.user!.tier].label} plan.</p>
+      <p class="fine">${active} of ${max} active keys on the hosted API ${TIER_LIMITS[c.user!.tier].label} plan.</p>
     </section>
     <section class="section" aria-labelledby="list-title">
-      ${sectionTitle("list-title", 2, "Your tokens")}
+      ${sectionTitle("list-title", 2, "Your keys")}
       ${tokens.length === 0
-        ? html`<p class="muted">No tokens yet.</p>`
+        ? html`<p class="muted">No API keys yet.</p>`
         : html`<div class="table-wrap"><table class="data-table stack">
-        <caption class="sr-only">Your API tokens</caption>
-        <thead><tr><th scope="col">Name</th><th scope="col">Token</th><th scope="col">Created</th><th scope="col">Last used</th><th scope="col" class="actions">Status</th></tr></thead>
+        <caption class="sr-only">Your API keys</caption>
+        <thead><tr><th scope="col">Name</th><th scope="col">Key</th><th scope="col">Created</th><th scope="col">Last used</th><th scope="col" class="actions">Status</th></tr></thead>
         <tbody>${tokens.map(
           (t) => html`<tr${t.revokedAt !== null ? raw(' class="is-revoked"') : ""}>
             <td data-label="Name" class="strong">${t.name}</td>
-            <td data-label="Token"><code class="fp">${t.prefix}…</code></td>
+            <td data-label="Key"><code class="fp">${t.prefix}…</code></td>
             <td data-label="Created" class="time">${formatTime(t.createdAt)}</td>
             <td data-label="Last used" class="time">${formatTime(t.lastUsed)}</td>
             <td data-label="Status" class="actions">${t.revokedAt !== null
               ? html`<span class="status status-offline">revoked</span>`
               : confirmAction(c, {
                   label: "Revoke",
-                  subject: `token ${t.name}`,
+                  subject: `key ${t.name}`,
                   question: html`Revoke “${t.name}”? Requests with it are refused at once.`,
                   action: "/tokens/revoke",
                   fields: html`<input type="hidden" name="id" value="${t.id}">`,
-                  submit: "Revoke token",
+                  submit: "Revoke key",
                 })}</td>
           </tr>`,
         )}</tbody></table></div>`}
@@ -750,7 +944,7 @@ async function usagePage(c: Ctx): Promise<Response> {
         )}</ol>
       </div>
       <div class="chart-axis" aria-hidden="true"><span>${days[0]}</span><span>${today}</span></div>
-      <figcaption>Requests per UTC day, all tokens together. ${formatNumber(sum)} in the last 30 days${peakDay ? `, peak ${formatNumber(max)} on ${peakDay}` : ""}.</figcaption>
+      <figcaption>Hosted API requests per UTC day, all keys together. ${formatNumber(sum)} in the last 30 days${peakDay ? `, peak ${formatNumber(max)} on ${peakDay}` : ""}.</figcaption>
     </figure>`;
 
   return view(
@@ -759,8 +953,8 @@ async function usagePage(c: Ctx): Promise<Response> {
     "Usage",
     "/usage",
     html`${pageHead(
-      "Requests per day",
-      "Last 30 days, per token, UTC days. Counts are flushed about once a minute, so today's numbers can lag a little.",
+      "Hosted API usage",
+      html`Requests to <code>${apiHost(c.env)}</code> with your API keys over the last 30 UTC days. Counts are flushed about once a minute, so today's numbers can lag a little.`,
     )}
     <dl class="ledger ledger-3">
       <div><dt>Today</dt><dd>${formatNumber(todayCount)}</dd></div>
@@ -768,15 +962,18 @@ async function usagePage(c: Ctx): Promise<Response> {
       <div><dt>Last 30 days</dt><dd>${formatNumber(sum)}</dd></div>
     </dl>
     ${rows.length === 0
-      ? html`<section class="section"><p class="muted">No token requests yet.</p></section>`
+      ? html`<section class="section"><div class="empty">
+          <p>No hosted API requests yet.</p>
+          <p>Traffic to your own node's public URL is not metered and never shows up here: it is free, with fair-use limits only.</p>
+        </div></section>`
       : html`<section class="section" aria-labelledby="chart-title">
       ${sectionTitle("chart-title", 1, "Daily total")}
       ${chart}
     </section>
     <section class="section" aria-labelledby="table-title">
-      ${sectionTitle("table-title", 2, "Per token")}
+      ${sectionTitle("table-title", 2, "Per key")}
       <div class="table-wrap"><table class="data-table numeric stack">
-        <caption class="sr-only">Requests per day and token</caption>
+        <caption class="sr-only">Requests per day and API key</caption>
         <thead><tr><th scope="col">Day</th>${tokenIds.map((id) => html`<th scope="col" class="num"><span class="col-name">${tokenNames.get(id)}</span></th>`)}${tokenIds.length > 1 ? html`<th scope="col" class="num">Total</th>` : ""}</tr></thead>
         <tbody>${usedDays.map(
           (d) => html`<tr${d === today ? raw(' class="today"') : ""}><th scope="row" class="day" data-label="Day">${d}${d === today ? html` <span class="tag">today</span>` : ""}</th>${tokenIds.map(
@@ -791,13 +988,12 @@ function tierRow(t: Tier, currentTier: Tier): Html {
   const l = TIER_LIMITS[t];
   const isCurrent = t === currentTier;
   return html`<tr${isCurrent ? raw(' class="is-current" aria-current="true"') : ""}>
-      <th scope="row" data-label="Tier"><span class="tier-label"><span class="tier-name">${l.label}</span>${isCurrent ? html`<span class="pill">Current</span>` : ""}</span></th>
+      <th scope="row" data-label="Plan"><span class="tier-label"><span class="tier-name">${l.label}</span>${isCurrent ? html`<span class="pill">Current</span>` : ""}</span></th>
       <td data-label="Price / month" class="num">${l.priceUsd === 0 ? "$0" : `$${l.priceUsd}`}</td>
       <td data-label="Requests / day" class="num">${formatNumber(l.perDay)}</td>
       <td data-label="≈ per month" class="num">${formatNumber(perMonth(t))}</td>
-      <td data-label="Requests/s per token" class="num">${formatNumber(l.rps)}</td>
-      <td data-label="API tokens" class="num">${formatNumber(l.maxTokens)}</td>
-      <td data-label="Custom names" class="num">${formatNumber(l.maxCustomNames)}</td>
+      <td data-label="Requests/s per key" class="num">${formatNumber(l.rps)}</td>
+      <td data-label="API keys" class="num">${formatNumber(l.maxTokens)}</td>
     </tr>`;
 }
 
@@ -825,12 +1021,12 @@ function comparison(): Html {
           <thead><tr><th scope="col">Plan</th><th scope="col" class="num">Price / month</th><th scope="col" class="num">Requests / month</th><th scope="col" class="num">Requests/s</th></tr></thead>
           <tbody>
             ${compareRow(
-              html`quaxar ${l.label}`,
+              html`quaxar hosted ${l.label}`,
               price,
               perMonth(p.tier),
               `${formatNumber(l.perDay)} per day${l.priceUsd === 0 ? ", every month" : ""}`,
               l.rps,
-              "per token",
+              "per key",
               true,
             )}
             ${otherRow(p.quicknode)}
@@ -842,12 +1038,43 @@ function comparison(): Html {
         )}</ul>
       </div>`;
     })}
-    <p class="fine footnote">quaxar URLs serve community-run quaxar nodes through the relay, and this comparison covers request volume and rate only.
+    <p class="fine footnote">This compares the hosted API at <code>api.quaxar.xyz</code>, served by quaxar-operated nodes, by request volume and rate only.
     The feature sets differ: Quicknode and Bithomp run their own infrastructure, offer archive data and support with response times or SLAs, and Bithomp adds its own indexed APIs.
-    quaxar public URLs have no SLA. Quicknode: monthly prices, every XRP Ledger method counted at 40 API credits. Bithomp: mainnet API plans, prices in euros, the free plan is for non-commercial use.</p>
+    The quaxar hosted API has no SLA and is not live yet. Running your own node is free and is not part of this comparison. Quicknode: monthly prices, every XRP Ledger method counted at 40 API credits. Bithomp: mainnet API plans, prices in euros, the free plan is for non-commercial use.</p>
     <p class="fine">Sources, checked ${COMPARED_ON}: ${SOURCES.map(
       (s, i) => html`${i > 0 ? ", " : ""}<a href="${s.url}">${s.label}</a>`,
     )}.</p>`;
+}
+
+/** Questions and answers of the pricing page (the same answers as quaxar.xyz/pricing). */
+function faq(env: Env, live: boolean): Html {
+  const base = env.BASE_DOMAIN;
+  const items: [string, Html][] = [
+    [
+      `Do I pay for my <name>.${base} URL?`,
+      html`No. The public URL of a node you run is free, with a random or a custom name. There are no plans or prices for it.`,
+    ],
+    [
+      "Do I need an API key for my own node's URL?",
+      html`No. API keys are not used on <code>&lt;name&gt;.${base}</code>. If a request carries one, the relay ignores it and never forwards it to your node.`,
+    ],
+    [
+      "What happens if I go over fair use on my URL?",
+      html`The relay answers 429 Too Many Requests for a moment, then lets requests through again. Nothing is billed.`,
+    ],
+    ["When do I need an API key?", html`Only for the hosted API at <code>${apiHost(env)}</code>. Requests there without a key get 401.`],
+    [
+      "Is the hosted API live?",
+      live
+        ? html`Yes, it is live now. It has no SLA.`
+        : html`Not yet. It opens once our first API node is online. Keys you create now will work from the first day.`,
+    ],
+    [
+      "Can I run my own node instead?",
+      html`Yes, and it is free. See <a href="https://quaxar.xyz/run">how to run a node</a>, then run <code>quaxar public-url start</code>.`,
+    ],
+  ];
+  return html`<dl class="faq">${items.map(([q, a]) => html`<div><dt>${q}</dt><dd>${a}</dd></div>`)}</dl>`;
 }
 
 async function planPage(c: Ctx, error: string | null): Promise<Response> {
@@ -855,57 +1082,64 @@ async function planPage(c: Ctx, error: string | null): Promise<Response> {
   const requests = await accounts(c.env).myUpgrades(user.sub);
   const pending = requests.some((r) => r.status === "pending");
   const choices = TIERS.filter((t) => t !== "free" && t !== user.tier);
+  const live = await hostedApiLive(c.env);
+  const base = c.env.BASE_DOMAIN;
   return view(
     c,
     error ? 400 : 200,
-    "Plan",
-    "/plan",
+    "Pricing",
+    "/pricing",
     html`${error ? html`<p class="callout callout-danger" role="alert">${error}</p>` : ""}
     ${pageHead(
-      html`Your plan: ${TIER_LIMITS[user.tier].label}`,
-      html`Paid tiers are granted by an administrator on request. Payment is arranged by email after approval, from <a href="mailto:team@quaxar.xyz">team@quaxar.xyz</a>. There is no automatic billing.`,
+      "Pricing",
+      html`Self-hosting is free. These plans are for the hosted API at <code>${apiHost(c.env)}</code>.`,
     )}
+    <section class="free-row" aria-labelledby="free-title">
+      <div class="free-head">
+        ${offerLabel("Self-host", FREE_BADGE)}
+        <h2 class="offer-title" id="free-title">Your own node</h2>
+        <p class="free-price">$0<span class="of">, always</span></p>
+      </div>
+      <ul class="offer-list">
+        <li>The open-source quaxar node on your machine.</li>
+        <li>A public URL <code>&lt;name&gt;.${base}</code>, no account needed.</li>
+        <li>Custom names with sign-in: ${formatNumber(customNamesLimit(user.customNamesLimit))} per account, ${LINKED_KEYS_PER_ACCOUNT} linked nodes. More on request, also free.</li>
+      </ul>
+      <div class="free-limits">
+        <p class="subhead">Fair use, per public URL</p>
+        ${fairUseList()}
+      </div>
+    </section>
     <section class="section" aria-labelledby="tiers-title">
-      ${sectionTitle("tiers-title", 1, "Tiers")}
+      ${sectionTitle("tiers-title", 1, "Hosted API plans")}
+      <p class="callout ${live ? "callout-accent" : "callout-warning"}" role="note">${apiStatus(live)} ${live ? `The hosted API at ${apiHost(c.env)} is live.` : EARLY_ACCESS}</p>
       <div class="table-wrap"><table class="data-table tier-table stack">
-        <caption class="sr-only">Tiers and their limits</caption>
-        <thead><tr><th scope="col">Tier</th><th scope="col" class="num">Price / month</th><th scope="col" class="num">Requests / day</th><th scope="col" class="num">≈ per month</th><th scope="col" class="num">Requests/s per token</th><th scope="col" class="num">API tokens</th><th scope="col" class="num">Custom names</th></tr></thead>
+        <caption class="sr-only">Hosted API plans and their limits</caption>
+        <thead><tr><th scope="col">Plan</th><th scope="col" class="num">Price / month</th><th scope="col" class="num">Requests / day</th><th scope="col" class="num">≈ per month</th><th scope="col" class="num">Requests/s per key</th><th scope="col" class="num">API keys</th></tr></thead>
         <tbody>
-          <tr>
-            <th scope="row" data-label="Tier"><span class="tier-name">No token</span></th>
-            <td data-label="Price / month" class="num">$0</td>
-            <td data-label="Requests / day" class="num">no quota</td>
-            <td data-label="≈ per month" class="num">—</td>
-            <td data-label="Requests/s per token" class="num">${IP_RPS} per IP per name</td>
-            <td data-label="API tokens" class="num">—</td>
-            <td data-label="Custom names" class="num">—</td>
-          </tr>
           ${TIERS.map((t) => tierRow(t, user.tier))}
           <tr>
-            <th scope="row" data-label="Tier"><span class="tier-name">Enterprise</span></th>
+            <th scope="row" data-label="Plan"><span class="tier-name">Enterprise</span></th>
             <td data-label="Price / month" class="num">custom</td>
             <td data-label="Requests / day" class="num">custom</td>
             <td data-label="≈ per month" class="num">custom</td>
-            <td data-label="Requests/s per token" class="num">custom</td>
-            <td data-label="API tokens" class="num">custom</td>
-            <td data-label="Custom names" class="num">custom</td>
+            <td data-label="Requests/s per key" class="num">custom</td>
+            <td data-label="API keys" class="num">custom</td>
           </tr>
         </tbody></table></div>
-      <p class="fine">The daily quota counts every token of the account on every name; it resets at 00:00 UTC. Linked nodes per account: ${TIERS.map(
-        (t, i) => `${i > 0 ? ", " : ""}${TIER_LIMITS[t].label} ${formatNumber(TIER_LIMITS[t].maxLinkedKeys)}`,
-      )}. Each name also has a total limit for all its traffic: ${formatNumber(NAME_RPS)} requests/s, ${formatNumber(MAX_CLIENT_WEBSOCKETS)} client WebSockets and ${formatNumber(MAX_PENDING_HTTP)} requests in flight. Enterprise: write to <a href="mailto:team@quaxar.xyz">team@quaxar.xyz</a>.</p>
-      <p>Limits are sized to what one quaxar node serves without affecting consensus: about 500 heavy or 2,200 light read requests a second on 4 cores, of which public URLs may use at most ${formatNumber(NAME_RPS)} a second per name.</p>
+      <p class="fine">Every request to ${apiHost(c.env)} needs an API key; the Free plan only needs sign-in. The daily quota counts every key of the account and resets at 00:00 UTC. Over a limit, requests get 429 until it resets; nothing is billed automatically. Enterprise: write to <a href="mailto:team@quaxar.xyz">team@quaxar.xyz</a>.</p>
+      <p>Limits are sized to what one quaxar node serves without affecting consensus: about 500 heavy or 2,200 light read requests a second on 4 cores, of which one name may use at most ${formatNumber(NAME_RPS)} a second.</p>
     </section>
     <section class="section" aria-labelledby="upgrade-title">
-      ${sectionTitle("upgrade-title", 2, "Request an upgrade")}
+      ${sectionTitle("upgrade-title", 2, "Request a paid plan")}
       ${pending
         ? html`<p class="callout">You have a pending request. We will look at it soon and write to you at ${email(user.email)}.</p>`
         : choices.length === 0
-          ? html`<p class="callout">You are on the largest tier. For more, write to <a href="mailto:team@quaxar.xyz">team@quaxar.xyz</a>.</p>`
-          : html`<p class="section-lede">An administrator reviews each request. Payment is arranged by email after approval: we write to ${email(user.email)} from team@quaxar.xyz.</p>
+          ? html`<p class="callout">You are on the largest plan. For more, write to <a href="mailto:team@quaxar.xyz">team@quaxar.xyz</a>.</p>`
+          : html`<p class="section-lede">An administrator reviews each request. Payment is arranged by email after approval: we write to ${email(user.email)} from team@quaxar.xyz. There is no automatic billing.</p>
         <form method="post" action="/plan/upgrade" class="form-stack">${csrfField(c)}
           <div class="field">
-            <label for="tier">Tier</label>
+            <label for="tier">Plan</label>
             <select id="tier" name="tier" required>
               ${choices.map((t) => html`<option value="${t}">${TIER_LIMITS[t].label} ($${TIER_LIMITS[t].priceUsd} a month)</option>`)}
             </select>
@@ -926,6 +1160,10 @@ async function planPage(c: Ctx, error: string | null): Promise<Response> {
     <section class="section" aria-labelledby="compare-title">
       ${sectionTitle("compare-title", 3, "How this compares")}
       ${comparison()}
+    </section>
+    <section class="section" aria-labelledby="faq-title">
+      ${sectionTitle("faq-title", 4, "Questions")}
+      ${faq(c.env, live)}
     </section>`,
   );
 }
@@ -936,7 +1174,7 @@ function adminSection(c: Ctx): Html | "" {
   return html`<section class="section" aria-labelledby="admin-title">
       ${sectionTitle("admin-title", 4, "Admin")}
       <div class="split">
-        <p class="split-copy">Upgrade requests and accounts. Shown because your verified email is an admin email.</p>
+        <p class="split-copy">Hosted API plan requests, accounts and custom-name limits. Shown because your verified email is an admin email.</p>
         <a class="btn-secondary" href="/settings/admin">Open admin</a>
       </div>
     </section>`;
@@ -968,13 +1206,13 @@ function settingsPage(c: Ctx): Response {
         <div><dt>Email</dt><dd>${email(user.email)} <span class="muted">(${user.emailVerified ? "verified by Google" : "not verified by Google"})</span></dd></div>
         <div><dt>Signed in with</dt><dd><span class="provider"><img src="/assets/google-g.svg" alt="" width="16" height="16">Google</span></dd></div>
         <div><dt>Account created</dt><dd><time datetime="${formatDate(user.createdAt)}">${formatDate(user.createdAt)}</time></dd></div>
-        <div><dt>Plan</dt><dd>${TIER_LIMITS[user.tier].label} <a class="action-link" href="/plan">See plans</a></dd></div>
+        <div><dt>Hosted API plan</dt><dd>${TIER_LIMITS[user.tier].label} <a class="action-link" href="/pricing">See plans</a></dd></div>
       </dl>
     </section>
     <section class="section" aria-labelledby="session-title">
       ${sectionTitle("session-title", 2, "Sign out")}
       <div class="split">
-        <p class="split-copy">Ends this session in this browser. Your nodes, tokens and names stay as they are.</p>
+        <p class="split-copy">Ends this session in this browser. Your nodes, API keys and names stay as they are.</p>
         <form method="post" action="/auth/logout" class="form-line">${csrfField(c)}
           <button type="submit" class="btn-secondary">Sign out</button>
         </form>
@@ -983,7 +1221,7 @@ function settingsPage(c: Ctx): Response {
     <section class="section" aria-labelledby="delete-title">
       ${sectionTitle("delete-title", 3, "Delete account")}
       <div class="split">
-        <p class="split-copy">Deletes your account, sessions, API tokens and usage, unlinks your nodes and frees your custom names. This cannot be undone.</p>
+        <p class="split-copy">Deletes your account, sessions, API keys and usage, unlinks your nodes and frees your custom names. This cannot be undone.</p>
         <form method="post" action="/account/delete" class="form-line">${csrfField(c)}
           <div class="field">
             <label for="confirm">Type <strong>delete</strong> to confirm</label>
@@ -1106,14 +1344,14 @@ async function adminPage(c: Ctx): Promise<Response> {
     200,
     "Admin",
     "/settings",
-    html`    ${pageHead("Admin", "Upgrade requests and accounts. Only accounts in ADMIN_EMAILS with a verified email see this page.")}
+    html`    ${pageHead("Admin", "Hosted API plan requests, accounts and custom-name limits. Only accounts in ADMIN_EMAILS with a verified email see this page.")}
     <dl class="ledger ledger-3">
       <div><dt>Pending requests</dt><dd>${pending.length}</dd></div>
       <div><dt>Accounts</dt><dd>${users.length}</dd></div>
       <div><dt>Suspended</dt><dd>${users.filter((u) => u.suspended).length}</dd></div>
     </dl>
     <section class="section" aria-labelledby="pending-title">
-      ${sectionTitle("pending-title", 1, "Pending upgrade requests")}
+      ${sectionTitle("pending-title", 1, "Pending plan requests")}
       ${pending.length === 0
         ? html`<p class="muted">None.</p>`
         : html`<ul class="record-list">${pending.map(
@@ -1140,9 +1378,14 @@ async function adminPage(c: Ctx): Promise<Response> {
       ${sectionTitle("accounts-title", 2, "Accounts")}
       <div class="table-wrap"><table class="data-table stack">
         <caption class="sr-only">Accounts</caption>
-        <thead><tr><th scope="col">Email</th><th scope="col">Name</th><th scope="col">Tier</th><th scope="col" class="num">Nodes</th><th scope="col">Created</th><th scope="col" class="actions">State</th></tr></thead>
+        <thead><tr><th scope="col">Email</th><th scope="col">Name</th><th scope="col">API plan</th><th scope="col" class="num">Nodes</th><th scope="col">Custom names</th><th scope="col">Created</th><th scope="col" class="actions">State</th></tr></thead>
         <tbody>${users.map(
-          (u) => html`<tr${u.suspended ? raw(' class="is-suspended"') : ""}><td data-label="Email" class="strong">${u.email}</td><td data-label="Name">${u.name}</td><td data-label="Tier">${TIER_LIMITS[u.tier].label}</td><td data-label="Nodes" class="num">${u.keys}</td><td data-label="Created" class="time">${formatTime(u.createdAt)}</td>
+          (u) => html`<tr${u.suspended ? raw(' class="is-suspended"') : ""}><td data-label="Email" class="strong">${u.email}</td><td data-label="Name">${u.name}</td><td data-label="API plan">${TIER_LIMITS[u.tier].label}</td><td data-label="Nodes" class="num">${u.keys}</td>
+            <td data-label="Custom names"><form method="post" action="/admin/limits" class="limit-form">${csrfField(c)}<input type="hidden" name="sub" value="${u.sub}">
+              <label class="sr-only" for="limit-${u.sub}">Custom-name limit of ${u.email}</label>
+              <input id="limit-${u.sub}" name="limit" type="number" inputmode="numeric" min="0" max="${MAX_CUSTOM_NAMES_OVERRIDE}" placeholder="${customNamesLimit(null)}" value="${u.customNamesLimit ?? ""}" aria-describedby="limit-hint">
+              <button type="submit" class="btn-secondary btn-small">Save</button></form></td>
+            <td data-label="Created" class="time">${formatTime(u.createdAt)}</td>
             <td data-label="State" class="actions">${u.suspended ? html`<span class="status status-denied">suspended</span> ` : ""}${confirmAction(c, {
               label: u.suspended ? "Unsuspend" : "Suspend",
               subject: u.email,
@@ -1155,6 +1398,7 @@ async function adminPage(c: Ctx): Promise<Response> {
               danger: !u.suspended,
             })}</td></tr>`,
         )}</tbody></table></div>
+      <p class="fine" id="limit-hint">Custom names per account: empty means the default of ${customNamesLimit(null)}; at most ${MAX_CUSTOM_NAMES_OVERRIDE}. Linked nodes stay at ${LINKED_KEYS_PER_ACCOUNT} for every account.</p>
     </section>`,
   );
 }
@@ -1168,6 +1412,18 @@ async function adminPost(c: Ctx, path: string, form: URLSearchParams): Promise<R
       return messagePage(c, 400, "Bad request", "Unknown request or decision.", "/settings/admin");
     }
     await accounts(c.env).decideUpgrade(id, decision === "approve", c.user!.sub);
+    return redirect("/settings/admin");
+  }
+  if (path === "/admin/limits") {
+    const sub = form.get("sub") ?? "";
+    const raw = (form.get("limit") ?? "").trim();
+    const limit = raw === "" ? null : /^\d{1,3}$/.test(raw) ? Number(raw) : NaN;
+    if (sub.length < 1 || sub.length > 255 || (limit !== null && Number.isNaN(limit))) {
+      return messagePage(c, 400, "Bad request", "Unknown account or limit.", "/settings/admin");
+    }
+    if (!(await accounts(c.env).setCustomNamesLimit(sub, limit))) {
+      return messagePage(c, 400, "Not saved", `Use a whole number from 0 to ${MAX_CUSTOM_NAMES_OVERRIDE}, or leave it empty.`, "/settings/admin");
+    }
     return redirect("/settings/admin");
   }
   const sub = form.get("sub") ?? "";
@@ -1190,15 +1446,15 @@ function privacyBody(env: Env): Html {
   <ul class="plain-list">
     <li>From Google sign-in: your Google account id (<code>sub</code>), email address, name and profile picture URL. We do not get your password or access to your Google data.</li>
     <li>The public keys of the nodes you link, and the public URL names they hold.</li>
-    <li>For sessions and API tokens, only a SHA-256 hash of the secret, never the secret itself.</li>
-    <li>Request counts per API token per day (last 31 days), and upgrade requests you send with their reason.</li>
+    <li>For sessions and API keys, only a SHA-256 hash of the secret, never the secret itself.</li>
+    <li>For the hosted API (<code>api.${env.BASE_DOMAIN}</code>): request counts per API key per day (last 31 days), and plan requests you send with their reason. Traffic to your own node's public URL is not counted per account.</li>
     <li>For abuse limits and the link approval page, source IP addresses (IPv6 shortened to the /64) of link requests and new node keys, and the country of link requests, for at most a day.</li>
   </ul>
   <p>The relay does not store the content of requests that pass through it. Cloudflare, which hosts the service, processes traffic under its own privacy policy.</p>
   <h2>What we do not do</h2>
-  <p>We do not sell or share your data, show ads, or use it for anything other than running this service. If you request a paid tier, we use your email address to arrange payment. We use one cookie, for your session, and no trackers.</p>
+  <p>We do not sell or share your data, show ads, or use it for anything other than running this service. If you request a paid hosted API plan, we use your email address to arrange payment. We use one cookie, for your session, and no trackers.</p>
   <h2>Deleting your data</h2>
-  <p>Sign in and use "Delete my account" on the Settings page. It removes your account, sessions, tokens, usage records and upgrade requests at once, unlinks your nodes and frees your custom names. You can also email us.</p>
+  <p>Sign in and use "Delete my account" on the Settings page. It removes your account, sessions, API keys, usage records and plan requests at once, unlinks your nodes and frees your custom names. You can also email us.</p>
   <h2>Contact</h2>
   <p><a href="mailto:team@quaxar.xyz">team@quaxar.xyz</a></p>
 </article>`;
@@ -1207,11 +1463,12 @@ function privacyBody(env: Env): Html {
 function termsBody(env: Env): Html {
   return html`<article class="legal">
   <h1>Terms of use</h1>
-  <p class="lede">quaxar public URLs (<code>*.${env.BASE_DOMAIN}</code>) and this dashboard are offered as is, without warranty, uptime guarantee or SLA, on the free tier and on paid tiers alike. We may change or stop the service.</p>
+  <p class="lede">quaxar public URLs (<code>&lt;name&gt;.${env.BASE_DOMAIN}</code>), the hosted API (<code>api.${env.BASE_DOMAIN}</code>) and this dashboard are offered as is, without warranty, uptime guarantee or SLA, free and paid plans alike. We may change or stop the service.</p>
   <ul class="plain-list">
-    <li>Use it only for nodes you run and for lawful purposes. Do not use it to attack, spam, phish or impersonate anyone.</li>
+    <li>Public URLs and custom names for nodes you run are free. We do not charge for them; fair-use limits apply.</li>
+    <li>Use the relay only for nodes you run and for lawful purposes. Do not use it to attack, spam, phish or impersonate anyone.</li>
     <li>Custom names are first come, first served. We may block or reclaim names that are misleading or abusive, and suspend accounts that break these terms.</li>
-    <li>Limits, tiers and prices can change; the current ones are on the plan page. Paid tiers are granted by an administrator on request, and payment is arranged by email after approval. There is no automatic billing.</li>
+    <li>Only the hosted API has paid plans. Limits and prices can change; the current ones are on the pricing page. Paid plans are granted by an administrator on request, and payment is arranged by email after approval. There is no automatic billing.</li>
     <li>You can delete your account at any time from the Settings page.</li>
   </ul>
   <p>Questions: <a href="mailto:team@quaxar.xyz">team@quaxar.xyz</a>. See also the <a href="/privacy">privacy notice</a>.</p>

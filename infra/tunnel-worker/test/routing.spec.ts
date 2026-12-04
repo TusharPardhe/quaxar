@@ -18,7 +18,6 @@ describe("host routing", () => {
     for (const host of [
       "quaxar.xyz",
       "www.quaxar.xyz",
-      "api.quaxar.xyz",
       "admin.quaxar.xyz",
       "status.quaxar.xyz",
       "my-quaxar-node.quaxar.xyz",
@@ -33,6 +32,12 @@ describe("host routing", () => {
       const res = await fetchWorker(`https://${host}/`);
       expect(res.status, host).toBe(404);
     }
+  });
+});
+
+describe("hosted API host", () => {
+  it("api.quaxar.xyz is the hosted API, not a 404: without a key it is 401", async () => {
+    expect((await fetchWorker("https://api.quaxar.xyz/")).status).toBe(401);
   });
 });
 

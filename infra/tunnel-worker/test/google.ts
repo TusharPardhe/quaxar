@@ -167,7 +167,7 @@ export async function signIn(over: Record<string, unknown> = {}, next?: string):
 
 /** Reads the CSRF token from a rendered page. */
 export async function csrfFor(cookie: string): Promise<string> {
-  const page = await (await fetchWorker(`${DASH}/tokens`, { headers: { cookie } })).text();
+  const page = await (await fetchWorker(`${DASH}/keys`, { headers: { cookie } })).text();
   const m = /name="csrf" value="([^"]+)"/.exec(page);
   if (!m) throw new Error("no csrf token on the page");
   return m[1]!;

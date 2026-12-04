@@ -93,6 +93,27 @@ export function parseBlocked(raw: string | undefined): Set<string> {
   return out;
 }
 
+/**
+ * Reserved name of the hosted API (api.<base>). Only node keys listed in the
+ * OPERATOR_KEYS var may claim it; for everyone else it stays name_reserved.
+ */
+export const API_NAME = "api";
+
+/** Parses the comma-separated OPERATOR_KEYS var (base64url public keys). */
+export function parseOperatorKeys(raw: string | undefined): Set<string> {
+  const out = new Set<string>();
+  for (const part of (raw ?? "").split(",")) {
+    const k = part.trim();
+    if (k) out.add(k);
+  }
+  return out;
+}
+
+/** True if `key` is an operator key (may serve the hosted API). */
+export function isOperatorKey(raw: string | undefined, key: string | null): boolean {
+  return key !== null && parseOperatorKeys(raw).has(key);
+}
+
 function randomIndex(n: number): number {
   // Rejection sampling over a u32 so every index is equally likely.
   const limit = Math.floor(0x1_0000_0000 / n) * n;

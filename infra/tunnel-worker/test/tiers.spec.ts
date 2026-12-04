@@ -19,9 +19,19 @@ import {
 } from "../src/compare";
 import { REGISTRY_INSTANCE } from "../src/registry";
 import { IP_RPS, MAX_CLIENT_WEBSOCKETS, MAX_PENDING_HTTP, NAME_RPS } from "../src/tunnel";
-import { TIERS, TIER_LIMITS, isTier, perMonth, utcDay, type Tier } from "../src/tiers";
+import {
+  CUSTOM_NAMES_PER_ACCOUNT,
+  LINKED_KEYS_PER_ACCOUNT,
+  TIERS,
+  TIER_LIMITS,
+  customNamesLimit,
+  isTier,
+  perMonth,
+  utcDay,
+  type Tier,
+} from "../src/tiers";
 import { get, post, signIn, type Session } from "./google";
-import { accountsStub, connectNode, fetchWorker, freshIp, freshName, linkKey, linkStart, newKeypair, readyNode, type Peer, type Frame } from "./helpers";
+import { accountsStub, apiNode, connectNode, fetchWorker, freshIp, freshName, linkKey, linkStart, newKeypair, readyNode, type Peer, type Frame } from "./helpers";
 
 const registry = () => env.REGISTRY.getByName(REGISTRY_INSTANCE);
 const randomHash = () => (crypto.randomUUID() + crypto.randomUUID()).replace(/-/g, "");
@@ -59,11 +69,20 @@ describe("tier table", () => {
   it("has exactly the published tiers and limits", () => {
     expect(TIERS).toEqual(["free", "standard", "pro", "scale"]);
     expect(TIER_LIMITS).toEqual({
-      free: { label: "Free", priceUsd: 0, rps: 5, perDay: 10_000, maxTokens: 3, maxCustomNames: 1, maxLinkedKeys: 3 },
-      standard: { label: "Standard", priceUsd: 19, rps: 20, perDay: 100_000, maxTokens: 10, maxCustomNames: 5, maxLinkedKeys: 10 },
-      pro: { label: "Pro", priceUsd: 49, rps: 40, perDay: 400_000, maxTokens: 25, maxCustomNames: 15, maxLinkedKeys: 25 },
-      scale: { label: "Scale", priceUsd: 149, rps: 80, perDay: 1_000_000, maxTokens: 50, maxCustomNames: 50, maxLinkedKeys: 100 },
+      free: { label: "Free", priceUsd: 0, rps: 5, perDay: 10_000, maxTokens: 3 },
+      standard: { label: "Standard", priceUsd: 19, rps: 20, perDay: 100_000, maxTokens: 10 },
+      pro: { label: "Pro", priceUsd: 49, rps: 40, perDay: 400_000, maxTokens: 25 },
+      scale: { label: "Scale", priceUsd: 149, rps: 80, perDay: 1_000_000, maxTokens: 50 },
     });
+    // Self-hosting limits do not depend on the hosted API tier.
+    expect(CUSTOM_NAMES_PER_ACCOUNT).toBe(3);
+    expect(LINKED_KEYS_PER_ACCOUNT).toBe(10);
+    expect(customNamesLimit(null)).toBe(3);
+    expect(customNamesLimit(7)).toBe(7);
+    expect(customNamesLimit(0)).toBe(0);
+    expect(customNamesLimit(-1)).toBe(3);
+    expect(customNamesLimit(1.5)).toBe(3);
+    expect(customNamesLimit(10_000)).toBe(100);
     expect(TIERS.map(perMonth)).toEqual([300_000, 3_000_000, 12_000_000, 30_000_000]);
     // Stored accounts keep working: the old ids are still tiers.
     for (const t of ["free", "standard", "pro", "scale"]) expect(isTier(t)).toBe(true);
@@ -151,10 +170,10 @@ describe("comparison figures", () => {
     expect(times(TIER_LIMITS.scale.rps, BH_ENTERPRISE.rps)).toBe("2.4×");
   });
 
-  it("the plan page shows the tiers, the current one and the comparison with sources", async () => {
+  it("the pricing page shows free self-hosting, the hosted API tiers, the current one and the comparison", async () => {
     const s = await signIn();
     await setTier(s.sub, "pro");
-    const page = await (await get("/plan", s)).text();
+    const page = await (await get("/pricing", s)).text();
     for (const text of [
       "$19", "$49", "$149", "10,000", "100,000", "400,000", "1,000,000", "300,000", "3,000,000", "12,000,000", "30,000,000",
       "Enterprise", "custom", "Payment is arranged by email after approval", "team@quaxar.xyz",
@@ -164,8 +183,16 @@ describe("comparison figures", () => {
       "Quicknode Build", "Quicknode Accelerate", "Quicknode Scale", "Quicknode Free trial",
       "Bithomp Basic", "Bithomp Free (non-commercial)", "2,000,000", "11,250,000", "23,750,000", "250,000",
       "https://www.quicknode.com/pricing", "https://www.quicknode.com/api-credits/xrp", "https://docs.bithomp.com/",
-      "community-run quaxar nodes", "100 requests/s", "200 client WebSockets", "128 requests in flight", "5 per IP per name",
-      "Limits are sized to what one quaxar node serves without affecting consensus: about 500 heavy or 2,200 light read requests a second on 4 cores, of which public URLs may use at most 100 a second per name.",
+      "Self-hosting is free. These plans are for the hosted API at <code>api.quaxar.xyz</code>.",
+      "Free forever", "$0", "Fair use, per public URL",
+      '<span class="fair-num">100</span> requests a second per name', '<span class="fair-num">200</span> open WebSockets per name',
+      '<span class="fair-num">128</span> requests in flight per name', '<span class="fair-num">5</span> requests a second per visitor IP per name',
+      "Custom names with sign-in: 3 per account, 10 linked nodes.",
+      "This compares the hosted API at <code>api.quaxar.xyz</code>, served by quaxar-operated nodes",
+      "quaxar hosted Standard", "Requests/s per key",
+      "Do I pay for my &lt;name&gt;.quaxar.xyz URL?", "Do I need an API key for my own node&#39;s URL?",
+      "What happens if I go over fair use on my URL?", "When do I need an API key?", "Is the hosted API live?", "Can I run my own node instead?",
+      "Limits are sized to what one quaxar node serves without affecting consensus: about 500 heavy or 2,200 light read requests a second on 4 cores, of which one name may use at most 100 a second.",
     ]) {
       expect(page, text).toContain(text);
     }
@@ -192,7 +219,7 @@ describe("comparison figures", () => {
   });
 });
 
-describe("limits per tier", () => {
+describe("limits per tier and per account", () => {
   it("active tokens: free 3, standard 10, pro 25, scale 50", async () => {
     for (const tier of TIERS) {
       const s = await signIn();
@@ -203,14 +230,14 @@ describe("limits per tier", () => {
         expect(r.ok, `${tier} token ${i}`).toBe(true);
       }
       const over = await accountsStub().createToken(s.sub, "over", randomHash(), "qx_aaaa");
-      expect(over).toEqual({ ok: false, message: `at most ${max} active tokens on your plan` });
+      expect(over).toEqual({ ok: false, message: `at most ${max} active API keys on your plan` });
     }
   });
 
-  it("custom names: the account's tier sets the limit in the Registry", async () => {
+  it("custom names: 3 per account whatever the hosted API tier", async () => {
     for (const tier of TIERS) {
       const sub = `names-${tier}-${crypto.randomUUID()}`;
-      const max = TIER_LIMITS[tier].maxCustomNames;
+      const max = CUSTOM_NAMES_PER_ACCOUNT;
       const account = { sub, suspended: false, tier };
       for (let i = 0; i < max; i++) {
         const name = freshName();
@@ -219,51 +246,71 @@ describe("limits per tier", () => {
       }
       const name = freshName();
       const over = await registry().claim({ key: (await newKeypair()).publicKey, requested: name, target: name, rateKey: freshIp(), account });
-      expect(over).toMatchObject({ ok: false, code: "name_limit" });
+      expect(over).toMatchObject({
+        ok: false,
+        code: "name_limit",
+        message: "custom names are free; an account can hold 3. Write to team@quaxar.xyz for more",
+      });
     }
   });
 
-  it("custom names end to end: a standard account gets a 2nd name, a free one does not", async () => {
-    const kp0 = await newKeypair();
-    const sub = await linkKey(kp0);
-    const peers = [(await readyNode(kp0, { name: freshName(), link: false })).peer];
-    const second = await newKeypair();
-    await linkKey(second, sub);
-    const refused = await connectNode(second, { name: freshName(), link: false });
-    expect(refused.reply).toMatchObject({ type: "error", code: "name_limit" });
-    await setTier(sub, "standard");
-    const ok = await readyNode(second, { name: freshName(), link: false });
+  it("custom names: an admin override raises (or lowers) one account's limit", async () => {
+    const sub = `names-override-${crypto.randomUUID()}`;
+    const claim = async (account: { sub: string; suspended: boolean; customNamesLimit: number | null }) => {
+      const name = freshName();
+      return registry().claim({ key: (await newKeypair()).publicKey, requested: name, target: name, rateKey: freshIp(), account });
+    };
+    for (let i = 0; i < 3; i++) expect((await claim({ sub, suspended: false, customNamesLimit: null })).ok).toBe(true);
+    expect(await claim({ sub, suspended: false, customNamesLimit: null })).toMatchObject({ ok: false, code: "name_limit" });
+    expect((await claim({ sub, suspended: false, customNamesLimit: 4 })).ok).toBe(true);
+    expect(await claim({ sub, suspended: false, customNamesLimit: 4 })).toMatchObject({
+      ok: false,
+      message: "custom names are free; an account can hold 4. Write to team@quaxar.xyz for more",
+    });
+  });
+
+  it("custom names end to end: a paid tier does not change the limit, an admin override does", async () => {
+    const sub = await linkKey(await newKeypair());
+    const peers: Peer[] = [];
+    for (let i = 0; i < CUSTOM_NAMES_PER_ACCOUNT; i++) {
+      const kp = await newKeypair();
+      await linkKey(kp, sub);
+      peers.push((await readyNode(kp, { name: freshName(), link: false })).peer);
+    }
+    const extra = await newKeypair();
+    await linkKey(extra, sub);
+    expect((await connectNode(extra, { name: freshName(), link: false })).reply).toMatchObject({ type: "error", code: "name_limit" });
+    await setTier(sub, "scale");
+    expect((await connectNode(extra, { name: freshName(), link: false })).reply).toMatchObject({ type: "error", code: "name_limit" });
+    expect(await accountsStub().setCustomNamesLimit(sub, 4)).toBe(true);
+    const ok = await readyNode(extra, { name: freshName(), link: false });
     expect(ok.name).toBeTruthy();
     ok.peer.ws.close();
     for (const p of peers) p.ws.close();
   });
 
-  it("linked nodes: free 3, then more after an upgrade", async () => {
+  it("linked nodes: 10 per account whatever the tier", async () => {
     const s = await signIn();
-    for (let i = 0; i < 3; i++) await linkKey(`key-${s.sub}-${i}`.padEnd(43, "A"), s.sub);
-    const approve = async () => {
-      const st = await linkStart(await newKeypair());
-      return post("/link/approve", { code: st.user_code }, s);
-    };
-    const refused = await approve();
+    await setTier(s.sub, "scale");
+    for (let i = 0; i < LINKED_KEYS_PER_ACCOUNT; i++) await linkKey(`key-${s.sub}-${i}`.padEnd(43, "A"), s.sub);
+    const st = await linkStart(await newKeypair());
+    const refused = await post("/link/approve", { code: st.user_code }, s);
     expect(refused.status).toBe(400);
-    expect(await refused.text()).toContain("at most 3 nodes");
-    await setTier(s.sub, "standard");
-    expect((await approve()).status).toBe(200);
-    expect(await accountsStub().linkedKeys(s.sub)).toHaveLength(4);
+    expect(await refused.text()).toContain("an account can link at most 10 nodes; linking is free, write to team@quaxar.xyz for more");
+    expect(await accountsStub().linkedKeys(s.sub)).toHaveLength(LINKED_KEYS_PER_ACCOUNT);
   });
 });
 
-describe("per-token rate on one name", () => {
+describe("per-key rate on the hosted API", () => {
   it("a Scale token gets more than the Standard 20/s, within its 80/s", async () => {
     const s = await signIn();
     await setTier(s.sub, "scale");
     const token = await createToken(s, "scale");
-    const { peer, name } = await readyNode(await newKeypair(), { name: null });
+    const { peer, base } = await apiNode();
     const stop = autoRespond(peer);
     const started = Date.now();
     const results = await Promise.all(
-      Array.from({ length: 150 }, () => fetchWorker(`https://${name}.quaxar.xyz/`, { headers: { "x-quaxar-token": token } })),
+      Array.from({ length: 150 }, () => fetchWorker(`${base}/`, { headers: { "x-quaxar-token": token } })),
     );
     const refill = Math.ceil(((Date.now() - started) / 1000) * TIER_LIMITS.scale.rps);
     const ok = results.filter((r) => r.status === 200).length;
@@ -277,11 +324,11 @@ describe("per-token rate on one name", () => {
   it("a Free token is held to 5/s", async () => {
     const s = await signIn();
     const token = await createToken(s, "free");
-    const { peer, name } = await readyNode(await newKeypair(), { name: null });
+    const { peer, base } = await apiNode();
     const stop = autoRespond(peer);
     const started = Date.now();
     const results = await Promise.all(
-      Array.from({ length: 30 }, () => fetchWorker(`https://${name}.quaxar.xyz/`, { headers: { "x-quaxar-token": token } })),
+      Array.from({ length: 30 }, () => fetchWorker(`${base}/`, { headers: { "x-quaxar-token": token } })),
     );
     const refill = Math.ceil(((Date.now() - started) / 1000) * TIER_LIMITS.free.rps);
     const ok = results.filter((r) => r.status === 200).length;

@@ -3,8 +3,8 @@
 // is atomic with respect to other calls.
 
 import { DurableObject } from "cloudflare:workers";
-import { checkName, parseBlocked, randomName } from "./names";
-import { limitsFor, type Tier } from "./tiers";
+import { API_NAME, checkName, isOperatorKey, parseBlocked, randomName } from "./names";
+import { customNamesLimit, type Tier } from "./tiers";
 
 export const REGISTRY_INSTANCE = "registry";
 
@@ -38,6 +38,14 @@ export type ErrorCode =
 export const LOGIN_REQUIRED_MESSAGE =
   "custom names need a quaxar account: run quaxar public-url login";
 
+/** Message of `name_reserved` when a non-operator key asks for API_NAME. */
+export const OPERATOR_ONLY_MESSAGE = "this name is reserved for quaxar-operated nodes";
+
+/** Message of the `name_limit` error. */
+export function nameLimitMessage(max: number): string {
+  return `custom names are free; an account can hold ${max}. Write to team@quaxar.xyz for more`;
+}
+
 export type CandidateResult = { ok: true; name: string } | { ok: false; code: ErrorCode; message: string };
 
 export type ClaimResult =
@@ -54,7 +62,7 @@ export interface ClaimRequest {
   /** Rate key (IPv4 or IPv6 /64, see ratelimit.ts) of the node connection. */
   rateKey: string;
   /** Account the key is linked to (looked up by the Tunnel DO), or null. */
-  account?: { sub: string; suspended: boolean; tier?: Tier } | null;
+  account?: { sub: string; suspended: boolean; tier?: Tier; customNamesLimit?: number | null } | null;
 }
 
 type NameRow = {
@@ -251,8 +259,17 @@ export class Registry extends DurableObject<Env> {
     const { key, requested, target, rateKey } = req;
     const name = requested ?? target;
 
-    const check = checkName(name);
-    if (check !== "ok") return { ok: false, code: check, message: `name ${check.slice(5)}` };
+    // The hosted API name: operator keys only, never a custom name of an
+    // account (no sign-in, not counted against any limit).
+    const operatorName = name === API_NAME;
+    if (operatorName) {
+      if (!isOperatorKey(this.env.OPERATOR_KEYS, key)) {
+        return { ok: false, code: "name_reserved", message: OPERATOR_ONLY_MESSAGE };
+      }
+    } else {
+      const check = checkName(name);
+      if (check !== "ok") return { ok: false, code: check, message: `name ${check.slice(5)}` };
+    }
     if (this.blocked().has(name)) {
       return { ok: false, code: "name_reserved", message: "this name is blocked" };
     }
@@ -274,7 +291,9 @@ export class Registry extends DurableObject<Env> {
     // A custom name is one the hello asked for, or one this key already holds
     // as custom and gets back with `"name": null`. Custom names need a linked,
     // active account and count against its limit; random names do not.
-    const custom = requested !== null || (existing !== null && existing.name === name && existing.custom === 1);
+    const custom =
+      !operatorName &&
+      (requested !== null || (existing !== null && existing.name === name && existing.custom === 1));
     let account: string | null = null;
     if (custom) {
       const acc = req.account ?? null;
@@ -289,14 +308,10 @@ export class Registry extends DurableObject<Env> {
           key,
         )
         .one().n;
-      const max = limitsFor(acc.tier).maxCustomNames;
-      if (held >= max) {
-        return {
-          ok: false,
-          code: "name_limit",
-          message: `an account on this plan can hold at most ${max} custom names`,
-        };
-      }
+      // The same for every account whatever its hosted API tier, unless an
+      // admin raised it for this account.
+      const max = customNamesLimit(acc.customNamesLimit);
+      if (held >= max) return { ok: false, code: "name_limit", message: nameLimitMessage(max) };
       account = acc.sub;
     }
     if (existing && existing.name === name) {

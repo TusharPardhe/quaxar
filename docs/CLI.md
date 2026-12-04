@@ -249,8 +249,12 @@ quaxar amendments vote SomeAmendment reject
 ### Public URL
 
 The node's public JSON-RPC/WebSocket API at `https://<name>.quaxar.xyz`
-through the quaxar relay (see `[public_url]` in docs/CONFIGURATION.md). Every
-command calls the admin-only `public_url` RPC, so it must reach an admin port.
+through the quaxar relay (see `[public_url]` in docs/CONFIGURATION.md). The
+URL is free, with fair-use limits (per name 100 requests/s, 200 WebSockets,
+128 requests in flight; 5 requests/s per visitor IP); it has no plans and
+needs no API key. API keys and paid plans are only for the hosted API at
+`https://api.quaxar.xyz`. Every command calls the admin-only `public_url`
+RPC, so it must reach an admin port.
 
 | Command | Description |
 |---------|-------------|
@@ -264,8 +268,8 @@ command calls the admin-only `public_url` RPC, so it must reach an admin port.
 
 Random names need no account. **Custom names need `quaxar public-url
 login`** first: the relay refuses a custom name from a key that is not linked
-(`login_required`), and the free plan holds at most 3 custom names
-(`name_limit`). `start --name` prints a hint when the node has no linked
+(`login_required`). Custom names are free: an account holds at most 3 and
+links at most 10 nodes (`name_limit`; write to team@quaxar.xyz for more). `start --name` prints a hint when the node has no linked
 account, and on either error.
 
 #### Login flow
