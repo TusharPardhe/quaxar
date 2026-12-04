@@ -19,6 +19,7 @@ import {
 import { hmac, newApiToken, randomId, safeEqual, sha256Hex } from "./crypto";
 import {
   DASHBOARD_HEADERS,
+  formatDate,
   formatNumber,
   formatTime,
   html,
@@ -42,7 +43,9 @@ import {
 } from "./oidc";
 import { isPublicKey, readBounded } from "./protocol";
 import { REGISTRY_INSTANCE } from "./registry";
-import { MAX_CUSTOM_NAMES, MAX_LINKED_KEYS, TIER_LIMITS, isTier, utcDay, type Tier } from "./tiers";
+import { COMPARED_ON, PRICE_POINTS, SOURCES, differences, formatRps, type OtherPlan } from "./compare";
+import { IP_RPS, MAX_CLIENT_WEBSOCKETS, MAX_PENDING_HTTP, NAME_RPS } from "./tunnel";
+import { TIERS, TIER_LIMITS, isTier, perMonth, utcDay, type Tier } from "./tiers";
 
 export const SESSION_COOKIE = "__Host-qx_session";
 const SESSION_MAX_AGE_S = 30 * 24 * 3600;
@@ -153,14 +156,19 @@ function nav(c: Ctx): NavUser | null {
   return { name: c.user.name, email: c.user.email, picture, admin: isAdmin(c.user, c.env) };
 }
 
-function view(c: Ctx, status: number, title: string, current: string, body: Html, cookies: string[] = []) {
-  return htmlResponse(status, page({ title, user: nav(c), csrf: c.csrf, current, body }), cookies);
+interface ViewOptions {
+  /** Eyebrow above the tabs (default "Dashboard"). */
+  kicker?: string;
+  cookies?: string[];
 }
 
-/** Short centred page for errors and confirmations. */
-function notice(kicker: string, title: string, body: Html | string, action: Html | string = ""): Html {
+function view(c: Ctx, status: number, title: string, current: string, body: Html, o: ViewOptions = {}) {
+  return htmlResponse(status, page({ title, user: nav(c), current, kicker: o.kicker, body }), o.cookies ?? []);
+}
+
+/** Short page for errors and confirmations (the eyebrow comes from the page). */
+function notice(title: string, body: Html | string, action: Html | string = ""): Html {
   return html`<section class="notice">
-      <p class="kicker">${kicker}</p>
       <h1>${title}</h1>
       <p class="lede">${body}</p>
       ${action ? html`<p class="action-row">${action}</p>` : ""}
@@ -168,25 +176,26 @@ function notice(kicker: string, title: string, body: Html | string, action: Html
 }
 
 function messagePage(c: Ctx, status: number, title: string, message: string, back = "/"): Response {
-  return view(
-    c,
-    status,
-    title,
-    "",
-    notice(`Error ${status}`, title, message, html`<a class="action-link" href="${back}">Back</a>`),
-  );
+  return view(c, status, title, "", notice(title, message, html`<a class="action-link" href="${back}">Back</a>`), {
+    kicker: `Error ${status}`,
+  });
 }
 
 function csrfField(c: Ctx): Html {
   return html`<input type="hidden" name="csrf" value="${c.csrf}">`;
 }
 
-function pageHead(kicker: string, title: Html | string, lede: Html | string = ""): Html {
+function pageHead(title: Html | string, lede: Html | string = ""): Html {
   return html`<header class="page-head">
-      <p class="kicker">${kicker}</p>
       <h1>${title}</h1>
       ${lede ? html`<p class="lede">${lede}</p>` : ""}
     </header>`;
+}
+
+/** An email address that wraps before "@" and "." instead of mid-word. */
+function email(address: string): Html {
+  const parts = address.split(/(?=[@.])/);
+  return html`<span class="email">${parts.map((p, i) => (i === 0 ? p : html`<wbr>${p}`))}</span>`;
 }
 
 /** Section heading in the site's "01 / Title" style. */
@@ -233,7 +242,8 @@ export async function handleDashboard(request: Request, url: URL, env: Env): Pro
   }
   if (path === "/privacy" || path === "/terms") {
     const body = path === "/privacy" ? privacyBody(env) : termsBody(env);
-    return htmlResponse(200, page({ title: path === "/privacy" ? "Privacy" : "Terms", user: null, body }));
+    const title = path === "/privacy" ? "Privacy" : "Terms";
+    return htmlResponse(200, page({ title, user: null, kicker: title, body }));
   }
 
   const cfg = oidcConfig(env);
@@ -243,8 +253,8 @@ export async function handleDashboard(request: Request, url: URL, env: Env): Pro
       page({
         title: "Sign-in is not configured",
         user: null,
+        kicker: "Error 503",
         body: notice(
-          "Error 503",
           "Sign-in is not configured",
           "The dashboard needs its Google sign-in settings before anyone can use it. Random public URLs keep working without an account.",
           html`<a class="action-link" href="https://quaxar.xyz/">quaxar.xyz</a>`,
@@ -287,8 +297,15 @@ export async function handleDashboard(request: Request, url: URL, env: Env): Pro
       return user ? usagePage(c) : redirect("/");
     case "/plan":
       return user ? planPage(c, null) : redirect("/");
-    case "/admin":
+    case "/settings":
+      return user ? settingsPage(c) : redirect("/");
+    case "/settings/admin":
       return adminPage(c);
+    case "/admin":
+      // Old address: the same checks, then the page inside Settings.
+      if (!user) return redirect("/");
+      if (!isAdmin(user, env)) return forbidden(c);
+      return redirect("/settings/admin");
     default:
       return messagePage(c, 404, "Not found", "There is no page at this address.");
   }
@@ -317,7 +334,6 @@ function signInPage(c: Ctx, next: string): Response {
     "/",
     html`<section class="signin">
       <div class="signin-copy">
-        <p class="kicker">Dashboard</p>
         <h1>Public URLs and API tokens for your quaxar node.</h1>
         <p class="lede">Every quaxar node can get a public address like <code>my-node.${base}</code>.
         Here you link your nodes to your account, claim custom names and create API tokens with higher limits.
@@ -347,14 +363,10 @@ function authStart(c: Ctx): Promise<Response> | Response {
 async function authCallback(c: Ctx): Promise<Response> {
   const clear = clearCookie(OAUTH_COOKIE);
   const fail = (msg: string) =>
-    view(
-      c,
-      400,
-      "Sign-in failed",
-      "",
-      notice("Sign in", "Sign-in failed", msg, googleButton("/auth/start")),
-      [clear],
-    );
+    view(c, 400, "Sign-in failed", "", notice("Sign-in failed", msg, googleButton("/auth/start")), {
+      kicker: "Sign in",
+      cookies: [clear],
+    });
   const st = await readOAuthState(c.cfg, readCookie(c.request, OAUTH_COOKIE));
   const p = c.url.searchParams;
   if (p.get("error")) return fail("Google did not complete the sign-in.");
@@ -465,17 +477,16 @@ async function handlePost(c: Ctx, path: string): Promise<Response> {
         "",
         approve
           ? notice(
-              "Link a node",
               "Node linked",
               html`The node with key fingerprint <code>${fingerprint(res.pubkey)}</code> is now linked to your account. The CLI will notice within a few seconds.`,
               html`<a class="action-link" href="/">Back to the overview</a>`,
             )
           : notice(
-              "Link a node",
               "Link denied",
               "The node was not linked. The CLI will report that the request was denied.",
               html`<a class="action-link" href="/">Back to the overview</a>`,
             ),
+        { kicker: "Link a node" },
       );
     }
 
@@ -483,7 +494,7 @@ async function handlePost(c: Ctx, path: string): Promise<Response> {
       if (user.suspended) return messagePage(c, 403, "Account suspended", "Suspended accounts cannot request upgrades.");
       const tier = form.get("tier");
       const reason = (form.get("reason") ?? "").trim();
-      if (!isTier(tier) || tier === "free") return planPage(c, "Pick the Standard or Pro tier.");
+      if (!isTier(tier) || tier === "free") return planPage(c, "Pick the Standard, Pro or Scale tier.");
       if (reason.length < 1 || reason.length > REASON_MAX) {
         return planPage(c, `Describe what you need in 1 to ${REASON_MAX} characters.`);
       }
@@ -505,8 +516,8 @@ async function handlePost(c: Ctx, path: string): Promise<Response> {
         page({
           title: "Account deleted",
           user: null,
+          kicker: "Account",
           body: notice(
-            "Account",
             "Account deleted",
             "Your account, sessions, API tokens, usage records and upgrade requests are gone, your nodes are unlinked and your custom names are free again.",
             html`<a class="action-link" href="https://quaxar.xyz/">quaxar.xyz</a>`,
@@ -599,18 +610,19 @@ async function overview(c: Ctx): Promise<Response> {
     </tr>`);
   }
   const custom = names.filter((n) => n.custom).length;
+  const limits = TIER_LIMITS[user.tier];
   return view(
     c,
     200,
     "Overview",
     "/",
     html`${user.suspended ? html`<p class="callout callout-danger" role="alert"><strong>This account is suspended.</strong> Its custom names are offline and its API tokens are refused. Contact tpardhe@gmail.com.</p>` : ""}
-    ${pageHead("Overview", html`Hello, ${user.name || user.email}`, html`Signed in as <span class="nowrap">${user.email}</span>.`)}
+    ${pageHead(html`Hello, ${user.name || user.email}`, html`Signed in as ${email(user.email)}. Account details, sign out and account deletion are under <a href="/settings">Settings</a>.`)}
     <dl class="ledger">
-      <div><dt>Plan</dt><dd>${TIER_LIMITS[user.tier].label}</dd></div>
-      <div><dt>Linked nodes</dt><dd>${keys.length}<span class="of"> / ${MAX_LINKED_KEYS}</span></dd></div>
+      <div><dt>Plan</dt><dd>${limits.label}</dd></div>
+      <div><dt>Linked nodes</dt><dd>${keys.length}<span class="of"> / ${limits.maxLinkedKeys}</span></dd></div>
       <div><dt>Online now</dt><dd>${onlineCount}</dd></div>
-      <div><dt>Custom names</dt><dd>${custom}<span class="of"> / ${MAX_CUSTOM_NAMES}</span></dd></div>
+      <div><dt>Custom names</dt><dd>${custom}<span class="of"> / ${limits.maxCustomNames}</span></dd></div>
     </dl>
     <section class="section" aria-labelledby="nodes-title">
       ${sectionTitle("nodes-title", 1, "Linked nodes")}
@@ -624,19 +636,6 @@ async function overview(c: Ctx): Promise<Response> {
           <thead><tr><th scope="col">Public URL</th><th scope="col">Key</th><th scope="col">Status</th><th scope="col">Linked</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
           <tbody>${rows}</tbody></table></div>
           <p class="fine">To link another node, run <code>quaxar public-url login</code> on it.</p>`}
-    </section>
-    <section class="section" aria-labelledby="delete-title">
-      ${sectionTitle("delete-title", 2, "Delete account")}
-      <div class="split">
-        <p class="split-copy">Deletes your account, sessions, API tokens and usage, unlinks your nodes and frees your custom names. This cannot be undone.</p>
-        <form method="post" action="/account/delete" class="form-line">${csrfField(c)}
-          <div class="field">
-            <label for="confirm">Type <strong>delete</strong> to confirm</label>
-            <input id="confirm" name="confirm" type="text" autocomplete="off" spellcheck="false" required>
-          </div>
-          <button type="submit" class="btn-danger">Delete my account</button>
-        </form>
-      </div>
     </section>`,
   );
 }
@@ -668,7 +667,6 @@ async function tokensPage(
     "API tokens",
     "/tokens",
     html`${pageHead(
-      "API tokens",
       "API tokens",
       html`Tokens raise your limits on any <code>&lt;name&gt;.${c.env.BASE_DOMAIN}</code> URL. The relay reads the header and never forwards it to the node.`,
     )}
@@ -761,7 +759,6 @@ async function usagePage(c: Ctx): Promise<Response> {
     "Usage",
     "/usage",
     html`${pageHead(
-      "Usage",
       "Requests per day",
       "Last 30 days, per token, UTC days. Counts are flushed about once a minute, so today's numbers can lag a little.",
     )}
@@ -778,11 +775,11 @@ async function usagePage(c: Ctx): Promise<Response> {
     </section>
     <section class="section" aria-labelledby="table-title">
       ${sectionTitle("table-title", 2, "Per token")}
-      <div class="table-wrap"><table class="data-table numeric">
+      <div class="table-wrap"><table class="data-table numeric stack">
         <caption class="sr-only">Requests per day and token</caption>
-        <thead><tr><th scope="col">Day</th>${tokenIds.map((id) => html`<th scope="col" class="num">${tokenNames.get(id)}</th>`)}${tokenIds.length > 1 ? html`<th scope="col" class="num">Total</th>` : ""}</tr></thead>
+        <thead><tr><th scope="col">Day</th>${tokenIds.map((id) => html`<th scope="col" class="num"><span class="col-name">${tokenNames.get(id)}</span></th>`)}${tokenIds.length > 1 ? html`<th scope="col" class="num">Total</th>` : ""}</tr></thead>
         <tbody>${usedDays.map(
-          (d) => html`<tr${d === today ? raw(' class="today"') : ""}><th scope="row" class="day">${d}${d === today ? html` <span class="tag">today</span>` : ""}</th>${tokenIds.map(
+          (d) => html`<tr${d === today ? raw(' class="today"') : ""}><th scope="row" class="day" data-label="Day">${d}${d === today ? html` <span class="tag">today</span>` : ""}</th>${tokenIds.map(
             (id) => html`<td class="num" data-label="${tokenNames.get(id)}">${formatNumber(cell.get(`${d}|${id}`) ?? 0)}</td>`,
           )}${tokenIds.length > 1 ? html`<td class="num total" data-label="Total">${formatNumber(totals.get(d) ?? 0)}</td>` : ""}</tr>`,
         )}</tbody></table></div>
@@ -790,49 +787,126 @@ async function usagePage(c: Ctx): Promise<Response> {
   );
 }
 
+function tierRow(t: Tier, currentTier: Tier): Html {
+  const l = TIER_LIMITS[t];
+  const isCurrent = t === currentTier;
+  return html`<tr${isCurrent ? raw(' class="is-current" aria-current="true"') : ""}>
+      <th scope="row" data-label="Tier"><span class="tier-name">${l.label}</span>${isCurrent ? html` <span class="tag tag-accent">Current</span>` : ""}</th>
+      <td data-label="Price / month" class="num">${l.priceUsd === 0 ? "$0" : `$${l.priceUsd}`}</td>
+      <td data-label="Requests / day" class="num">${formatNumber(l.perDay)}</td>
+      <td data-label="≈ per month" class="num">${formatNumber(perMonth(t))}</td>
+      <td data-label="Requests/s per token" class="num">${formatNumber(l.rps)}</td>
+      <td data-label="API tokens" class="num">${formatNumber(l.maxTokens)}</td>
+      <td data-label="Custom names" class="num">${formatNumber(l.maxCustomNames)}</td>
+    </tr>`;
+}
+
+function compareRow(name: Html | string, price: string, month: number, monthNote: string, rps: number, rpsNote: string, ours = false): Html {
+  return html`<tr${ours ? raw(' class="is-ours"') : ""}>
+      <th scope="row" data-label="Plan">${name}</th>
+      <td data-label="Price / month" class="num">${price}</td>
+      <td data-label="Requests / month" class="num"><span class="cell">${formatNumber(month)}${monthNote ? html`<span class="cell-note">${monthNote}</span>` : ""}</span></td>
+      <td data-label="Requests/s" class="num"><span class="cell">${formatRps(rps)}${rpsNote ? html`<span class="cell-note">${rpsNote}</span>` : ""}</span></td>
+    </tr>`;
+}
+
+function otherRow(p: OtherPlan): Html {
+  return compareRow(`${p.provider} ${p.plan}`, p.price, p.perMonth, p.monthNote, p.rps, p.rpsNote);
+}
+
+function comparison(): Html {
+  return html`<p class="section-lede">Request volume and rate at comparable prices, from the providers' published plans (${COMPARED_ON}). Months are 30 days.</p>
+    ${PRICE_POINTS.map((p) => {
+      const l = TIER_LIMITS[p.tier];
+      const price = l.priceUsd === 0 ? "$0" : `$${l.priceUsd}`;
+      return html`<div class="compare">
+        <div class="table-wrap"><table class="data-table compare-table stack">
+          <caption>${l.priceUsd === 0 ? "Free" : `${l.label}, ${price} a month`}</caption>
+          <thead><tr><th scope="col">Plan</th><th scope="col" class="num">Price / month</th><th scope="col" class="num">Requests / month</th><th scope="col" class="num">Requests/s</th></tr></thead>
+          <tbody>
+            ${compareRow(
+              html`quaxar ${l.label}`,
+              price,
+              perMonth(p.tier),
+              `${formatNumber(l.perDay)} per day${l.priceUsd === 0 ? ", every month" : ""}`,
+              l.rps,
+              "per token",
+              true,
+            )}
+            ${otherRow(p.quicknode)}
+            ${p.bithomp.map(otherRow)}
+          </tbody>
+        </table></div>
+        <ul class="diff-list">${differences(p).map(
+          (d) => html`<li><span class="diff-against">vs ${d.against.provider} ${d.against.plan}</span> ${d.phrases.join(", ")}${d.against.priceUsd === null && l.priceUsd > 0 ? " (Bithomp prices are in euros)" : ""}.</li>`,
+        )}</ul>
+      </div>`;
+    })}
+    <p class="fine footnote">quaxar URLs serve community-run quaxar nodes through the relay, and this comparison covers request volume and rate only.
+    The feature sets differ: Quicknode and Bithomp run their own infrastructure, offer archive data and support with response times or SLAs, and Bithomp adds its own indexed APIs.
+    quaxar public URLs have no SLA. Quicknode: monthly prices, every XRP Ledger method counted at 40 API credits. Bithomp: mainnet API plans, prices in euros, the free plan is for non-commercial use.</p>
+    <p class="fine">Sources, checked ${COMPARED_ON}: ${SOURCES.map(
+      (s, i) => html`${i > 0 ? ", " : ""}<a href="${s.url}">${s.label}</a>`,
+    )}.</p>`;
+}
+
 async function planPage(c: Ctx, error: string | null): Promise<Response> {
   const user = c.user!;
   const requests = await accounts(c.env).myUpgrades(user.sub);
   const pending = requests.some((r) => r.status === "pending");
-  const column = (_key: string, label: string, price: string, rps: string, perDay: string, tokens: string, current: boolean) =>
-    html`<div class="tier${current ? " is-current" : ""}"${current ? raw(' aria-current="true"') : ""}>
-      <div class="tier-head"><h3>${label}</h3>${current ? html`<span class="tag tag-accent">Current plan</span>` : ""}</div>
-      <p class="tier-price">${price}</p>
-      <dl>
-        <div><dt>Requests/s per token</dt><dd>${rps}</dd></div>
-        <div><dt>Requests/day per account</dt><dd>${perDay}</dd></div>
-        <div><dt>API tokens</dt><dd>${tokens}</dd></div>
-      </dl>
-    </div>`;
-  const tierCol = (t: Tier) => {
-    const l = TIER_LIMITS[t];
-    return column(t, l.label, t === "free" ? "free" : "on request", formatNumber(l.rps), formatNumber(l.perDay), String(l.maxTokens), t === user.tier);
-  };
+  const choices = TIERS.filter((t) => t !== "free" && t !== user.tier);
   return view(
     c,
     error ? 400 : 200,
     "Plan",
     "/plan",
     html`${error ? html`<p class="callout callout-danger" role="alert">${error}</p>` : ""}
-    ${pageHead("Plan", html`Your plan: ${TIER_LIMITS[user.tier].label}`, "Paid tiers are granted on request. There is no automatic billing.")}
+    ${pageHead(
+      html`Your plan: ${TIER_LIMITS[user.tier].label}`,
+      html`Paid tiers are granted by an administrator on request. Payment is arranged by email after approval, from <a href="mailto:tpardhe@gmail.com">tpardhe@gmail.com</a>. There is no automatic billing.`,
+    )}
     <section class="section" aria-labelledby="tiers-title">
       ${sectionTitle("tiers-title", 1, "Tiers")}
-      <div class="tiers">
-        ${column("anonymous", "Anonymous", "free, no token", "10 per IP per name", "none", "0", false)}
-        ${tierCol("free")}${tierCol("standard")}${tierCol("pro")}
-      </div>
-      <p class="fine">Per-name limits (50 requests/s, 200 WebSockets) apply on top.</p>
+      <div class="table-wrap"><table class="data-table tier-table stack">
+        <caption class="sr-only">Tiers and their limits</caption>
+        <thead><tr><th scope="col">Tier</th><th scope="col" class="num">Price / month</th><th scope="col" class="num">Requests / day</th><th scope="col" class="num">≈ per month</th><th scope="col" class="num">Requests/s per token</th><th scope="col" class="num">API tokens</th><th scope="col" class="num">Custom names</th></tr></thead>
+        <tbody>
+          <tr>
+            <th scope="row" data-label="Tier"><span class="tier-name">No token</span></th>
+            <td data-label="Price / month" class="num">$0</td>
+            <td data-label="Requests / day" class="num">no quota</td>
+            <td data-label="≈ per month" class="num">—</td>
+            <td data-label="Requests/s per token" class="num">${IP_RPS} per IP per name</td>
+            <td data-label="API tokens" class="num">—</td>
+            <td data-label="Custom names" class="num">—</td>
+          </tr>
+          ${TIERS.map((t) => tierRow(t, user.tier))}
+          <tr>
+            <th scope="row" data-label="Tier"><span class="tier-name">Enterprise</span></th>
+            <td data-label="Price / month" class="num">custom</td>
+            <td data-label="Requests / day" class="num">custom</td>
+            <td data-label="≈ per month" class="num">custom</td>
+            <td data-label="Requests/s per token" class="num">custom</td>
+            <td data-label="API tokens" class="num">custom</td>
+            <td data-label="Custom names" class="num">custom</td>
+          </tr>
+        </tbody></table></div>
+      <p class="fine">The daily quota counts every token of the account on every name; it resets at 00:00 UTC. Linked nodes per account: ${TIERS.map(
+        (t, i) => `${i > 0 ? ", " : ""}${TIER_LIMITS[t].label} ${formatNumber(TIER_LIMITS[t].maxLinkedKeys)}`,
+      )}. Each name also has a total limit for all its traffic: ${formatNumber(NAME_RPS)} requests/s, ${formatNumber(MAX_CLIENT_WEBSOCKETS)} client WebSockets and ${formatNumber(MAX_PENDING_HTTP)} requests in flight. Enterprise: write to <a href="mailto:tpardhe@gmail.com">tpardhe@gmail.com</a>.</p>
     </section>
     <section class="section" aria-labelledby="upgrade-title">
       ${sectionTitle("upgrade-title", 2, "Request an upgrade")}
       ${pending
-        ? html`<p class="callout">You have a pending request. We will look at it soon.</p>`
-        : html`<form method="post" action="/plan/upgrade" class="form-stack">${csrfField(c)}
+        ? html`<p class="callout">You have a pending request. We will look at it soon and write to you at ${email(user.email)}.</p>`
+        : choices.length === 0
+          ? html`<p class="callout">You are on the largest tier. For more, write to <a href="mailto:tpardhe@gmail.com">tpardhe@gmail.com</a>.</p>`
+          : html`<p class="section-lede">An administrator reviews each request. Payment is arranged by email after approval: we write to ${email(user.email)} from tpardhe@gmail.com.</p>
+        <form method="post" action="/plan/upgrade" class="form-stack">${csrfField(c)}
           <div class="field">
             <label for="tier">Tier</label>
             <select id="tier" name="tier" required>
-              <option value="standard">Standard</option>
-              <option value="pro">Pro</option>
+              ${choices.map((t) => html`<option value="${t}">${TIER_LIMITS[t].label} ($${TIER_LIMITS[t].priceUsd} a month)</option>`)}
             </select>
           </div>
           <div class="field">
@@ -847,6 +921,73 @@ async function planPage(c: Ctx, error: string | null): Promise<Response> {
             (r) => html`<li><div class="record-meta"><span class="time">${formatTime(r.createdAt)}</span> <span>${TIER_LIMITS[r.tier].label}</span> <span class="status status-${r.status}">${r.status}</span></div><p class="reason">${r.reason}</p></li>`,
           )}</ul>`
         : ""}
+    </section>
+    <section class="section" aria-labelledby="compare-title">
+      ${sectionTitle("compare-title", 3, "How this compares")}
+      ${comparison()}
+    </section>`,
+  );
+}
+
+/** Account / Admin row inside Settings. Admin only: everyone else sees no row. */
+function settingsTabs(c: Ctx, active: "/settings" | "/settings/admin"): Html | "" {
+  if (!isAdmin(c.user, c.env)) return "";
+  const link = (href: string, label: string) =>
+    html`<a href="${href}"${active === href ? raw(' aria-current="page"') : ""}>${label}</a>`;
+  return html`<nav class="sub-tabs" aria-label="Settings">${link("/settings", "Account")}${link("/settings/admin", "Admin")}</nav>`;
+}
+
+function settingsPage(c: Ctx): Response {
+  const user = c.user!;
+  const n = nav(c)!;
+  return view(
+    c,
+    200,
+    "Settings",
+    "/settings",
+    html`${settingsTabs(c, "/settings")}
+    ${user.suspended ? html`<p class="callout callout-danger" role="alert"><strong>This account is suspended.</strong> It cannot be deleted from the dashboard. Contact tpardhe@gmail.com.</p>` : ""}
+    ${pageHead("Settings", "Your account, this session, and deleting the account.")}
+    <section class="section" aria-labelledby="account-title">
+      ${sectionTitle("account-title", 1, "Account")}
+      <div class="profile">
+        ${n.picture
+          ? html`<img class="avatar" src="${n.picture}" alt="" width="48" height="48" referrerpolicy="no-referrer">`
+          : html`<span class="avatar avatar-empty" aria-hidden="true">${(user.name || user.email).slice(0, 1).toUpperCase()}</span>`}
+        <div class="profile-text">
+          <p class="profile-name">${user.name || user.email}</p>
+          <p class="profile-email">${email(user.email)}</p>
+        </div>
+      </div>
+      <dl class="facts">
+        <div><dt>Name</dt><dd>${user.name || html`<span class="muted">not set</span>`}</dd></div>
+        <div><dt>Email</dt><dd>${email(user.email)} <span class="muted">(${user.emailVerified ? "verified by Google" : "not verified by Google"})</span></dd></div>
+        <div><dt>Signed in with</dt><dd><span class="provider"><img src="/assets/google-g.svg" alt="" width="16" height="16">Google</span></dd></div>
+        <div><dt>Account created</dt><dd><time datetime="${formatDate(user.createdAt)}">${formatDate(user.createdAt)}</time></dd></div>
+        <div><dt>Plan</dt><dd>${TIER_LIMITS[user.tier].label} <a class="action-link" href="/plan">See plans</a></dd></div>
+      </dl>
+    </section>
+    <section class="section" aria-labelledby="session-title">
+      ${sectionTitle("session-title", 2, "Sign out")}
+      <div class="split">
+        <p class="split-copy">Ends this session in this browser. Your nodes, tokens and names stay as they are.</p>
+        <form method="post" action="/auth/logout" class="form-line">${csrfField(c)}
+          <button type="submit" class="btn-secondary">Sign out</button>
+        </form>
+      </div>
+    </section>
+    <section class="section" aria-labelledby="delete-title">
+      ${sectionTitle("delete-title", 3, "Delete account")}
+      <div class="split">
+        <p class="split-copy">Deletes your account, sessions, API tokens and usage, unlinks your nodes and frees your custom names. This cannot be undone.</p>
+        <form method="post" action="/account/delete" class="form-line">${csrfField(c)}
+          <div class="field">
+            <label for="confirm">Type <strong>delete</strong> to confirm</label>
+            <input id="confirm" name="confirm" type="text" autocomplete="off" spellcheck="false" required>
+          </div>
+          <button type="submit" class="btn-danger">Delete my account</button>
+        </form>
+      </div>
     </section>`,
   );
 }
@@ -866,10 +1007,10 @@ async function linkPage(c: Ctx, result?: LinkLookup): Promise<Response> {
       "Link a node",
       "",
       html`<section class="notice">
-        <p class="kicker">Link a node</p>
         <h1>Sign in to link your node</h1>
         <p class="lede">Your code is <code class="code-chip">${code}</code>. Sign in with Google, then check the key and approve.</p>
         <p class="action-row">${googleButton(`/auth/start?next=${code}`)}</p></section>`,
+      { kicker: "Link a node" },
     );
   }
   // Entering a code is a POST with CSRF: only POSTs look a code up and count
@@ -883,14 +1024,14 @@ async function linkPage(c: Ctx, result?: LinkLookup): Promise<Response> {
   if (result && !result.ok) {
     return view(c, result.code === "rate_limited" ? 429 : 400, "Link a node", "",
       html`<section class="notice">
-        <p class="kicker">Link a node</p><h1>Link a node</h1>
-        <p class="callout callout-danger" role="alert">${result.message}</p>${enterForm}</section>`);
+        <h1>Link a node</h1>
+        <p class="callout callout-danger" role="alert">${result.message}</p>${enterForm}</section>`, { kicker: "Link a node" });
   }
   if (code === null) {
     return view(c, 200, "Link a node", "",
       html`<section class="notice">
-        <p class="kicker">Link a node</p><h1>Link a node</h1>
-        <p class="lede">Run <code>quaxar public-url login</code> on the node and enter the code it prints.</p>${enterForm}</section>`);
+        <h1>Link a node</h1>
+        <p class="lede">Run <code>quaxar public-url login</code> on the node and enter the code it prints.</p>${enterForm}</section>`, { kicker: "Link a node" });
   }
   // GET with a code: show it and ask to continue. No lookup here.
   return view(
@@ -899,7 +1040,6 @@ async function linkPage(c: Ctx, result?: LinkLookup): Promise<Response> {
     "Link a node",
     "",
     html`<section class="notice">
-      <p class="kicker">Link a node</p>
       <h1>Link a node to your account</h1>
       <p class="code-display"><span class="label">Code</span><code class="code-big">${code}</code></p>
       <div class="callout callout-warning" role="note"><p>Only continue if you just ran <code>quaxar public-url login</code> on your own machine and it printed this code.</p></div>
@@ -907,6 +1047,7 @@ async function linkPage(c: Ctx, result?: LinkLookup): Promise<Response> {
         <input type="hidden" name="code" value="${code}">
         <button type="submit" class="btn">Continue</button></form>
     </section>`,
+    { kicker: "Link a node" },
   );
 }
 
@@ -920,7 +1061,6 @@ async function linkReview(c: Ctx, code: string): Promise<Response> {
     "Link a node",
     "",
     html`<section class="notice notice-wide">
-      <p class="kicker">Link a node</p>
       <h1>Link this node to your account?</h1>
       <div class="callout callout-warning" role="alert">
         <p><strong>${LINK_WARNING}</strong>
@@ -941,6 +1081,7 @@ async function linkReview(c: Ctx, code: string): Promise<Response> {
           <button type="submit" class="btn-secondary">Deny</button></form>
       </div>
     </section>`,
+    { kicker: "Link a node" },
   );
 }
 
@@ -959,8 +1100,9 @@ async function adminPage(c: Ctx): Promise<Response> {
     c,
     200,
     "Admin",
-    "/admin",
-    html`${pageHead("Admin", "Upgrade requests and accounts")}
+    "/settings",
+    html`${settingsTabs(c, "/settings/admin")}
+    ${pageHead("Admin", "Upgrade requests and accounts. Only accounts in ADMIN_EMAILS with a verified email see this page.")}
     <dl class="ledger ledger-3">
       <div><dt>Pending requests</dt><dd>${pending.length}</dd></div>
       <div><dt>Accounts</dt><dd>${users.length}</dd></div>
@@ -1019,26 +1161,25 @@ async function adminPost(c: Ctx, path: string, form: URLSearchParams): Promise<R
     const id = Number(form.get("id"));
     const decision = form.get("decision");
     if (!Number.isSafeInteger(id) || id <= 0 || (decision !== "approve" && decision !== "deny")) {
-      return messagePage(c, 400, "Bad request", "Unknown request or decision.", "/admin");
+      return messagePage(c, 400, "Bad request", "Unknown request or decision.", "/settings/admin");
     }
     await accounts(c.env).decideUpgrade(id, decision === "approve", c.user!.sub);
-    return redirect("/admin");
+    return redirect("/settings/admin");
   }
   const sub = form.get("sub") ?? "";
   const action = form.get("action");
   if (sub.length < 1 || sub.length > 255 || (action !== "suspend" && action !== "unsuspend")) {
-    return messagePage(c, 400, "Bad request", "Unknown account or action.", "/admin");
+    return messagePage(c, 400, "Bad request", "Unknown account or action.", "/settings/admin");
   }
-  if (sub === c.user!.sub) return messagePage(c, 400, "Not allowed", "You cannot suspend your own account.", "/admin");
+  if (sub === c.user!.sub) return messagePage(c, 400, "Not allowed", "You cannot suspend your own account.", "/settings/admin");
   await setAccountSuspended(c.env, sub, action === "suspend");
-  return redirect("/admin");
+  return redirect("/settings/admin");
 }
 
 // ------------------------------------------------------------- legal
 
 function privacyBody(env: Env): Html {
-  return html`<article class="article">
-  <p class="kicker">Privacy</p>
+  return html`<article class="legal">
   <h1>Privacy notice</h1>
   <p class="lede">This notice covers <code>${env.DASHBOARD_HOST}</code> and the public URL relay at <code>*.${env.BASE_DOMAIN}</code>, run by Tushar Pardhe for the quaxar project.</p>
   <h2>What we store</h2>
@@ -1051,24 +1192,23 @@ function privacyBody(env: Env): Html {
   </ul>
   <p>The relay does not store the content of requests that pass through it. Cloudflare, which hosts the service, processes traffic under its own privacy policy.</p>
   <h2>What we do not do</h2>
-  <p>We do not sell or share your data, show ads, or use it for anything other than running this service. We use one cookie, for your session, and no trackers.</p>
+  <p>We do not sell or share your data, show ads, or use it for anything other than running this service. If you request a paid tier, we use your email address to arrange payment. We use one cookie, for your session, and no trackers.</p>
   <h2>Deleting your data</h2>
-  <p>Sign in and use "Delete my account" on the overview page. It removes your account, sessions, tokens, usage records and upgrade requests at once, unlinks your nodes and frees your custom names. You can also email us.</p>
+  <p>Sign in and use "Delete my account" on the Settings page. It removes your account, sessions, tokens, usage records and upgrade requests at once, unlinks your nodes and frees your custom names. You can also email us.</p>
   <h2>Contact</h2>
   <p><a href="mailto:tpardhe@gmail.com">tpardhe@gmail.com</a></p>
 </article>`;
 }
 
 function termsBody(env: Env): Html {
-  return html`<article class="article">
-  <p class="kicker">Terms</p>
+  return html`<article class="legal">
   <h1>Terms of use</h1>
-  <p class="lede">quaxar public URLs (<code>*.${env.BASE_DOMAIN}</code>) and this dashboard are a free service offered as is, without warranty or uptime guarantee. We may change or stop it.</p>
+  <p class="lede">quaxar public URLs (<code>*.${env.BASE_DOMAIN}</code>) and this dashboard are offered as is, without warranty, uptime guarantee or SLA, on the free tier and on paid tiers alike. We may change or stop the service.</p>
   <ul class="plain-list">
     <li>Use it only for nodes you run and for lawful purposes. Do not use it to attack, spam, phish or impersonate anyone.</li>
     <li>Custom names are first come, first served. We may block or reclaim names that are misleading or abusive, and suspend accounts that break these terms.</li>
-    <li>Limits and tiers can change. Paid tiers are granted on request; there is no automatic billing.</li>
-    <li>You can delete your account at any time from the overview page.</li>
+    <li>Limits, tiers and prices can change; the current ones are on the plan page. Paid tiers are granted by an administrator on request, and payment is arranged by email after approval. There is no automatic billing.</li>
+    <li>You can delete your account at any time from the Settings page.</li>
   </ul>
   <p>Questions: <a href="mailto:tpardhe@gmail.com">tpardhe@gmail.com</a>. See also the <a href="/privacy">privacy notice</a>.</p>
 </article>`;

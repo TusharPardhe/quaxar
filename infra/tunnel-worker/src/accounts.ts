@@ -8,7 +8,7 @@
 // methods below still bound lengths before storing anything.
 
 import { DurableObject } from "cloudflare:workers";
-import { isTier, MAX_LINKED_KEYS, TIER_LIMITS, utcDay, type Tier } from "./tiers";
+import { isTier, limitsFor, utcDay, type Tier } from "./tiers";
 
 export const ACCOUNTS_INSTANCE = "accounts";
 
@@ -500,11 +500,12 @@ export class Accounts extends DurableObject<Env> {
       .toArray()[0];
     if (prev?.sub !== sub) {
       const n = this.count("SELECT COUNT(*) AS n FROM linked_keys WHERE sub = ?", sub);
-      if (n >= MAX_LINKED_KEYS) {
+      const max = limitsFor(user.tier).maxLinkedKeys;
+      if (n >= max) {
         return {
           ok: false,
           code: "key_limit",
-          message: `an account can link at most ${MAX_LINKED_KEYS} nodes; ask for more on the plan page`,
+          message: `an account on this plan can link at most ${max} nodes; ask for more on the plan page`,
         };
       }
     }
@@ -538,15 +539,15 @@ export class Accounts extends DurableObject<Env> {
     return this.sql.exec("DELETE FROM linked_keys WHERE pubkey = ? AND sub = ?", pubkey, sub).rowsWritten > 0;
   }
 
-  async accountForKey(pubkey: string): Promise<{ sub: string; suspended: boolean } | null> {
+  async accountForKey(pubkey: string): Promise<{ sub: string; suspended: boolean; tier: Tier } | null> {
     const row = this.sql
-      .exec<{ sub: string; suspended: number }>(
-        `SELECT u.sub, u.suspended FROM linked_keys k JOIN users u ON u.sub = k.sub
+      .exec<{ sub: string; suspended: number; tier: string }>(
+        `SELECT u.sub, u.suspended, u.tier FROM linked_keys k JOIN users u ON u.sub = k.sub
          WHERE k.pubkey = ?`,
         pubkey,
       )
       .toArray()[0];
-    return row ? { sub: row.sub, suspended: row.suspended === 1 } : null;
+    return row ? { sub: row.sub, suspended: row.suspended === 1, tier: isTier(row.tier) ? row.tier : "free" } : null;
   }
 
   async linkedKeys(sub: string): Promise<{ pubkey: string; linkedAt: number }[]> {
@@ -569,7 +570,7 @@ export class Accounts extends DurableObject<Env> {
   ): Promise<{ ok: true; id: string } | { ok: false; message: string }> {
     const user = this.userRow(sub);
     if (!user) return { ok: false, message: "no account" };
-    const max = TIER_LIMITS[isTier(user.tier) ? user.tier : "free"].maxTokens;
+    const max = limitsFor(user.tier).maxTokens;
     const active = this.count(
       "SELECT COUNT(*) AS n FROM tokens WHERE sub = ? AND revoked_at IS NULL",
       sub,

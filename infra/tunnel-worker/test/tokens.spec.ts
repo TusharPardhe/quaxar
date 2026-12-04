@@ -79,12 +79,12 @@ describe("API tokens", () => {
         }),
       ),
     );
-    // Anonymous is 10/s per IP; the free tier is 20/s per token.
+    // Anonymous is 10/s per IP; the free tier is 25/s per token.
     expect(results.filter((x) => x.status === 200).length).toBeGreaterThan(10);
     const ok = results.find((x) => x.status === 200)!;
-    expect(ok.headers.get("x-quaxar-quota-limit")).toBe("50000");
+    expect(ok.headers.get("x-quaxar-quota-limit")).toBe("60000");
     // The node cannot fake the relay's quota headers.
-    expect(Number(ok.headers.get("x-quaxar-quota-remaining"))).toBeLessThan(50000);
+    expect(Number(ok.headers.get("x-quaxar-quota-remaining"))).toBeLessThan(60000);
     for (const f of r.frames) {
       const names = (f.headers as [string, string][]).map(([k]) => k);
       expect(names).not.toContain("authorization");
@@ -140,13 +140,13 @@ describe("API tokens", () => {
     const s = await signIn();
     const token = await createToken(s);
     const id = (await accountsStub().listTokens(s.sub))[0]!.id;
-    await accountsStub().addUsage([{ id, day: utcDay(Date.now()), n: 50_000 }]);
+    await accountsStub().addUsage([{ id, day: utcDay(Date.now()), n: 60_000 }]);
     const { peer, base } = await liveNode();
     const res = await fetchWorker(`${base}/`, { headers: { "x-quaxar-token": token } });
     expect(res.status).toBe(429);
     expect(Number(res.headers.get("retry-after"))).toBeGreaterThan(0);
     expect(Number(res.headers.get("retry-after"))).toBeLessThanOrEqual(86_400);
-    expect(res.headers.get("x-quaxar-quota-limit")).toBe("50000");
+    expect(res.headers.get("x-quaxar-quota-limit")).toBe("60000");
     expect(res.headers.get("x-quaxar-quota-remaining")).toBe("0");
     expect(await peer.silentFor(100)).toBe(true);
     peer.ws.close();
@@ -156,7 +156,7 @@ describe("API tokens", () => {
     const s = await signIn();
     const token = await createToken(s);
     const id = (await accountsStub().listTokens(s.sub))[0]!.id;
-    await accountsStub().addUsage([{ id, day: utcDay(Date.now()), n: 50_000 }]);
+    await accountsStub().addUsage([{ id, day: utcDay(Date.now()), n: 60_000 }]);
     await runInDurableObject(accountsStub(), (_i, state) => {
       state.storage.sql.exec("UPDATE users SET tier = 'standard' WHERE sub = ?", s.sub);
     });
@@ -164,7 +164,7 @@ describe("API tokens", () => {
     const r = autoRespond(peer);
     const res = await fetchWorker(`${base}/`, { headers: { "x-quaxar-token": token } });
     expect(res.status).toBe(200);
-    expect(res.headers.get("x-quaxar-quota-limit")).toBe("1000000");
+    expect(res.headers.get("x-quaxar-quota-limit")).toBe("800000");
     r.stop();
     peer.ws.close();
   });

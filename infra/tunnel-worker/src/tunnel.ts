@@ -51,16 +51,21 @@ export const H_PATH = "x-quaxar-path";
 /** SHA-256 (hex) of the client's API token, set by the Worker. */
 export const H_TOKEN = "x-quaxar-token-hash";
 
-export const NAME_RPS = 50;
+/** All requests per name per second (anonymous and every token together). */
+export const NAME_RPS = 500;
 /** Anonymous requests per client IP per name (tier table: 10/s). */
 export const IP_RPS = 10;
 /** Token lookups are cached this long; usage is flushed at most this often. */
 export const TOKEN_CACHE_MS = 60_000;
 export const USAGE_FLUSH_MS = 60_000;
 const MAX_TOKEN_ENTRIES = 10_000;
-export const MAX_CLIENT_WEBSOCKETS = 200;
-/** In-flight HTTP requests per name (the node caps streams at 256). */
-export const MAX_PENDING_HTTP = 256;
+/** Open client WebSockets per name. */
+export const MAX_CLIENT_WEBSOCKETS = 1000;
+/**
+ * In-flight HTTP requests per name. The node has its own stream cap
+ * (`max_streams`, 256 today) and answers 503 above it.
+ */
+export const MAX_PENDING_HTTP = 1024;
 /** Unauthenticated control connections waiting for a hello. */
 export const MAX_PENDING_CONTROL = 32;
 /** ... of which at most this many from one rate key (IPv4 or IPv6 /64). */
@@ -329,7 +334,7 @@ export class Tunnel extends DurableObject<Env> {
     const name = await this.myName();
     if (name === null) return this.fail(ws, att, "name_invalid", "no name");
 
-    let account: { sub: string; suspended: boolean } | null = null;
+    let account: { sub: string; suspended: boolean; tier: Tier } | null = null;
     try {
       account = await this.env.ACCOUNTS.getByName(ACCOUNTS_INSTANCE).accountForKey(key);
     } catch (e) {

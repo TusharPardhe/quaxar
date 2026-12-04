@@ -198,8 +198,9 @@ Relay side:
 - Ed25519 verification of the hello over a fresh random nonce (no replay).
 - Client requests: only `GET`, `POST`, `OPTIONS`; body over 1 MiB → 413;
   30 s timeout → 504; no tunnel → 502 with a plain message.
-- Per-name rate limit 50 requests/s and 200 concurrent WebSockets; per client
-  IP 10 requests/s per name for anonymous traffic (20 before the accounts
+- Per-name rate limit 500 requests/s and 1,000 concurrent client WebSockets
+  (50 and 200 before the 2026-12 pricing update); per client IP 10
+  requests/s per name for anonymous traffic (20 before the accounts
   addendum; see "API tokens and tiers"). Over → 429.
 - Responses: only these node headers reach the client: `content-type`,
   `etag`, `cache-control` (then replaced by `no-store`), `last-modified`,
@@ -223,8 +224,9 @@ Relay side:
   `ws_reject` status must be 400-599 (else 403). `ws_open` waits 10 s for
   `ws_accept`/`ws_reject` (then 504 and a `ws_close` to the node). Only
   `ws_open` carries `sec-websocket-protocol`; the relay does not negotiate
-  a subprotocol on the client's 101. At most 256 HTTP requests in flight
-  per name (else 429).
+  a subprotocol on the client's 101. At most 1,024 HTTP requests in flight
+  per name (else 429; 256 before the 2026-12 pricing update). The node's
+  own stream cap (`max_streams`, 256) still answers 503 above it.
 
 ## Node implementation notes
 
@@ -335,10 +337,15 @@ account gets a dashboard and API tokens with usage tiers (like Bithomp's
 `https://dashboard.quaxar.xyz` is served by the Worker itself (the name is
 reserved, so no tunnel can take it). Pages: sign in, overview (linked nodes,
 their names and status), API tokens (create, name, revoke; the secret is shown
-once), usage (requests per day per token for the last 30 days), plan (current
-tier, "request an upgrade" form with a reason), link-a-node approval page, and
-an admin page (only for emails in `ADMIN_EMAILS`) listing upgrade requests
-with approve/deny and a way to suspend an account.
+once), usage (requests per day per token for the last 30 days), plan (tier
+table with prices, current tier, "request an upgrade" form with a reason, and
+a comparison with other XRPL API providers), settings (account details, sign
+out, account deletion), link-a-node approval page, and an admin page inside
+settings (`/settings/admin`, only for emails in `ADMIN_EMAILS` with
+`email_verified`; `/admin` redirects there after the same check) listing
+upgrade requests with approve/deny and a way to suspend an account. The
+dashboard uses the quaxar.xyz header (with "Dashboard" as the current page),
+article column and footer; its sections are a tab row under the eyebrow.
 
 ### Google sign-in
 
@@ -424,12 +431,13 @@ A hello asking for a custom name from a key that is not linked to an active
 account gets `{"type":"error","code":"login_required","message":"custom names need a quaxar account: run quaxar public-url login"}`
 and close 1008. `login_required` is terminal for the node client (it stops
 and reports it, like `name_taken`). Random names are unchanged. An account can
-hold at most 3 custom names on the free plan (`name_limit` error code beyond
-that). Suspending an account takes its names offline (404) until
+hold at most 3 custom names on the free plan, more on paid tiers (see
+"API tokens and tiers"; `name_limit` error code beyond that). Suspending an account takes its names offline (404) until
 unsuspended; the names stay reserved for it.
 
 Relay details (implementation): `name_limit` is
-`{"type":"error","code":"name_limit","message":"an account can hold at most 3 custom names on the free plan"}`
+`{"type":"error","code":"name_limit","message":"an account on this plan can hold at most 3 custom names"}`
+(the number is the account's tier limit; nodes match on the code only)
 and close 1008. Names held before this addendum count as random.
 
 Suspension (since the 2026-12 audit, M2) is recorded in the `Registry`, on
@@ -455,12 +463,22 @@ Clients may send `x-quaxar-token: <token>` (or `Authorization: Bearer
 header and never forwards it to the node. Tokens are `qx_` + 32 random bytes
 base64url, stored as SHA-256 only, scoped to the account, revocable.
 
-| Tier | Requests/s per token | Requests/day per account | Active tokens | Price |
-|---|---|---|---|---|
-| anonymous (no token) | 10 per client IP per name | none (subject to name limits) | - | free |
-| free (signed in) | 20 | 50,000 | 5 | free |
-| standard | 50 | 1,000,000 | 20 | on request |
-| pro | 200 | 10,000,000 | 20 | on request |
+| Tier | Price/month | Requests/s per token | Requests/day per account | ≈ per month | Active tokens | Custom names | Linked keys |
+|---|---|---|---|---|---|---|---|
+| anonymous (no token) | free | 10 per client IP per name | none (subject to name limits) | - | - | - | - |
+| free (signed in) | $0 | 25 | 60,000 | 1.8M | 5 | 3 | 10 |
+| standard | $29 | 70 | 800,000 | 24M | 20 | 10 | 25 |
+| pro | $99 | 175 | 4,000,000 | 120M | 50 | 25 | 100 |
+| scale | $299 | 350 | 10,000,000 | 300M | 100 | 100 | 250 |
+| enterprise | custom | custom | custom | custom | custom | custom | custom |
+
+(2026-12 pricing update; before it: free 20/s, 50,000/day; standard 50/s,
+1,000,000/day; pro 200/s, 10,000,000/day; 20 tokens; 3 custom names and 10
+keys for every tier. The ids `free`, `standard`, `pro` are unchanged, so
+stored accounts keep their tier.) These tiers need Workers Paid; the cost
+model (about $0.50 per million proxied requests, so at most $12, $60 and
+$150 a month for a full Standard, Pro and Scale quota) is in the relay
+README, "Plans and costs".
 
 The daily quota is per account: requests of all its tokens on all names
 count together (since the 2026-12 audit, L5; it was per token, so an
@@ -468,7 +486,8 @@ account with many tokens got many quotas).
 
 An invalid or revoked token gets 401; an over-quota token 429 with
 `Retry-After` and `x-quaxar-quota-*` headers. Upgrades are requests that an
-admin approves on the admin page; there is no payment integration.
+admin approves on the admin page; there is no payment integration (payment
+is arranged by email after approval).
 Per-name limits from the earlier section still apply on top.
 
 Relay details (implementation):
@@ -481,8 +500,9 @@ Relay details (implementation):
   A token of a suspended account is a 401. If the token check itself is
   unavailable the relay answers 503 (fail closed).
 - The per-second limit is enforced per token per name (in that name's
-  `Tunnel` object), and the per-name 50 requests/s still caps it, so Pro's
-  200/s only applies across several names.
+  `Tunnel` object). The per-name total (500 requests/s, all traffic) is
+  above every tier's rate, so one token gets its full tier rate on one
+  name. (Before the update the per-name 50 requests/s capped every token.)
 - Each `Tunnel` caches a token lookup for 60 s and counts token requests in
   memory, flushing aggregated counts to the `Accounts` object at most once a
   minute. Each lookup also returns the account's total for today (all
