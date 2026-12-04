@@ -444,7 +444,7 @@ async function handlePost(c: Ctx, path: string): Promise<Response> {
       // A suspended account keeps its keys: unlinking (and relinking the key
       // elsewhere) must not be a way out of the suspension.
       if (user.suspended) {
-        return messagePage(c, 403, "Account suspended", "Suspended accounts cannot unlink nodes. Contact tpardhe@gmail.com.");
+        return messagePage(c, 403, "Account suspended", "Suspended accounts cannot unlink nodes. Contact team@quaxar.xyz.");
       }
       const key = form.get("key") ?? "";
       if (isPublicKey(key) && (await accounts(c.env).unlinkForUser(user.sub, key))) {
@@ -505,7 +505,7 @@ async function handlePost(c: Ctx, path: string): Promise<Response> {
 
     case "/account/delete": {
       if (user.suspended) {
-        return messagePage(c, 403, "Account suspended", "Suspended accounts cannot be deleted from the dashboard. Contact tpardhe@gmail.com.");
+        return messagePage(c, 403, "Account suspended", "Suspended accounts cannot be deleted from the dashboard. Contact team@quaxar.xyz.");
       }
       if ((form.get("confirm") ?? "").trim().toLowerCase() !== "delete") {
         return messagePage(c, 400, "Not deleted", 'Type "delete" in the box to confirm.');
@@ -616,8 +616,8 @@ async function overview(c: Ctx): Promise<Response> {
     200,
     "Overview",
     "/",
-    html`${user.suspended ? html`<p class="callout callout-danger" role="alert"><strong>This account is suspended.</strong> Its custom names are offline and its API tokens are refused. Contact tpardhe@gmail.com.</p>` : ""}
-    ${pageHead(html`Hello, ${user.name || user.email}`, html`Signed in as ${email(user.email)}. Account details, sign out and account deletion are under <a href="/settings">Settings</a>.`)}
+    html`${user.suspended ? html`<p class="callout callout-danger" role="alert"><strong>This account is suspended.</strong> Its custom names are offline and its API tokens are refused. Contact team@quaxar.xyz.</p>` : ""}
+    ${pageHead(html`Hello, ${user.name || user.email}`)}
     <dl class="ledger">
       <div><dt>Plan</dt><dd>${limits.label}</dd></div>
       <div><dt>Linked nodes</dt><dd>${keys.length}<span class="of"> / ${limits.maxLinkedKeys}</span></dd></div>
@@ -791,7 +791,7 @@ function tierRow(t: Tier, currentTier: Tier): Html {
   const l = TIER_LIMITS[t];
   const isCurrent = t === currentTier;
   return html`<tr${isCurrent ? raw(' class="is-current" aria-current="true"') : ""}>
-      <th scope="row" data-label="Tier"><span class="tier-name">${l.label}</span>${isCurrent ? html` <span class="tag tag-accent">Current</span>` : ""}</th>
+      <th scope="row" data-label="Tier"><span class="tier-label"><span class="tier-name">${l.label}</span>${isCurrent ? html`<span class="pill">Current</span>` : ""}</span></th>
       <td data-label="Price / month" class="num">${l.priceUsd === 0 ? "$0" : `$${l.priceUsd}`}</td>
       <td data-label="Requests / day" class="num">${formatNumber(l.perDay)}</td>
       <td data-label="≈ per month" class="num">${formatNumber(perMonth(t))}</td>
@@ -863,7 +863,7 @@ async function planPage(c: Ctx, error: string | null): Promise<Response> {
     html`${error ? html`<p class="callout callout-danger" role="alert">${error}</p>` : ""}
     ${pageHead(
       html`Your plan: ${TIER_LIMITS[user.tier].label}`,
-      html`Paid tiers are granted by an administrator on request. Payment is arranged by email after approval, from <a href="mailto:tpardhe@gmail.com">tpardhe@gmail.com</a>. There is no automatic billing.`,
+      html`Paid tiers are granted by an administrator on request. Payment is arranged by email after approval, from <a href="mailto:team@quaxar.xyz">team@quaxar.xyz</a>. There is no automatic billing.`,
     )}
     <section class="section" aria-labelledby="tiers-title">
       ${sectionTitle("tiers-title", 1, "Tiers")}
@@ -893,15 +893,15 @@ async function planPage(c: Ctx, error: string | null): Promise<Response> {
         </tbody></table></div>
       <p class="fine">The daily quota counts every token of the account on every name; it resets at 00:00 UTC. Linked nodes per account: ${TIERS.map(
         (t, i) => `${i > 0 ? ", " : ""}${TIER_LIMITS[t].label} ${formatNumber(TIER_LIMITS[t].maxLinkedKeys)}`,
-      )}. Each name also has a total limit for all its traffic: ${formatNumber(NAME_RPS)} requests/s, ${formatNumber(MAX_CLIENT_WEBSOCKETS)} client WebSockets and ${formatNumber(MAX_PENDING_HTTP)} requests in flight. Enterprise: write to <a href="mailto:tpardhe@gmail.com">tpardhe@gmail.com</a>.</p>
+      )}. Each name also has a total limit for all its traffic: ${formatNumber(NAME_RPS)} requests/s, ${formatNumber(MAX_CLIENT_WEBSOCKETS)} client WebSockets and ${formatNumber(MAX_PENDING_HTTP)} requests in flight. Enterprise: write to <a href="mailto:team@quaxar.xyz">team@quaxar.xyz</a>.</p>
     </section>
     <section class="section" aria-labelledby="upgrade-title">
       ${sectionTitle("upgrade-title", 2, "Request an upgrade")}
       ${pending
         ? html`<p class="callout">You have a pending request. We will look at it soon and write to you at ${email(user.email)}.</p>`
         : choices.length === 0
-          ? html`<p class="callout">You are on the largest tier. For more, write to <a href="mailto:tpardhe@gmail.com">tpardhe@gmail.com</a>.</p>`
-          : html`<p class="section-lede">An administrator reviews each request. Payment is arranged by email after approval: we write to ${email(user.email)} from tpardhe@gmail.com.</p>
+          ? html`<p class="callout">You are on the largest tier. For more, write to <a href="mailto:team@quaxar.xyz">team@quaxar.xyz</a>.</p>`
+          : html`<p class="section-lede">An administrator reviews each request. Payment is arranged by email after approval: we write to ${email(user.email)} from team@quaxar.xyz.</p>
         <form method="post" action="/plan/upgrade" class="form-stack">${csrfField(c)}
           <div class="field">
             <label for="tier">Tier</label>
@@ -949,7 +949,7 @@ function settingsPage(c: Ctx): Response {
     200,
     "Settings",
     "/settings",
-    html`${user.suspended ? html`<p class="callout callout-danger" role="alert"><strong>This account is suspended.</strong> It cannot be deleted from the dashboard. Contact tpardhe@gmail.com.</p>` : ""}
+    html`${user.suspended ? html`<p class="callout callout-danger" role="alert"><strong>This account is suspended.</strong> It cannot be deleted from the dashboard. Contact team@quaxar.xyz.</p>` : ""}
     ${pageHead("Settings", "Your account, this session, and deleting the account.")}
     <section class="section" aria-labelledby="account-title">
       ${sectionTitle("account-title", 1, "Account")}
@@ -1105,8 +1105,7 @@ async function adminPage(c: Ctx): Promise<Response> {
     200,
     "Admin",
     "/settings",
-    html`<p class="back-link"><a href="/settings">← Settings</a></p>
-    ${pageHead("Admin", "Upgrade requests and accounts. Only accounts in ADMIN_EMAILS with a verified email see this page.")}
+    html`    ${pageHead("Admin", "Upgrade requests and accounts. Only accounts in ADMIN_EMAILS with a verified email see this page.")}
     <dl class="ledger ledger-3">
       <div><dt>Pending requests</dt><dd>${pending.length}</dd></div>
       <div><dt>Accounts</dt><dd>${users.length}</dd></div>
@@ -1200,7 +1199,7 @@ function privacyBody(env: Env): Html {
   <h2>Deleting your data</h2>
   <p>Sign in and use "Delete my account" on the Settings page. It removes your account, sessions, tokens, usage records and upgrade requests at once, unlinks your nodes and frees your custom names. You can also email us.</p>
   <h2>Contact</h2>
-  <p><a href="mailto:tpardhe@gmail.com">tpardhe@gmail.com</a></p>
+  <p><a href="mailto:team@quaxar.xyz">team@quaxar.xyz</a></p>
 </article>`;
 }
 
@@ -1214,6 +1213,6 @@ function termsBody(env: Env): Html {
     <li>Limits, tiers and prices can change; the current ones are on the plan page. Paid tiers are granted by an administrator on request, and payment is arranged by email after approval. There is no automatic billing.</li>
     <li>You can delete your account at any time from the Settings page.</li>
   </ul>
-  <p>Questions: <a href="mailto:tpardhe@gmail.com">tpardhe@gmail.com</a>. See also the <a href="/privacy">privacy notice</a>.</p>
+  <p>Questions: <a href="mailto:team@quaxar.xyz">team@quaxar.xyz</a>. See also the <a href="/privacy">privacy notice</a>.</p>
 </article>`;
 }

@@ -80,10 +80,10 @@ describe("dashboard pages", () => {
 
   it("privacy and terms are public, honest and give the contact", async () => {
     const privacy = await (await get("/privacy")).text();
-    for (const s of ["Google account id", "email address", "profile picture", "public keys", "hash", "Request counts", "do not sell", "Delete my account", "tpardhe@gmail.com"]) {
+    for (const s of ["Google account id", "email address", "profile picture", "public keys", "hash", "Request counts", "do not sell", "Delete my account", "team@quaxar.xyz"]) {
       expect(privacy).toContain(s);
     }
-    expect(await (await get("/terms")).text()).toContain("tpardhe@gmail.com");
+    expect(await (await get("/terms")).text()).toContain("team@quaxar.xyz");
   });
 
   it("never redirects to a user-supplied location", async () => {
@@ -185,7 +185,7 @@ describe("admin", () => {
     // On the admin page, Settings is the current tab.
     const page = await (await get("/settings/admin", admin)).text();
     expect(page).toContain('<a href="/settings" aria-current="page">Settings</a>');
-    expect(page).toContain('<a href="/settings">← Settings</a>');
+    expect(page).not.toContain("← Settings");
     expect(page).not.toContain("sub-tabs");
     expect(page).toContain("Pending upgrade requests");
   });
@@ -324,6 +324,12 @@ describe("settings", () => {
       'href="/settings"',
       'class="nav-site" href="https://quaxar.xyz/"',
     ]);
+    // No eyebrow, no "signed in as" line: the heading comes right after the header.
+    for (const path of ["/", "/tokens", "/usage", "/plan", "/settings"]) {
+      const body = /<main[\s\S]*<\/main>/.exec(await (await get(path, s)).text())![0];
+      expect(body, path).not.toContain('class="kicker"');
+      expect(body, path).not.toContain("Signed in as");
+    }
     // No second navigation bar under the header.
     const main = /<main[\s\S]*<\/main>/.exec(page)![0];
     expect(main).not.toContain('aria-label="Dashboard"');
