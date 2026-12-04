@@ -929,12 +929,16 @@ async function planPage(c: Ctx, error: string | null): Promise<Response> {
   );
 }
 
-/** Account / Admin row inside Settings. Admin only: everyone else sees no row. */
-function settingsTabs(c: Ctx, active: "/settings" | "/settings/admin"): Html | "" {
+/** Admin entry inside Settings: a section with one link, admins only. */
+function adminSection(c: Ctx): Html | "" {
   if (!isAdmin(c.user, c.env)) return "";
-  const link = (href: string, label: string) =>
-    html`<a href="${href}"${active === href ? raw(' aria-current="page"') : ""}>${label}</a>`;
-  return html`<nav class="sub-tabs" aria-label="Settings">${link("/settings", "Account")}${link("/settings/admin", "Admin")}</nav>`;
+  return html`<section class="section" aria-labelledby="admin-title">
+      ${sectionTitle("admin-title", 4, "Admin")}
+      <div class="split">
+        <p class="split-copy">Upgrade requests and accounts. Shown because your verified email is an admin email.</p>
+        <a class="btn-secondary" href="/settings/admin">Open admin</a>
+      </div>
+    </section>`;
 }
 
 function settingsPage(c: Ctx): Response {
@@ -945,8 +949,7 @@ function settingsPage(c: Ctx): Response {
     200,
     "Settings",
     "/settings",
-    html`${settingsTabs(c, "/settings")}
-    ${user.suspended ? html`<p class="callout callout-danger" role="alert"><strong>This account is suspended.</strong> It cannot be deleted from the dashboard. Contact tpardhe@gmail.com.</p>` : ""}
+    html`${user.suspended ? html`<p class="callout callout-danger" role="alert"><strong>This account is suspended.</strong> It cannot be deleted from the dashboard. Contact tpardhe@gmail.com.</p>` : ""}
     ${pageHead("Settings", "Your account, this session, and deleting the account.")}
     <section class="section" aria-labelledby="account-title">
       ${sectionTitle("account-title", 1, "Account")}
@@ -988,7 +991,8 @@ function settingsPage(c: Ctx): Response {
           <button type="submit" class="btn-danger">Delete my account</button>
         </form>
       </div>
-    </section>`,
+    </section>
+    ${adminSection(c)}`,
   );
 }
 
@@ -1101,7 +1105,7 @@ async function adminPage(c: Ctx): Promise<Response> {
     200,
     "Admin",
     "/settings",
-    html`${settingsTabs(c, "/settings/admin")}
+    html`<p class="back-link"><a href="/settings">← Settings</a></p>
     ${pageHead("Admin", "Upgrade requests and accounts. Only accounts in ADMIN_EMAILS with a verified email see this page.")}
     <dl class="ledger ledger-3">
       <div><dt>Pending requests</dt><dd>${pending.length}</dd></div>
