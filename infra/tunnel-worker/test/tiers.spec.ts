@@ -3,7 +3,9 @@ import { runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import {
   BH_BASIC,
+  BH_ENTERPRISE,
   BH_FREE,
+  BH_PREMIUM,
   BH_STANDARD,
   PRICE_POINTS,
   QN_ACCELERATE,
@@ -16,6 +18,7 @@ import {
   times,
 } from "../src/compare";
 import { REGISTRY_INSTANCE } from "../src/registry";
+import { IP_RPS, MAX_CLIENT_WEBSOCKETS, MAX_PENDING_HTTP, NAME_RPS } from "../src/tunnel";
 import { TIERS, TIER_LIMITS, isTier, perMonth, utcDay, type Tier } from "../src/tiers";
 import { get, post, signIn, type Session } from "./google";
 import { accountsStub, connectNode, fetchWorker, freshIp, freshName, linkKey, linkStart, newKeypair, readyNode, type Peer, type Frame } from "./helpers";
@@ -56,15 +59,23 @@ describe("tier table", () => {
   it("has exactly the published tiers and limits", () => {
     expect(TIERS).toEqual(["free", "standard", "pro", "scale"]);
     expect(TIER_LIMITS).toEqual({
-      free: { label: "Free", priceUsd: 0, rps: 25, perDay: 60_000, maxTokens: 5, maxCustomNames: 3, maxLinkedKeys: 10 },
-      standard: { label: "Standard", priceUsd: 29, rps: 70, perDay: 800_000, maxTokens: 20, maxCustomNames: 10, maxLinkedKeys: 25 },
-      pro: { label: "Pro", priceUsd: 99, rps: 175, perDay: 4_000_000, maxTokens: 50, maxCustomNames: 25, maxLinkedKeys: 100 },
-      scale: { label: "Scale", priceUsd: 299, rps: 350, perDay: 10_000_000, maxTokens: 100, maxCustomNames: 100, maxLinkedKeys: 250 },
+      free: { label: "Free", priceUsd: 0, rps: 5, perDay: 10_000, maxTokens: 3, maxCustomNames: 1, maxLinkedKeys: 3 },
+      standard: { label: "Standard", priceUsd: 19, rps: 20, perDay: 100_000, maxTokens: 10, maxCustomNames: 5, maxLinkedKeys: 10 },
+      pro: { label: "Pro", priceUsd: 49, rps: 40, perDay: 400_000, maxTokens: 25, maxCustomNames: 15, maxLinkedKeys: 25 },
+      scale: { label: "Scale", priceUsd: 149, rps: 80, perDay: 1_000_000, maxTokens: 50, maxCustomNames: 50, maxLinkedKeys: 100 },
     });
-    expect(TIERS.map(perMonth)).toEqual([1_800_000, 24_000_000, 120_000_000, 300_000_000]);
+    expect(TIERS.map(perMonth)).toEqual([300_000, 3_000_000, 12_000_000, 30_000_000]);
     // Stored accounts keep working: the old ids are still tiers.
     for (const t of ["free", "standard", "pro", "scale"]) expect(isTier(t)).toBe(true);
     expect(isTier("enterprise")).toBe(false);
+  });
+
+  it("no tier's per-token rate exceeds the per-name total", () => {
+    expect(NAME_RPS).toBe(100);
+    expect(MAX_CLIENT_WEBSOCKETS).toBe(200);
+    expect(MAX_PENDING_HTTP).toBe(128);
+    expect(IP_RPS).toBe(5);
+    for (const t of TIERS) expect(TIER_LIMITS[t].rps).toBeLessThan(NAME_RPS);
   });
 
   it("worst-case relay cost at $0.50 per million requests stays under the price", () => {
@@ -72,9 +83,9 @@ describe("tier table", () => {
       const cost = (perMonth(t) / 1_000_000) * 0.5;
       if (t !== "free") expect(cost).toBeLessThan(TIER_LIMITS[t].priceUsd);
     }
-    expect((perMonth("standard") / 1e6) * 0.5).toBe(12);
-    expect((perMonth("pro") / 1e6) * 0.5).toBe(60);
-    expect((perMonth("scale") / 1e6) * 0.5).toBe(150);
+    expect((perMonth("standard") / 1e6) * 0.5).toBe(1.5);
+    expect((perMonth("pro") / 1e6) * 0.5).toBe(6);
+    expect((perMonth("scale") / 1e6) * 0.5).toBe(15);
   });
 });
 
@@ -90,23 +101,54 @@ describe("comparison figures", () => {
   });
 
   it("computes the stated differences", () => {
+    // Calls ratio vs Quicknode, from requests/day x 30 and credits / 40.
+    expect(perMonth("free") / QN_TRIAL.perMonth).toBe(1.2);
+    expect(times(300_000, 250_000)).toBe("1.2×");
+    expect(times(3_000_000, 2_000_000)).toBe("1.5×");
+    expect(3_000_000 / 2_000_000).toBe(1.5);
+    expect(12_000_000 / 11_250_000).toBeCloseTo(1.0667, 4);
+    expect(times(12_000_000, 11_250_000)).toBe("1.1×");
+    expect(30_000_000 / 23_750_000).toBeCloseTo(1.2632, 4);
+    expect(times(30_000_000, 23_750_000)).toBe("1.3×");
     expect(times(24_000_000, 2_000_000)).toBe("12×");
     expect(times(120_000_000, 11_250_000)).toBe("10.7×");
-    expect(times(300_000_000, 23_750_000)).toBe("12.6×");
     expect(percentMore(70, 50)).toBe("+40%");
-    expect(percentMore(175, 125)).toBe("+40%");
-    expect(percentMore(350, 250)).toBe("+40%");
-    expect(percentMore(25, 15)).toBe("+67%");
-    expect(percentCheaper(29, 49)).toBe("41% cheaper");
-    expect(percentCheaper(99, 249)).toBe("60% cheaper");
-    expect(percentCheaper(299, 499)).toBe("40% cheaper");
+    expect(percentCheaper(19, 49)).toBe("61% cheaper");
+    expect(percentCheaper(49, 249)).toBe("80% cheaper");
+    expect(percentCheaper(149, 499)).toBe("70% cheaper");
+    // Our requests/s is lower than Quicknode's at every price point.
+    for (const p of PRICE_POINTS) expect(TIER_LIMITS[p.tier].rps).toBeLessThan(p.quicknode.rps);
     const phrases = PRICE_POINTS.map((p) => differences(p)[0]!.phrases.join(", "));
     expect(phrases).toEqual([
-      "7.2× the calls in the trial month, and the free quota does not end, +67% requests/s",
-      "12× the calls, +40% requests/s, 41% cheaper",
-      "10.7× the calls, +40% requests/s, 60% cheaper",
-      "12.6× the calls, +40% requests/s, 40% cheaper",
+      "1.2× the calls of the trial month, every month",
+      "1.5× the calls, 61% cheaper",
+      "1.1× the calls, 80% cheaper",
+      "1.3× the calls, 70% cheaper",
     ]);
+    // No requests/s phrase where ours is lower.
+    for (const p of PRICE_POINTS) {
+      for (const d of differences(p)) {
+        const hasRps = d.phrases.some((x) => x.includes("requests/s"));
+        expect(hasRps, `${p.tier} vs ${d.against.plan}`).toBe(TIER_LIMITS[p.tier].rps > d.against.rps);
+      }
+    }
+    // Bithomp: per-day ratio and rate ratio.
+    const bh = PRICE_POINTS.flatMap((p) => differences(p).slice(1).map((d) => `${d.against.plan}: ${d.phrases.join(", ")}`));
+    expect(bh).toEqual([
+      "Free (non-commercial): 20× the requests per day, 60× the requests/s",
+      "Basic: 3.3× the requests per day, 12× the requests/s",
+      "Standard: 3.3× the requests per day, 6× the requests/s",
+      "Premium: 3.3× the requests per day, 4.8× the requests/s",
+      "Enterprise: 1.7× the requests per day, 2.4× the requests/s",
+    ]);
+    expect(times(perMonth("free"), BH_FREE.perMonth)).toBe("20×");
+    expect(times(TIER_LIMITS.free.rps, BH_FREE.rps)).toBe("60×");
+    expect(times(perMonth("standard"), BH_BASIC.perMonth)).toBe("3.3×");
+    expect(times(TIER_LIMITS.standard.rps, BH_BASIC.rps)).toBe("12×");
+    expect(times(TIER_LIMITS.pro.rps, BH_STANDARD.rps)).toBe("6×");
+    expect(times(TIER_LIMITS.scale.rps, BH_PREMIUM.rps)).toBe("4.8×");
+    expect(times(perMonth("scale"), BH_ENTERPRISE.perMonth)).toBe("1.7×");
+    expect(times(TIER_LIMITS.scale.rps, BH_ENTERPRISE.rps)).toBe("2.4×");
   });
 
   it("the plan page shows the tiers, the current one and the comparison with sources", async () => {
@@ -114,17 +156,21 @@ describe("comparison figures", () => {
     await setTier(s.sub, "pro");
     const page = await (await get("/plan", s)).text();
     for (const text of [
-      "$29", "$99", "$299", "800,000", "4,000,000", "10,000,000", "24,000,000", "120,000,000", "300,000,000",
+      "$19", "$49", "$149", "10,000", "100,000", "400,000", "1,000,000", "300,000", "3,000,000", "12,000,000", "30,000,000",
       "Enterprise", "custom", "Payment is arranged by email after approval", "team@quaxar.xyz",
       "How this compares", "December 2026",
-      "12× the calls", "+40% requests/s", "41% cheaper", "10.7× the calls", "60% cheaper", "12.6× the calls", "40% cheaper", "+67% requests/s",
+      "1.2× the calls of the trial month, every month", "1.5× the calls, 61% cheaper", "1.1× the calls, 80% cheaper", "1.3× the calls, 70% cheaper",
+      "20× the requests per day, 60× the requests/s", "1.7× the requests per day, 2.4× the requests/s",
       "Quicknode Build", "Quicknode Accelerate", "Quicknode Scale", "Quicknode Free trial",
       "Bithomp Basic", "Bithomp Free (non-commercial)", "2,000,000", "11,250,000", "23,750,000", "250,000",
       "https://www.quicknode.com/pricing", "https://www.quicknode.com/api-credits/xrp", "https://docs.bithomp.com/",
-      "community-run quaxar nodes", "500 requests/s", "1,000 client WebSockets", "1,024 requests in flight",
+      "community-run quaxar nodes", "100 requests/s", "200 client WebSockets", "128 requests in flight", "5 per IP per name",
+      "Limits are sized to what one quaxar node serves without affecting consensus: about 500 heavy or 2,200 light read requests a second on 4 cores, of which public URLs may use at most 100 a second per name.",
     ]) {
       expect(page, text).toContain(text);
     }
+    // Our rates are lower than Quicknode's, so no "+N% requests/s" phrase.
+    expect(page).not.toMatch(/[+-]\d+% requests\/s/);
     // Exactly one tier row is the current one, and it is Pro.
     const current = [...page.matchAll(/<tr class="is-current" aria-current="true">\s*<th[^>]*><span class="tier-label"><span class="tier-name">([^<]+)<\/span><span class="pill">Current<\/span>/g)];
     expect(current.map((m) => m[1])).toEqual(["Pro"]);
@@ -147,7 +193,7 @@ describe("comparison figures", () => {
 });
 
 describe("limits per tier", () => {
-  it("active tokens: free 5, standard 20, pro 50, scale 100", async () => {
+  it("active tokens: free 3, standard 10, pro 25, scale 50", async () => {
     for (const tier of TIERS) {
       const s = await signIn();
       await setTier(s.sub, tier);
@@ -177,43 +223,39 @@ describe("limits per tier", () => {
     }
   });
 
-  it("custom names end to end: a standard account gets a 4th name, a free one does not", async () => {
-    const sub = await linkKey(await newKeypair());
-    const peers = [];
-    for (let i = 0; i < 3; i++) {
-      const kp = await newKeypair();
-      await linkKey(kp, sub);
-      peers.push((await readyNode(kp, { name: freshName(), link: false })).peer);
-    }
-    const fourth = await newKeypair();
-    await linkKey(fourth, sub);
-    const refused = await connectNode(fourth, { name: freshName(), link: false });
+  it("custom names end to end: a standard account gets a 2nd name, a free one does not", async () => {
+    const kp0 = await newKeypair();
+    const sub = await linkKey(kp0);
+    const peers = [(await readyNode(kp0, { name: freshName(), link: false })).peer];
+    const second = await newKeypair();
+    await linkKey(second, sub);
+    const refused = await connectNode(second, { name: freshName(), link: false });
     expect(refused.reply).toMatchObject({ type: "error", code: "name_limit" });
     await setTier(sub, "standard");
-    const ok = await readyNode(fourth, { name: freshName(), link: false });
+    const ok = await readyNode(second, { name: freshName(), link: false });
     expect(ok.name).toBeTruthy();
     ok.peer.ws.close();
     for (const p of peers) p.ws.close();
   });
 
-  it("linked nodes: free 10, then more after an upgrade", async () => {
+  it("linked nodes: free 3, then more after an upgrade", async () => {
     const s = await signIn();
-    for (let i = 0; i < 10; i++) await linkKey(`key-${s.sub}-${i}`.padEnd(43, "A"), s.sub);
+    for (let i = 0; i < 3; i++) await linkKey(`key-${s.sub}-${i}`.padEnd(43, "A"), s.sub);
     const approve = async () => {
       const st = await linkStart(await newKeypair());
       return post("/link/approve", { code: st.user_code }, s);
     };
     const refused = await approve();
     expect(refused.status).toBe(400);
-    expect(await refused.text()).toContain("at most 10 nodes");
+    expect(await refused.text()).toContain("at most 3 nodes");
     await setTier(s.sub, "standard");
     expect((await approve()).status).toBe(200);
-    expect(await accountsStub().linkedKeys(s.sub)).toHaveLength(11);
+    expect(await accountsStub().linkedKeys(s.sub)).toHaveLength(4);
   });
 });
 
 describe("per-token rate on one name", () => {
-  it("a Scale token gets more than the old 50/s name cap, within its 350/s", async () => {
+  it("a Scale token gets more than the Standard 20/s, within its 80/s", async () => {
     const s = await signIn();
     await setTier(s.sub, "scale");
     const token = await createToken(s, "scale");
@@ -221,29 +263,29 @@ describe("per-token rate on one name", () => {
     const stop = autoRespond(peer);
     const started = Date.now();
     const results = await Promise.all(
-      Array.from({ length: 450 }, () => fetchWorker(`https://${name}.quaxar.xyz/`, { headers: { "x-quaxar-token": token } })),
+      Array.from({ length: 150 }, () => fetchWorker(`https://${name}.quaxar.xyz/`, { headers: { "x-quaxar-token": token } })),
     );
     const refill = Math.ceil(((Date.now() - started) / 1000) * TIER_LIMITS.scale.rps);
     const ok = results.filter((r) => r.status === 200).length;
-    expect(ok).toBeGreaterThan(50);
+    expect(ok).toBeGreaterThan(TIER_LIMITS.standard.rps);
     expect(ok).toBeLessThanOrEqual(TIER_LIMITS.scale.rps + refill);
-    expect(results.find((r) => r.status === 200)!.headers.get("x-quaxar-quota-limit")).toBe("10000000");
+    expect(results.find((r) => r.status === 200)!.headers.get("x-quaxar-quota-limit")).toBe("1000000");
     stop();
     peer.ws.close();
   });
 
-  it("a Free token is held to 25/s", async () => {
+  it("a Free token is held to 5/s", async () => {
     const s = await signIn();
     const token = await createToken(s, "free");
     const { peer, name } = await readyNode(await newKeypair(), { name: null });
     const stop = autoRespond(peer);
     const started = Date.now();
     const results = await Promise.all(
-      Array.from({ length: 60 }, () => fetchWorker(`https://${name}.quaxar.xyz/`, { headers: { "x-quaxar-token": token } })),
+      Array.from({ length: 30 }, () => fetchWorker(`https://${name}.quaxar.xyz/`, { headers: { "x-quaxar-token": token } })),
     );
     const refill = Math.ceil(((Date.now() - started) / 1000) * TIER_LIMITS.free.rps);
     const ok = results.filter((r) => r.status === 200).length;
-    expect(ok).toBeGreaterThan(10);
+    expect(ok).toBeGreaterThan(0);
     expect(ok).toBeLessThanOrEqual(TIER_LIMITS.free.rps + refill);
     expect(results.some((r) => r.status === 429)).toBe(true);
     expect(utcDay(Date.now())).toMatch(/^\d{4}-\d{2}-\d{2}$/);

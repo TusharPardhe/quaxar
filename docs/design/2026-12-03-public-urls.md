@@ -198,10 +198,14 @@ Relay side:
 - Ed25519 verification of the hello over a fresh random nonce (no replay).
 - Client requests: only `GET`, `POST`, `OPTIONS`; body over 1 MiB → 413;
   30 s timeout → 504; no tunnel → 502 with a plain message.
-- Per-name rate limit 500 requests/s and 1,000 concurrent client WebSockets
-  (50 and 200 before the 2026-12 pricing update); per client IP 10
-  requests/s per name for anonymous traffic (20 before the accounts
-  addendum; see "API tokens and tiers"). Over → 429.
+- Per-name rate limit 100 requests/s and 200 concurrent client WebSockets,
+  sized to measured node capacity on 2026-12-04 (about 500 heavy or 2,200
+  light read requests/s on 4 cores; public traffic for one name may use at
+  most ~20% of heavy capacity; see the relay README, "Capacity"). Before:
+  500 and 1,000 (2026-12 pricing update), 50 and 200 originally. Per client
+  IP 5 requests/s per name for anonymous traffic (10 before the capacity
+  update, 20 before the accounts addendum; see "API tokens and tiers").
+  Over → 429.
 - Responses: only these node headers reach the client: `content-type`,
   `etag`, `cache-control` (then replaced by `no-store`), `last-modified`,
   `vary`, `retry-after`. Everything else (`Set-Cookie`, `Clear-Site-Data`,
@@ -224,8 +228,9 @@ Relay side:
   `ws_reject` status must be 400-599 (else 403). `ws_open` waits 10 s for
   `ws_accept`/`ws_reject` (then 504 and a `ws_close` to the node). Only
   `ws_open` carries `sec-websocket-protocol`; the relay does not negotiate
-  a subprotocol on the client's 101. At most 1,024 HTTP requests in flight
-  per name (else 429; 256 before the 2026-12 pricing update). The node's
+  a subprotocol on the client's 101. At most 128 HTTP requests in flight
+  per name (else 429; 1,024 before the capacity update, 256 before the
+  2026-12 pricing update; memory is the node's tightest resource). The node's
   own stream cap (`max_streams`, 256) still answers 503 above it.
 
 ## Node implementation notes
@@ -465,19 +470,25 @@ base64url, stored as SHA-256 only, scoped to the account, revocable.
 
 | Tier | Price/month | Requests/s per token | Requests/day per account | ≈ per month | Active tokens | Custom names | Linked keys |
 |---|---|---|---|---|---|---|---|
-| anonymous (no token) | free | 10 per client IP per name | none (subject to name limits) | - | - | - | - |
-| free (signed in) | $0 | 25 | 60,000 | 1.8M | 5 | 3 | 10 |
-| standard | $29 | 70 | 800,000 | 24M | 20 | 10 | 25 |
-| pro | $99 | 175 | 4,000,000 | 120M | 50 | 25 | 100 |
-| scale | $299 | 350 | 10,000,000 | 300M | 100 | 100 | 250 |
+| anonymous (no token) | free | 5 per client IP per name | none (subject to name limits) | - | - | - | - |
+| free (signed in) | $0 | 5 | 10,000 | 300,000 | 3 | 1 | 3 |
+| standard | $19 | 20 | 100,000 | 3,000,000 | 10 | 5 | 10 |
+| pro | $49 | 40 | 400,000 | 12,000,000 | 25 | 15 | 25 |
+| scale | $149 | 80 | 1,000,000 | 30,000,000 | 50 | 50 | 100 |
 | enterprise | custom | custom | custom | custom | custom | custom | custom |
 
-(2026-12 pricing update; before it: free 20/s, 50,000/day; standard 50/s,
+Enterprise: write to team@quaxar.xyz.
+
+(Capacity update, 2026-12-04: sized to measured node capacity, see the
+relay README, "Capacity". Before it: free $0, 25/s, 60,000/day, 5 tokens,
+3 names, 10 keys; standard $29, 70/s, 800,000/day, 20, 10, 25; pro $99,
+175/s, 4,000,000/day, 50, 25, 100; scale $299, 350/s, 10,000,000/day, 100,
+100, 250. Before the 2026-12 pricing update: free 20/s, 50,000/day; standard 50/s,
 1,000,000/day; pro 200/s, 10,000,000/day; 20 tokens; 3 custom names and 10
 keys for every tier. The ids `free`, `standard`, `pro` are unchanged, so
 stored accounts keep their tier.) These tiers need Workers Paid; the cost
-model (about $0.50 per million proxied requests, so at most $12, $60 and
-$150 a month for a full Standard, Pro and Scale quota) is in the relay
+model (about $0.50 per million proxied requests, so at most $1.50, $6 and
+$15 a month for a full Standard, Pro and Scale quota) is in the relay
 README, "Plans and costs".
 
 The daily quota is per account: requests of all its tokens on all names
@@ -500,9 +511,10 @@ Relay details (implementation):
   A token of a suspended account is a 401. If the token check itself is
   unavailable the relay answers 503 (fail closed).
 - The per-second limit is enforced per token per name (in that name's
-  `Tunnel` object). The per-name total (500 requests/s, all traffic) is
-  above every tier's rate, so one token gets its full tier rate on one
-  name. (Before the update the per-name 50 requests/s capped every token.)
+  `Tunnel` object). The per-name total (100 requests/s, all traffic) is
+  above every tier's rate (at most 80/s), so one token gets its full tier
+  rate on one name. (Before the 2026-12 pricing update the per-name 50
+  requests/s capped every token.)
 - Each `Tunnel` caches a token lookup for 60 s and counts token requests in
   memory, flushing aggregated counts to the `Accounts` object at most once a
   minute. Each lookup also returns the account's total for today (all
@@ -513,4 +525,4 @@ Relay details (implementation):
   object is restarted. Revocations, suspensions and tier changes take effect
   within 60 s.
 - A token lookup that is not cached is charged to the client IP's anonymous
-  bucket (10/s), so random tokens cannot flood `Accounts`.
+  bucket (5/s), so random tokens cannot flood `Accounts`.

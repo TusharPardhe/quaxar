@@ -109,22 +109,21 @@ export function differences(p: PricePoint): { against: OtherPlan; phrases: strin
   const month = perMonth(p.tier);
   const out: { against: OtherPlan; phrases: string[] }[] = [];
   const qn = p.quicknode;
+  // A requests/s phrase only where ours is higher; the table shows both rates.
+  const rpsPhrase = (theirs: number, phrase: string): string[] => (l.rps > theirs ? [phrase] : []);
   const qnPhrases =
     qn.priceUsd === 0
-      ? [
-          `${times(month, qn.perMonth)} the calls in the trial month, and the free quota does not end`,
-          `${percentMore(l.rps, qn.rps)} requests/s`,
-        ]
+      ? [`${times(month, qn.perMonth)} the calls of the trial month, every month`, ...rpsPhrase(qn.rps, `${percentMore(l.rps, qn.rps)} requests/s`)]
       : [
           `${times(month, qn.perMonth)} the calls`,
-          `${percentMore(l.rps, qn.rps)} requests/s`,
+          ...rpsPhrase(qn.rps, `${percentMore(l.rps, qn.rps)} requests/s`),
           percentCheaper(l.priceUsd, qn.priceUsd ?? 0),
         ];
   out.push({ against: qn, phrases: qnPhrases });
   for (const b of p.bithomp) {
     out.push({
       against: b,
-      phrases: [`${times(month, b.perMonth)} the requests per day`, `${times(l.rps, b.rps)} the requests/s`],
+      phrases: [`${times(month, b.perMonth)} the requests per day`, ...rpsPhrase(b.rps, `${times(l.rps, b.rps)} the requests/s`)],
     });
   }
   return out;

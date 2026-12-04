@@ -41,20 +41,20 @@ describe("custom names need an account", () => {
     peer.ws.close();
   });
 
-  it("name_limit at the 4th custom name of one account", async () => {
+  it("name_limit at the 2nd custom name of a free account", async () => {
     const sub = freshSub();
     const peers = [];
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < 1; i++) {
       const kp = await newKeypair();
       await linkKey(kp, sub);
       peers.push((await readyNode(kp, { name: freshName(), link: false })).peer);
     }
-    const fourth = await newKeypair();
-    await linkKey(fourth, sub);
-    const { reply, peer } = await connectNode(fourth, { name: freshName(), link: false });
+    const second = await newKeypair();
+    await linkKey(second, sub);
+    const { reply, peer } = await connectNode(second, { name: freshName(), link: false });
     expect(reply).toMatchObject({ type: "error", code: "name_limit" });
     expect((await peer.closed).code).toBe(1008);
-    // A key that already holds one of the 3 can reconnect to it.
+    // A key that already holds the name can reconnect to it.
     for (const p of peers) p.ws.close();
   });
 

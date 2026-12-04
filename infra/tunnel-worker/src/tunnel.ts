@@ -51,21 +51,24 @@ export const H_PATH = "x-quaxar-path";
 /** SHA-256 (hex) of the client's API token, set by the Worker. */
 export const H_TOKEN = "x-quaxar-token-hash";
 
-/** All requests per name per second (anonymous and every token together). */
-export const NAME_RPS = 500;
-/** Anonymous requests per client IP per name (tier table: 10/s). */
-export const IP_RPS = 10;
+/**
+ * All requests per name per second (anonymous and every token together):
+ * about 20% of what one 4-core node serves for heavy reads (README "Capacity").
+ */
+export const NAME_RPS = 100;
+/** Anonymous requests per client IP per name (tier table: 5/s). */
+export const IP_RPS = 5;
 /** Token lookups are cached this long; usage is flushed at most this often. */
 export const TOKEN_CACHE_MS = 60_000;
 export const USAGE_FLUSH_MS = 60_000;
 const MAX_TOKEN_ENTRIES = 10_000;
 /** Open client WebSockets per name. */
-export const MAX_CLIENT_WEBSOCKETS = 1000;
+export const MAX_CLIENT_WEBSOCKETS = 200;
 /**
  * In-flight HTTP requests per name. The node has its own stream cap
  * (`max_streams`, 256 today) and answers 503 above it.
  */
-export const MAX_PENDING_HTTP = 1024;
+export const MAX_PENDING_HTTP = 128;
 /** Unauthenticated control connections waiting for a hello. */
 export const MAX_PENDING_CONTROL = 32;
 /** ... of which at most this many from one rate key (IPv4 or IPv6 /64). */
