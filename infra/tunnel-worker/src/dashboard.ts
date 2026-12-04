@@ -894,6 +894,7 @@ async function planPage(c: Ctx, error: string | null): Promise<Response> {
       <p class="fine">The daily quota counts every token of the account on every name; it resets at 00:00 UTC. Linked nodes per account: ${TIERS.map(
         (t, i) => `${i > 0 ? ", " : ""}${TIER_LIMITS[t].label} ${formatNumber(TIER_LIMITS[t].maxLinkedKeys)}`,
       )}. Each name also has a total limit for all its traffic: ${formatNumber(NAME_RPS)} requests/s, ${formatNumber(MAX_CLIENT_WEBSOCKETS)} client WebSockets and ${formatNumber(MAX_PENDING_HTTP)} requests in flight. Enterprise: write to <a href="mailto:team@quaxar.xyz">team@quaxar.xyz</a>.</p>
+      <p>Limits are sized to what one quaxar node serves without affecting consensus: about 500 heavy or 2,200 light read requests a second on 4 cores, of which public URLs may use at most ${formatNumber(NAME_RPS)} a second per name.</p>
     </section>
     <section class="section" aria-labelledby="upgrade-title">
       ${sectionTitle("upgrade-title", 2, "Request an upgrade")}

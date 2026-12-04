@@ -181,18 +181,52 @@ of the account on every name):
 
 | Tier | Price/month | Requests/day per account | ≈ per month | Requests/s per token | Active tokens | Custom names | Linked nodes |
 |---|---|---|---|---|---|---|---|
-| no token | free | none | - | 10 per client IP per name | - | - | - |
-| Free | $0 | 60,000 | 1.8M | 25 | 5 | 3 | 10 |
-| Standard | $29 | 800,000 | 24M | 70 | 20 | 10 | 25 |
-| Pro | $99 | 4,000,000 | 120M | 175 | 50 | 25 | 100 |
-| Scale | $299 | 10,000,000 | 300M | 350 | 100 | 100 | 250 |
+| no token | free | none | - | 5 per client IP per name | - | - | - |
+| Free | $0 | 10,000 | 300,000 | 5 | 3 | 1 | 3 |
+| Standard | $19 | 100,000 | 3,000,000 | 20 | 10 | 5 | 10 |
+| Pro | $49 | 400,000 | 12,000,000 | 40 | 25 | 15 | 25 |
+| Scale | $149 | 1,000,000 | 30,000,000 | 80 | 50 | 50 | 100 |
 | Enterprise | custom | custom | custom | custom | custom | custom | custom |
 
-Per name, all traffic together: 500 requests/s, 1,000 client WebSockets,
-1,024 HTTP requests in flight (the node's own `max_streams`, 256 today,
-answers 503 above it). Paid tiers are granted by an admin from an upgrade
-request; payment is arranged by email after approval. There is no payment
-integration.
+Enterprise: write to team@quaxar.xyz.
+
+Per name, all traffic together: 100 requests/s, 200 client WebSockets,
+128 HTTP requests in flight (the node's own `max_streams`, 256 today,
+answers 503 above it). These follow from the node capacity measured below.
+Paid tiers are granted by an admin from an upgrade request; payment is
+arranged by email after approval. There is no payment integration.
+
+### Capacity
+
+Measured 2026-12-04 on a quaxar 0.10.0 mainnet validator while proposing:
+4 vCPU, 7.6 GB RAM with about 400 MB available. Method: read-only JSON-RPC
+calls over HTTP on localhost, concurrency ramped 1, 2, 4, 8, 16, 32 in
+10-second steps, set to abort on signs of stress (server state, load
+factor and validated ledger age watched throughout; no abort was needed).
+
+| Mix | Concurrency | Requests/s | p50 | p99 | Consensus |
+|---|---|---|---|---|---|
+| Light (`server_info`, `fee`, `ledger_current`, `account_info`, ledger header) | 1-32 | ~2,200 | 0.5 ms (1) to 13 ms (32) | 29 ms (32) | unaffected |
+| Heavy (`book_offers` limit 50, `ledger` with expanded transactions, `account_lines` limit 200, `account_tx` limit 20) | 1 | 249 | 2.8 ms | 11 ms | unaffected |
+| Heavy | 2 | 421 | | | unaffected |
+| Heavy | 4 | 507 | | | unaffected |
+| Heavy | 8 | 468 | | | unaffected |
+| Heavy | 16 | 529 | 29 ms | 65 ms | unaffected |
+
+"Unaffected": state stayed `proposing`, `load_factor` 1, validated ledger
+age at most 5 s throughout. Heavy reads level off at about 500 requests/s
+from 4 concurrent requests on.
+
+Budget rule: public traffic for one name may use at most about 20% of the
+node's heavy-read capacity, 100 requests/s (`NAME_RPS`), so the node keeps
+headroom for consensus. Memory is the tightest resource (about 400 MB
+free), which is why client WebSockets (200) and requests in flight (128)
+are capped well below the old values. Every tier's per-token rate is below
+the per-name total.
+
+A validator should not serve public traffic in production. Run a separate
+non-validating node for public URLs; the measurement above used a validator
+only to size the limits conservatively.
 
 Cost model. One proxied HTTP request costs about **$0.50 per million**:
 one Worker request ($0.30/M), one Tunnel DO request ($0.15/M), the node's
@@ -202,10 +236,10 @@ costs at most:
 
 | Tier | Requests/month | Relay cost | Price |
 |---|---|---|---|
-| Free | 1.8M | $0.90 | $0 |
-| Standard | 24M | $12 | $29 |
-| Pro | 120M | $60 | $99 |
-| Scale | 300M | $150 | $299 |
+| Free | 300,000 | $0.15 | $0 |
+| Standard | 3,000,000 | $1.50 | $19 |
+| Pro | 12,000,000 | $6 | $49 |
+| Scale | 30,000,000 | $15 | $149 |
 
 Not in that per-request figure: DO duration. A Tunnel object that serves
 traffic around the clock stays awake: 30 days x 128 MB = 324,000 GB-s,
@@ -216,7 +250,9 @@ accounts are covered by the $5 base plan and the included requests.
 
 The plan page compares request volume and rate with Quicknode and Bithomp
 at similar prices (`src/compare.ts`, figures from their published pricing
-pages, December 2026). It compares volume and rate only: those providers
+pages, December 2026). Our requests/s per token are lower than Quicknode's
+at each price point, so the page states a requests/s difference only where
+ours is higher (the tables still show both rates). It compares volume and rate only: those providers
 run their own infrastructure with archive data and SLAs; quaxar URLs relay
 community-run nodes.
 
@@ -293,9 +329,9 @@ See "Accounts, dashboard and API tokens" in the spec. Summary:
   approve only a `quaxar public-url login` you just ran yourself.
 - Tokens: `x-quaxar-token: qx_...` or `Authorization: Bearer qx_...` on any
   `<name>.quaxar.xyz` request. Never forwarded to the node. Tiers: see
-  "Plans and costs" (free 25/s per token, 60,000/day per account, 5
-  tokens; up to scale 350/s, 10,000,000/day, 100 tokens). The daily quota counts
-  all tokens of the account on all names. Anonymous: 10/s per IP (IPv6 /64)
+  "Plans and costs" (free 5/s per token, 10,000/day per account, 3
+  tokens; up to scale 80/s, 1,000,000/day, 50 tokens). The daily quota counts
+  all tokens of the account on all names. Anonymous: 5/s per IP (IPv6 /64)
   per name. 401 for an
   invalid or revoked token, 429 with `Retry-After`, `x-quaxar-quota-limit`
   and `x-quaxar-quota-remaining` over a limit.
@@ -340,10 +376,10 @@ Variables), which creates a new deployment the same way.
   `tunnel.quaxar.xyz/v1/connect` is the node control WebSocket; other paths 404.
 - `<name>.quaxar.xyz`: `GET`/`POST` proxied, `OPTIONS` answered with CORS,
   others 405. Body over 1 MiB: 413. No node: 502 `this node is offline`.
-  No answer in 30 s: 504. Over 500 req/s per name, 10 req/s per client IP
-  (IPv6: per /64) per name (anonymous), the token's tier limit, or 1,024
+  No answer in 30 s: 504. Over 100 req/s per name, 5 req/s per client IP
+  (IPv6: per /64) per name (anonymous), the token's tier limit, or 128
   in-flight requests: 429
-  with `Retry-After`. Over 1,000 client
+  with `Retry-After`. Over 200 client
   WebSockets per name: 429.
 - Apex, `www`, reserved, invalid and blocked names, and `a.b.quaxar.xyz`:
   404, never proxied.

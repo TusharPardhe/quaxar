@@ -177,17 +177,20 @@ describe("HTTP relay", () => {
     peer.ws.close();
   });
 
-  it("rate limits anonymous clients per IP (10/s) with 429 and Retry-After", async () => {
+  it("rate limits anonymous clients per IP (5/s) with 429 and Retry-After", async () => {
+    expect(IP_RPS).toBe(5);
     const { peer, base } = await liveNode();
     const stop = autoRespond(peer, (f) => ({ type: "response", id: f.id, status: 200, headers: [], body: "" }));
     const ip = freshIp();
+    const started = Date.now();
     const results = await Promise.all(
       Array.from({ length: 20 }, () => fetchWorker(`${base}/`, { headers: { "cf-connecting-ip": ip } })),
     );
     const limited = results.filter((r) => r.status === 429);
+    const refill = Math.ceil(((Date.now() - started) / 1000) * IP_RPS);
     expect(limited.length).toBeGreaterThanOrEqual(10);
     expect(limited[0]!.headers.get("retry-after")).toBe("1");
-    expect(results.filter((r) => r.status === 200).length).toBeLessThanOrEqual(10);
+    expect(results.filter((r) => r.status === 200).length).toBeLessThanOrEqual(IP_RPS + refill);
     // Another IP still gets through.
     const other = await fetchWorker(`${base}/`, { headers: { "cf-connecting-ip": freshIp() } });
     expect(other.status).toBe(200);
@@ -195,30 +198,31 @@ describe("HTTP relay", () => {
     peer.ws.close();
   });
 
-  it("rate limits per name (500/s for all traffic together)", async () => {
-    expect(NAME_RPS).toBe(500);
-    expect(MAX_CLIENT_WEBSOCKETS).toBe(1000);
-    expect(MAX_PENDING_HTTP).toBe(1024);
-    expect(IP_RPS).toBe(10);
+  it("rate limits per name (100/s for all traffic together)", async () => {
+    // Sized to measured node capacity: 100/s is ~20% of heavy-read capacity.
+    expect(NAME_RPS).toBe(100);
+    expect(MAX_CLIENT_WEBSOCKETS).toBe(200);
+    expect(MAX_PENDING_HTTP).toBe(128);
+    expect(IP_RPS).toBe(5);
     const { peer, base } = await liveNode();
     const stop = autoRespond(peer, (f) => ({ type: "response", id: f.id, status: 200, headers: [], body: "" }));
-    // 70 addresses x 10 requests: every per-IP bucket allows its 10, so only
-    // the per-name bucket (a burst of 500, refilled at 500/s) can refuse.
-    const ips = Array.from({ length: 70 }, () => freshIp());
+    // 60 addresses x 5 requests: every per-IP bucket allows its 5, so only
+    // the per-name bucket (a burst of 100, refilled at 100/s) can refuse.
+    const ips = Array.from({ length: 60 }, () => freshIp());
     const started = Date.now();
     const results = await Promise.all(
-      Array.from({ length: 700 }, (_, i) =>
-        fetchWorker(`${base}/`, { headers: { "cf-connecting-ip": ips[i % 70]! } }),
+      Array.from({ length: 300 }, (_, i) =>
+        fetchWorker(`${base}/`, { headers: { "cf-connecting-ip": ips[i % 60]! } }),
       ),
     );
     const refill = Math.ceil(((Date.now() - started) / 1000) * NAME_RPS);
     const ok = results.filter((r) => r.status === 200).length;
     const limited = results.filter((r) => r.status === 429);
-    expect(ok + limited.length).toBe(700);
-    // The old 50/s cap is gone, the 500/s one holds.
+    expect(ok + limited.length).toBe(300);
+    // The 100/s per-name cap holds.
     expect(ok).toBeGreaterThan(50);
     expect(ok).toBeLessThanOrEqual(NAME_RPS + refill);
-    if (refill < 200) expect(limited.length).toBeGreaterThan(0);
+    if (refill < 100) expect(limited.length).toBeGreaterThan(0);
     stop();
     peer.ws.close();
   });

@@ -555,8 +555,8 @@ describe("L5: the daily quota is per account", () => {
     const idOf = (n: string) => ids.find((t) => t.name === n)!.id;
     const day = utcDay(Date.now());
     await accountsStub().addUsage([
-      { id: idOf("a"), day, n: 30_000 },
-      { id: idOf("b"), day, n: 30_000 },
+      { id: idOf("a"), day, n: 5_000 },
+      { id: idOf("b"), day, n: 5_000 },
     ]);
     const { peer, name } = await readyNode(await newKeypair(), { name: null });
     const res = await fetchWorker(`https://${name}.quaxar.xyz/`, { headers: { "x-quaxar-token": b } });
@@ -571,14 +571,14 @@ describe("L5: the daily quota is per account", () => {
     const a = (await createToken(s, "a"))!;
     const b = (await createToken(s, "b"))!;
     const id = (await accountsStub().listTokens(s.sub)).find((t) => t.name === "a")!.id;
-    await accountsStub().addUsage([{ id, day: utcDay(Date.now()), n: 59_999 }]);
+    await accountsStub().addUsage([{ id, day: utcDay(Date.now()), n: 9_999 }]);
     const { peer, name } = await readyNode(await newKeypair(), { name: null });
     const base = `https://${name}.quaxar.xyz/`;
     const first = fetchWorker(base, { headers: { "x-quaxar-token": a } });
     const req = await peer.nextOf("request");
     peer.send({ type: "response", id: req.id, status: 200, headers: [], body: "" });
     expect((await first).status).toBe(200);
-    // Token b is looked up fresh (59,999 flushed) plus 1 unflushed here.
+    // Token b is looked up fresh (9,999 flushed) plus 1 unflushed here.
     const second = await fetchWorker(base, { headers: { "x-quaxar-token": b } });
     expect(second.status).toBe(429);
     // After a flush the count moves to the account total; still over.
@@ -587,13 +587,13 @@ describe("L5: the daily quota is per account", () => {
     peer.ws.close();
   });
 
-  it("the free tier has at most 5 active tokens", async () => {
+  it("the free tier has at most 3 active tokens", async () => {
     const s = await signIn();
-    for (let i = 0; i < 5; i++) expect(await createToken(s, `t${i}`)).not.toBeNull();
-    const res = await post("/tokens/create", { name: "t5" }, s);
+    for (let i = 0; i < 3; i++) expect(await createToken(s, `t${i}`)).not.toBeNull();
+    const res = await post("/tokens/create", { name: "t3" }, s);
     expect(res.status).toBe(400);
-    expect(await res.text()).toContain("at most 5 active tokens");
-    expect(await accountsStub().listTokens(s.sub)).toHaveLength(5);
+    expect(await res.text()).toContain("at most 3 active tokens");
+    expect(await accountsStub().listTokens(s.sub)).toHaveLength(3);
   });
 });
 

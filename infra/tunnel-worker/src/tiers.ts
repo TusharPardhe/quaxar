@@ -22,11 +22,14 @@ export interface TierLimits {
   maxLinkedKeys: number;
 }
 
+// Sized to measured node capacity (README "Capacity"): one 4-core node serves
+// about 500 heavy read requests/s, and public traffic for one name may use at
+// most 100/s of it (NAME_RPS), so the per-token rates stay well below that.
 export const TIER_LIMITS: Readonly<Record<Tier, TierLimits>> = {
-  free: { label: "Free", priceUsd: 0, rps: 25, perDay: 60_000, maxTokens: 5, maxCustomNames: 3, maxLinkedKeys: 10 },
-  standard: { label: "Standard", priceUsd: 29, rps: 70, perDay: 800_000, maxTokens: 20, maxCustomNames: 10, maxLinkedKeys: 25 },
-  pro: { label: "Pro", priceUsd: 99, rps: 175, perDay: 4_000_000, maxTokens: 50, maxCustomNames: 25, maxLinkedKeys: 100 },
-  scale: { label: "Scale", priceUsd: 299, rps: 350, perDay: 10_000_000, maxTokens: 100, maxCustomNames: 100, maxLinkedKeys: 250 },
+  free: { label: "Free", priceUsd: 0, rps: 5, perDay: 10_000, maxTokens: 3, maxCustomNames: 1, maxLinkedKeys: 3 },
+  standard: { label: "Standard", priceUsd: 19, rps: 20, perDay: 100_000, maxTokens: 10, maxCustomNames: 5, maxLinkedKeys: 10 },
+  pro: { label: "Pro", priceUsd: 49, rps: 40, perDay: 400_000, maxTokens: 25, maxCustomNames: 15, maxLinkedKeys: 25 },
+  scale: { label: "Scale", priceUsd: 149, rps: 80, perDay: 1_000_000, maxTokens: 50, maxCustomNames: 50, maxLinkedKeys: 100 },
 };
 
 /** Month length used for "per month" figures (requests/day x 30). */
