@@ -93,7 +93,7 @@ const SITE_NAV: readonly [string, string][] = [
 ];
 
 /** Bumped when an asset changes so browsers drop the cached copy. */
-export const ASSET_VERSION = "7";
+export const ASSET_VERSION = "8";
 
 function current(on: boolean): Html | "" {
   return on ? raw(' aria-current="page"') : "";
@@ -139,7 +139,7 @@ export function page(o: PageOptions): Html {
 </header>
 <main id="main" class="article-page">
 <div class="article">
-<p class="kicker">${o.kicker ?? "Dashboard"}</p>
+${o.kicker ? html`<p class="kicker">${o.kicker}</p>` : ""}
 ${o.body}
 </div>
 </main>

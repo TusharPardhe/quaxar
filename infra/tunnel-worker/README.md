@@ -86,11 +86,12 @@ After changing `wrangler.jsonc`, run `npm run types` to regenerate
    Then delete `~/.config/quaxar/google_client_secret` (or keep it in a
    password manager). Without both secrets the dashboard shows "Sign-in is
    not configured" and custom names cannot be linked; the relay and random
-   names keep working. Rotating `SESSION_SECRET` invalidates CSRF tokens of
+   names keep working. Public contact address on the dashboard: `team@quaxar.xyz`
+   (Cloudflare Email Routing forwards it to the owner). Rotating `SESSION_SECRET` invalidates CSRF tokens of
    open pages and pending sign-ins, not sessions.
 
    Vars in `wrangler.jsonc`: `GOOGLE_CLIENT_ID` (public), `DASHBOARD_HOST`
-   (`dashboard.quaxar.xyz`), `ADMIN_EMAILS` (`tpardhe@gmail.com`).
+   (`dashboard.quaxar.xyz`), `ADMIN_EMAILS` (the owner's verified Google email).
 
 3. `npx wrangler deploy`. This creates the Worker `quaxar-tunnel`, the route
    and the SQLite-backed Durable Object classes (migrations `v1`: Registry
@@ -113,7 +114,7 @@ After changing `wrangler.jsonc`, run `npm run types` to regenerate
 
 ## Google OAuth app
 
-Status: created on 2026-12-03 with `tpardhe@gmail.com`: project **Quaxar**
+Status: created on 2026-12-03 with the owner's Google account: project **Quaxar**
 (`quaxar-516618`), branding, data access scopes and the web client
 **Quaxar dashboard** (client id in `wrangler.jsonc`), External audience.
 Published to production and brand-verified on 2026-12-03: any Google account
@@ -125,21 +126,21 @@ checks.
 
 Checklist (for reference or to recreate it), in
 [Google Cloud console](https://console.cloud.google.com/) signed in as
-tpardhe@gmail.com:
+the owner's Google account:
 
 1. Create a project (Quaxar). Open **Google Auth Platform** and press
    **Get started**.
 2. **Branding**
    - App name: `Quaxar`
-   - User support email: `tpardhe@gmail.com`
+   - User support email: the owner's Google account (Google requires an address the account owns)
    - App logo: `infra/tunnel-worker/assets/logo-120.png` (120x120 PNG)
    - Application home page: `https://quaxar.xyz`
    - Privacy policy: `https://dashboard.quaxar.xyz/privacy`
    - Terms of service: `https://dashboard.quaxar.xyz/terms`
    - Authorised domains: `quaxar.xyz`
-   - Developer contact: `tpardhe@gmail.com`
+   - Developer contact: the owner's Google account
 3. **Audience**: User type **External**. While the app is in *Testing*, only
-   the listed test users (add `tpardhe@gmail.com`) can sign in, and their
+   the listed test users (add the owner's account) can sign in, and their
    grants expire after 7 days. Press **Publish app** to move it to
    *In production*. The basic scopes (`openid`, `email`, `profile`) need no
    Google verification, but the consent screen only shows the app name and

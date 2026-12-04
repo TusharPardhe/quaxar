@@ -115,7 +115,7 @@ describe("comparison figures", () => {
     const page = await (await get("/plan", s)).text();
     for (const text of [
       "$29", "$99", "$299", "800,000", "4,000,000", "10,000,000", "24,000,000", "120,000,000", "300,000,000",
-      "Enterprise", "custom", "Payment is arranged by email after approval", "tpardhe@gmail.com",
+      "Enterprise", "custom", "Payment is arranged by email after approval", "team@quaxar.xyz",
       "How this compares", "December 2026",
       "12× the calls", "+40% requests/s", "41% cheaper", "10.7× the calls", "60% cheaper", "12.6× the calls", "40% cheaper", "+67% requests/s",
       "Quicknode Build", "Quicknode Accelerate", "Quicknode Scale", "Quicknode Free trial",
@@ -126,7 +126,7 @@ describe("comparison figures", () => {
       expect(page, text).toContain(text);
     }
     // Exactly one tier row is the current one, and it is Pro.
-    const current = [...page.matchAll(/<tr class="is-current" aria-current="true">\s*<th[^>]*><span class="tier-name">([^<]+)</g)];
+    const current = [...page.matchAll(/<tr class="is-current" aria-current="true">\s*<th[^>]*><span class="tier-label"><span class="tier-name">([^<]+)<\/span><span class="pill">Current<\/span>/g)];
     expect(current.map((m) => m[1])).toEqual(["Pro"]);
     // The upgrade form offers the other paid tiers only.
     expect(page).toContain('<option value="standard">');
