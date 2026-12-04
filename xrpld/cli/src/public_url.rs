@@ -122,7 +122,7 @@ pub fn error_hint(status: &Value) -> Option<String> {
         )
     } else if error.contains("name_limit") {
         Some(
-            "this account holds its maximum of custom names: release one, or request an upgrade on the dashboard"
+            "this account holds its maximum of custom names: release one. Custom names are free; 3 per account, write to team@quaxar.xyz for more"
                 .to_owned(),
         )
     } else if error.contains("name_taken") {
@@ -500,6 +500,12 @@ mod tests {
                 .unwrap_or_default()
                 .contains("quaxar public-url login")
         );
+        failed["last_error"] =
+            json!("relay error name_limit: custom names are free; an account can hold 3");
+        let hint = error_hint(&failed).unwrap_or_default();
+        assert!(hint.contains("Custom names are free; 3 per account"));
+        assert!(hint.contains("team@quaxar.xyz"));
+        assert!(!hint.contains("upgrade"));
         assert!(
             status_rows(&json!({}))
                 .iter()

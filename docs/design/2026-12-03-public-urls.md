@@ -31,6 +31,9 @@ certificate, and with no admin access ever reachable through it.
   `quaxar`, `ripple`, `xrpl`, `xrp-ledger`, `official`, `dashboard`,
   `login`, `signin`, `sign-in`, `google`, `wallet`, `support`, `admin`,
   `verify`, `secure`.
+- `api` is the hosted API name (see "Hosted API"): only node keys listed in
+  the Worker var `OPERATOR_KEYS` may claim it; for every other key it stays
+  `name_reserved`.
 - Look-alikes of `quaxar` are reserved too: a name is refused if the whole
   name, the name without hyphens, or any hyphen-separated part of it is
   within Damerau-Levenshtein distance 2 of `quaxar` (`quasar`, `qu-axar`,
@@ -203,9 +206,10 @@ Relay side:
   light read requests/s on 4 cores; public traffic for one name may use at
   most ~20% of heavy capacity; see the relay README, "Capacity"). Before:
   500 and 1,000 (2026-12 pricing update), 50 and 200 originally. Per client
-  IP 5 requests/s per name for anonymous traffic (10 before the capacity
-  update, 20 before the accounts addendum; see "API tokens and tiers").
-  Over → 429.
+  IP 5 requests/s per name (10 before the capacity update, 20 before the
+  accounts addendum). These are the fair-use limits of every self-hosted
+  name; API keys do not change them (keys only apply on `api.quaxar.xyz`,
+  see "Hosted API: API keys and plans"). Over → 429.
 - Responses: only these node headers reach the client: `content-type`,
   `etag`, `cache-control` (then replaced by `no-store`), `last-modified`,
   `vary`, `retry-after`. Everything else (`Set-Cookie`, `Clear-Site-Data`,
@@ -330,27 +334,70 @@ Details and deviations:
 - HTTP errors from the link endpoints: the node reads `error` (or `code`)
   and `message` from a JSON body when present, else reports the HTTP status.
 
-## Accounts, dashboard and API tokens (addendum, 2026-12-04)
+## Accounts, dashboard and API keys (addendum, 2026-12-04; product model 2026-12-05)
 
-Random names stay free and need no account. **Custom names need a quaxar
-account**: a Google sign-in, linked to the node's public URL key. The same
-account gets a dashboard and API tokens with usage tiers (like Bithomp's
-`x-bithomp-token`).
+The product model:
+
+1. **Self-host is free forever.** Anyone can run a quaxar node on their own
+   machine, and its public URL `<name>.quaxar.xyz` through the relay is free.
+   Random names need no account. Custom names are free too and need a Google
+   sign-in only so names cannot be squatted (first come first served stays).
+   There are no tiers, prices or API keys on `<name>.quaxar.xyz`. Fair-use
+   limits protect the relay: per name 100 requests/s, 200 client WebSockets,
+   128 requests in flight; 5 requests/s per client IP per name. Per account:
+   3 custom names and 10 linked nodes, more on request (free, by email to
+   team@quaxar.xyz).
+2. **The hosted API is what costs money.** `https://api.quaxar.xyz`
+   (JSON-RPC and WebSocket) is a quaxar-operated endpoint for people who do
+   not want to run a node. It is the only place where API keys and the tiers
+   apply. Keys are created on the dashboard. Free plan with a key, paid plans
+   below, Enterprise on request. Requests without a key get 401 with a short
+   JSON message pointing to the dashboard.
+3. **How `api.quaxar.xyz` is served:** through the same relay, by
+   quaxar-operated nodes connected as tunnels under the reserved name `api`.
+   See "Hosted API" below.
+
+(Before 2026-12-05, API tokens worked on every `<name>.quaxar.xyz` and the
+tier also set the custom-name and linked-node limits. The UI now says "API
+key"; the `qx_` format, the `x-quaxar-token` header and the code keep the
+name "token".)
 
 ### Dashboard
 
 `https://dashboard.quaxar.xyz` is served by the Worker itself (the name is
-reserved, so no tunnel can take it). Pages: sign in, overview (linked nodes,
-their names and status), API tokens (create, name, revoke; the secret is shown
-once), usage (requests per day per token for the last 30 days), plan (tier
-table with prices, current tier, "request an upgrade" form with a reason, and
-a comparison with other XRPL API providers), settings (account details, sign
-out, account deletion), link-a-node approval page, and an admin page inside
-settings (`/settings/admin`, only for emails in `ADMIN_EMAILS` with
-`email_verified`; `/admin` redirects there after the same check) listing
-upgrade requests with approve/deny and a way to suspend an account. The
-dashboard uses the quaxar.xyz header (with "Dashboard" as the current page),
-article column and footer; its sections are a tab row under the eyebrow.
+reserved, so no tunnel can take it). Signed out, `/` shows the two offers
+side by side (Run your own node: free forever; Hosted API: with its live
+status) and Google sign-in, explained as needed for custom names and API
+keys only. Signed in, the header carries:
+
+- Overview (`/`): a "Your nodes" summary (free: linked, online, custom names
+  used) next to a "Hosted API" summary (plan, today's usage, keys, live
+  status).
+- Nodes (`/nodes`): linked nodes, their names and status, unlink; custom
+  names used (x of 3); how to link another node and how to run one. No
+  prices.
+- API keys (`/keys`, for `api.quaxar.xyz`): create, name, revoke; the secret
+  is shown once.
+- Usage (`/usage`): hosted API requests per day per key for the last 30
+  days. Self-hosted URLs are not metered.
+- Pricing (`/pricing`, hosted API only): the free self-host row with the
+  fair-use limits, the plan table with the current plan, a plan request form
+  with a reason, a comparison with other XRPL API providers, and questions.
+- Settings (`/settings`): account details, sign out, account deletion, and
+  for admins (emails in `ADMIN_EMAILS` with `email_verified`) a link to
+  `/settings/admin` (plan requests with approve/deny, suspend an account,
+  set one account's custom-name limit). `/admin` redirects there after the
+  same check.
+
+`/tokens` and `/plan` redirect to `/keys` and `/pricing`. The link-a-node
+approval page is `/link`. The dashboard uses the quaxar.xyz header (signed
+out, the site's links; the site does not link the dashboard for now),
+article column and footer.
+
+While no operator node is connected, every page that shows the hosted API
+says "Not live yet" and "Early access: the hosted API opens once our first
+API node is online. Until then, run your own node for free." It reads the
+status from `Tunnel("api").status()`.
 
 ### Google sign-in
 
@@ -435,15 +482,19 @@ Relay details (implementation, 2026-12-04):
 A hello asking for a custom name from a key that is not linked to an active
 account gets `{"type":"error","code":"login_required","message":"custom names need a quaxar account: run quaxar public-url login"}`
 and close 1008. `login_required` is terminal for the node client (it stops
-and reports it, like `name_taken`). Random names are unchanged. An account can
-hold at most 3 custom names on the free plan, more on paid tiers (see
-"API tokens and tiers"; `name_limit` error code beyond that). Suspending an account takes its names offline (404) until
-unsuspended; the names stay reserved for it.
+and reports it, like `name_taken`). Random names are unchanged. Custom names
+are free: an account can hold at most 3, whatever its hosted API plan
+(`name_limit` error code beyond that). An admin can raise or lower one
+account's limit on the admin page (0 to 100; empty = the default). Suspending
+an account takes its names offline (404) until unsuspended; the names stay
+reserved for it.
 
 Relay details (implementation): `name_limit` is
-`{"type":"error","code":"name_limit","message":"an account on this plan can hold at most 3 custom names"}`
-(the number is the account's tier limit; nodes match on the code only)
-and close 1008. Names held before this addendum count as random.
+`{"type":"error","code":"name_limit","message":"custom names are free; an account can hold 3. Write to team@quaxar.xyz for more"}`
+(the number is the account's limit; nodes match on the code only)
+and close 1008. Names held before this addendum count as random. The `api`
+name of an operator node is never a custom name: it needs no account and
+does not count against any limit.
 
 Suspension (since the 2026-12 audit, M2) is recorded in the `Registry`, on
 names and on keys, not only on the account. Suspending an account suspends
@@ -461,68 +512,74 @@ hello for a custom name of a suspended account got
 `this quaxar account is suspended`; that check is still there for an
 account suspended without a Registry entry.)
 
-### API tokens and tiers
+### Hosted API: API keys and plans
 
-Clients may send `x-quaxar-token: <token>` (or `Authorization: Bearer
-<token>`) on requests to any `<name>.quaxar.xyz`. The relay consumes the
-header and never forwards it to the node. Tokens are `qx_` + 32 random bytes
-base64url, stored as SHA-256 only, scoped to the account, revocable.
+Clients of `https://api.quaxar.xyz` send `x-quaxar-token: <key>` (or
+`Authorization: Bearer <key>`). The relay consumes the header and never
+forwards it to the node. Keys are `qx_` + 32 random bytes base64url, stored
+as SHA-256 only, scoped to the account, revocable. On `<name>.quaxar.xyz`
+the same headers are ignored: they are stripped like every header outside
+the allow-list, never looked up and never counted, and only the fair-use
+limits apply.
 
-| Tier | Price/month | Requests/s per token | Requests/day per account | ≈ per month | Active tokens | Custom names | Linked keys |
-|---|---|---|---|---|---|---|---|
-| anonymous (no token) | free | 5 per client IP per name | none (subject to name limits) | - | - | - | - |
-| free (signed in) | $0 | 5 | 10,000 | 300,000 | 3 | 1 | 3 |
-| standard | $19 | 20 | 100,000 | 3,000,000 | 10 | 5 | 10 |
-| pro | $49 | 40 | 400,000 | 12,000,000 | 25 | 15 | 25 |
-| scale | $149 | 80 | 1,000,000 | 30,000,000 | 50 | 50 | 100 |
-| enterprise | custom | custom | custom | custom | custom | custom | custom |
+| Plan | Price/month | Requests/s per key | Requests/day per account | ≈ per month | Active keys |
+|---|---|---|---|---|---|
+| free (signed in, key required) | $0 | 5 | 10,000 | 300,000 | 3 |
+| standard | $19 | 20 | 100,000 | 3,000,000 | 10 |
+| pro | $49 | 40 | 400,000 | 12,000,000 | 25 |
+| scale | $149 | 80 | 1,000,000 | 30,000,000 | 50 |
+| enterprise | custom | custom | custom | custom | custom |
 
-Enterprise: write to team@quaxar.xyz.
+Enterprise: write to team@quaxar.xyz. The ids `free`, `standard`, `pro`,
+`scale` are unchanged, so stored accounts keep their plan. (Earlier figures:
+before the capacity update of 2026-12-04, free $0, 25/s, 60,000/day;
+standard $29, 70/s, 800,000/day; pro $99, 175/s, 4,000,000/day; scale $299,
+350/s, 10,000,000/day; the tier also set custom names and linked keys.)
+These plans need Workers Paid; the cost model (about $0.50 per million
+proxied requests) is in the relay README, "Plans and costs".
 
-(Capacity update, 2026-12-04: sized to measured node capacity, see the
-relay README, "Capacity". Before it: free $0, 25/s, 60,000/day, 5 tokens,
-3 names, 10 keys; standard $29, 70/s, 800,000/day, 20, 10, 25; pro $99,
-175/s, 4,000,000/day, 50, 25, 100; scale $299, 350/s, 10,000,000/day, 100,
-100, 250. Before the 2026-12 pricing update: free 20/s, 50,000/day; standard 50/s,
-1,000,000/day; pro 200/s, 10,000,000/day; 20 tokens; 3 custom names and 10
-keys for every tier. The ids `free`, `standard`, `pro` are unchanged, so
-stored accounts keep their tier.) These tiers need Workers Paid; the cost
-model (about $0.50 per million proxied requests, so at most $1.50, $6 and
-$15 a month for a full Standard, Pro and Scale quota) is in the relay
-README, "Plans and costs".
+The daily quota is per account: requests of all its keys count together
+(since the 2026-12 audit, L5).
 
-The daily quota is per account: requests of all its tokens on all names
-count together (since the 2026-12 audit, L5; it was per token, so an
-account with many tokens got many quotas).
+**Operator nodes.** `api` is a reserved name. Only node keys listed in the
+Worker var `OPERATOR_KEYS` (comma-separated base64url Ed25519 public keys;
+empty in `wrangler.jsonc` today) may claim it: the Worker checks before the
+challenge and the `Registry` checks again after the signed hello; every
+other key gets `name_reserved` ("this name is reserved for quaxar-operated
+nodes"). The operator node needs no linked account. One node serves `api`
+at a time (a newer connection of the same key replaces the older one). The
+`Tunnel("api")` object also re-checks the connected key against
+`OPERATOR_KEYS` before serving a request and in `status()`.
 
-An invalid or revoked token gets 401; an over-quota token 429 with
-`Retry-After` and `x-quaxar-quota-*` headers. Upgrades are requests that an
-admin approves on the admin page; there is no payment integration (payment
-is arranged by email after approval).
-Per-name limits from the earlier section still apply on top.
+Responses of `api.quaxar.xyz` (JSON bodies `{"error","message"}`):
+
+- No key, or an `Authorization` header that is not `Bearer qx_...`: 401
+  `api_key_required`, with `WWW-Authenticate: Bearer` and the dashboard URL
+  in the message. Checked in the Worker, before any Durable Object call.
+- A malformed key: 401 `invalid_api_key` (Worker). An unknown or revoked
+  key, or a key of a suspended account: 401 `invalid_api_key` (Tunnel).
+- No operator node connected: 503 `hosted_api_offline` with
+  `Retry-After: 300`, and a pointer to running your own node.
+- Over the plan's requests/s: 429 `rate_limited`, `Retry-After: 1`. Over the
+  daily quota: 429 `daily_quota_exceeded`, `Retry-After` = seconds to
+  00:00 UTC. Both carry `x-quaxar-quota-limit` and
+  `x-quaxar-quota-remaining`, as do successful responses. The node cannot
+  set `x-quaxar-*` response headers.
+- If the key check itself is unavailable: 503 `key_check_unavailable` (fail
+  closed).
+
+Plan changes are requests that an admin approves on the admin page; there is
+no payment integration (payment is arranged by email after approval).
 
 Relay details (implementation):
-- Headers: `x-quaxar-quota-limit` (requests/day of the tier) and
-  `x-quaxar-quota-remaining` on every token response and on its 429s.
-  A daily-quota 429 has `Retry-After` = seconds to 00:00 UTC; a per-second
-  429 has `Retry-After: 1`. The node cannot set `x-quaxar-*` response headers.
-- `Authorization` is only read as a token when it is `Bearer qx_...`; other
-  schemes are ignored (and never forwarded). A malformed token is a 401.
-  A token of a suspended account is a 401. If the token check itself is
-  unavailable the relay answers 503 (fail closed).
-- The per-second limit is enforced per token per name (in that name's
-  `Tunnel` object). The per-name total (100 requests/s, all traffic) is
-  above every tier's rate (at most 80/s), so one token gets its full tier
-  rate on one name. (Before the 2026-12 pricing update the per-name 50
-  requests/s capped every token.)
-- Each `Tunnel` caches a token lookup for 60 s and counts token requests in
+- The per-second limit is enforced per key in the `Tunnel("api")` object.
+  The per-name total (100 requests/s, all keys together) is above every
+  plan's rate (at most 80/s).
+- `Tunnel("api")` caches a key lookup for 60 s and counts requests in
   memory, flushing aggregated counts to the `Accounts` object at most once a
-  minute. Each lookup also returns the account's total for today (all
-  tokens, flushed by all names); the quota check is that total plus this
-  name's unflushed requests of any token of the account. So quotas are
-  approximate: traffic spread over many names can exceed a quota by up to
-  about a minute of requests, and counts not yet flushed are lost if the
-  object is restarted. Revocations, suspensions and tier changes take effect
-  within 60 s.
-- A token lookup that is not cached is charged to the client IP's anonymous
-  bucket (5/s), so random tokens cannot flood `Accounts`.
+  minute. Each lookup also returns the account's total for today. So quotas
+  are approximate (about a minute of traffic), and counts not yet flushed
+  are lost if the object is restarted. Revocations, suspensions and plan
+  changes take effect within 60 s.
+- A key lookup that is not cached is charged to the client IP's bucket
+  (5/s), so random keys cannot flood `Accounts`.

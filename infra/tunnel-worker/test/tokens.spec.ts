@@ -5,7 +5,7 @@ import { sha256Hex } from "../src/crypto";
 import { utcDay } from "../src/tiers";
 import type { Tunnel } from "../src/tunnel";
 import { get, post, signIn, type Session } from "./google";
-import { accountsStub, fetchWorker, freshIp, freshName, newKeypair, Peer, readyNode, type Frame } from "./helpers";
+import { accountsStub, apiNode, fetchWorker, freshIp, Peer, type Frame } from "./helpers";
 
 async function createToken(s: Session, name = "my token"): Promise<string> {
   const res = await post("/tokens/create", { name }, s);
@@ -15,9 +15,12 @@ async function createToken(s: Session, name = "my token"): Promise<string> {
   return m![1]!;
 }
 
-async function liveNode() {
-  const { peer, name } = await readyNode(await newKeypair(), { name: null });
-  return { peer, name, base: `https://${name}.quaxar.xyz` };
+// API keys, tiers and quotas apply on the hosted API (api.quaxar.xyz) only,
+// served here by the test operator node. Self-hosted names: traffic.spec.ts
+// and hosted-api.spec.ts.
+async function liveApi() {
+  const { peer, base } = await apiNode();
+  return { peer, name: "api", base };
 }
 
 /** Answers every request frame with 200 and records the frames. */
@@ -47,11 +50,11 @@ function autoRespond(peer: Peer): { frames: Frame[]; stop: () => void } {
   return { frames, stop: () => (stop = true) };
 }
 
-describe("API tokens", () => {
+describe("API keys on the hosted API", () => {
   it("shows the secret once and stores only its hash", async () => {
     const s = await signIn();
     const token = await createToken(s, "explorer");
-    const list = await (await get("/tokens", s)).text();
+    const list = await (await get("/keys", s)).text();
     expect(list).toContain("explorer");
     expect(list).toContain(token.slice(0, 7));
     expect(list).not.toContain(token);
@@ -63,7 +66,7 @@ describe("API tokens", () => {
     });
   });
 
-  it("a valid token raises the per-IP limit and is never forwarded to the node", async () => {
+  it("a valid key gets its tier's rate, not the per-IP fair-use rate, and is never forwarded", async () => {
     const s = await signIn();
     // Standard (20/s per token) is above the anonymous 5/s per IP, so more
     // than 5 successes show the token is not held to the per-IP bucket.
@@ -71,7 +74,7 @@ describe("API tokens", () => {
       state.storage.sql.exec("UPDATE users SET tier = 'standard' WHERE sub = ?", s.sub);
     });
     const token = await createToken(s);
-    const { peer, base } = await liveNode();
+    const { peer, base } = await liveApi();
     const r = autoRespond(peer);
     const ip = freshIp();
     const results = await Promise.all(
@@ -100,59 +103,63 @@ describe("API tokens", () => {
     peer.ws.close();
   });
 
-  it("an invalid, malformed or revoked token gets 401", async () => {
+  it("an invalid, malformed or revoked key gets 401 JSON", async () => {
     const s = await signIn();
     const token = await createToken(s);
-    const { peer, name, base } = await liveNode();
+    const { peer, name, base } = await liveApi();
     const r = autoRespond(peer);
     expect((await fetchWorker(`${base}/`, { headers: { "x-quaxar-token": token } })).status).toBe(200);
-    expect((await fetchWorker(`${base}/`, { headers: { "x-quaxar-token": "nope" } })).status).toBe(401);
-    expect((await fetchWorker(`${base}/`, { headers: { "x-quaxar-token": `qx_${"A".repeat(43)}` } })).status).toBe(401);
+    const malformed = await fetchWorker(`${base}/`, { headers: { "x-quaxar-token": "nope" } });
+    expect(malformed.status).toBe(401);
+    expect(await malformed.json()).toMatchObject({ error: "invalid_api_key" });
+    const unknown = await fetchWorker(`${base}/`, { headers: { "x-quaxar-token": `qx_${"A".repeat(43)}` } });
+    expect(unknown.status).toBe(401);
+    expect(unknown.headers.get("content-type")).toBe("application/json");
+    expect(await unknown.json()).toMatchObject({ error: "invalid_api_key" });
     expect((await fetchWorker(`${base}/`, { headers: { authorization: "Bearer qx_short" } })).status).toBe(401);
-    // Other Authorization schemes are ignored (treated as anonymous).
-    expect((await fetchWorker(`${base}/`, { headers: { authorization: "Basic dXNlcjpwYXNz" } })).status).toBe(200);
+    // Other Authorization schemes are not an API key: 401, key required.
+    const basic = await fetchWorker(`${base}/`, { headers: { authorization: "Basic dXNlcjpwYXNz" } });
+    expect(basic.status).toBe(401);
+    expect(await basic.json()).toMatchObject({ error: "api_key_required" });
 
     const id = (await accountsStub().listTokens(s.sub))[0]!.id;
     expect((await post("/tokens/revoke", { id }, s)).status).toBe(303);
-    // Each Tunnel caches a lookup for up to 60 s (documented); a tunnel that
-    // has not cached it, or the same one after 60 s, refuses it.
-    const other = await liveNode();
-    const res = await fetchWorker(`${other.base}/`, { headers: { "x-quaxar-token": token } });
+    // The api Tunnel caches a lookup for up to 60 s (documented); after the
+    // cache expires it refuses the revoked key, and the node sees nothing.
+    await runInDurableObject(env.TUNNEL.getByName(name), (inst: Tunnel) => inst.expireTokenCache());
+    const res = await fetchWorker(`${base}/`, { headers: { "x-quaxar-token": token } });
     expect(res.status).toBe(401);
     expect(res.headers.get("www-authenticate")).toContain("Bearer");
-    expect(await other.peer.silentFor(100)).toBe(true);
-    await runInDurableObject(env.TUNNEL.getByName(name), (inst: Tunnel) => inst.expireTokenCache());
-    expect((await fetchWorker(`${base}/`, { headers: { "x-quaxar-token": token } })).status).toBe(401);
     r.stop();
+    expect(await peer.silentFor(100)).toBe(true);
     peer.ws.close();
-    other.peer.ws.close();
   });
 
-  it("a client cannot inject the internal token-hash header", async () => {
+  it("a client cannot inject the internal key-hash header", async () => {
     const s = await signIn();
     const token = await createToken(s);
-    const { peer, base } = await liveNode();
-    const r = autoRespond(peer);
-    // Anonymous request carrying a forged internal header: treated as anonymous.
+    const { peer, base } = await liveApi();
+    // A request carrying only a forged internal header has no key: 401.
     const res = await fetchWorker(`${base}/`, { headers: { "x-quaxar-token-hash": await sha256Hex(token) } });
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(401);
     expect(res.headers.get("x-quaxar-quota-limit")).toBeNull();
-    r.stop();
+    expect(await peer.silentFor(100)).toBe(true);
     peer.ws.close();
   });
 
-  it("a token over its daily quota gets 429 with Retry-After and quota headers", async () => {
+  it("a key over its daily quota gets 429 with Retry-After and quota headers", async () => {
     const s = await signIn();
     const token = await createToken(s);
     const id = (await accountsStub().listTokens(s.sub))[0]!.id;
     await accountsStub().addUsage([{ id, day: utcDay(Date.now()), n: 10_000 }]);
-    const { peer, base } = await liveNode();
+    const { peer, base } = await liveApi();
     const res = await fetchWorker(`${base}/`, { headers: { "x-quaxar-token": token } });
     expect(res.status).toBe(429);
     expect(Number(res.headers.get("retry-after"))).toBeGreaterThan(0);
     expect(Number(res.headers.get("retry-after"))).toBeLessThanOrEqual(86_400);
     expect(res.headers.get("x-quaxar-quota-limit")).toBe("10000");
     expect(res.headers.get("x-quaxar-quota-remaining")).toBe("0");
+    expect(await res.json()).toMatchObject({ error: "daily_quota_exceeded" });
     expect(await peer.silentFor(100)).toBe(true);
     peer.ws.close();
   });
@@ -165,7 +172,7 @@ describe("API tokens", () => {
     await runInDurableObject(accountsStub(), (_i, state) => {
       state.storage.sql.exec("UPDATE users SET tier = 'standard' WHERE sub = ?", s.sub);
     });
-    const { peer, base } = await liveNode();
+    const { peer, base } = await liveApi();
     const r = autoRespond(peer);
     const res = await fetchWorker(`${base}/`, { headers: { "x-quaxar-token": token } });
     expect(res.status).toBe(200);
@@ -177,7 +184,7 @@ describe("API tokens", () => {
   it("counts usage in the Tunnel and flushes aggregated totals to Accounts", async () => {
     const s = await signIn();
     const token = await createToken(s, "counted");
-    const { peer, name, base } = await liveNode();
+    const { peer, name, base } = await liveApi();
     const r = autoRespond(peer);
     for (let i = 0; i < 5; i++) {
       expect((await fetchWorker(`${base}/`, { headers: { "x-quaxar-token": token } })).status).toBe(200);

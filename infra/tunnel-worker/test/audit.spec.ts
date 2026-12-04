@@ -14,6 +14,7 @@ import type { Tunnel } from "../src/tunnel";
 import { get, post, signIn, type Session } from "./google";
 import {
   accountsStub,
+  apiNode,
   connectNode,
   fetchWorker,
   freshIp,
@@ -558,8 +559,8 @@ describe("L5: the daily quota is per account", () => {
       { id: idOf("a"), day, n: 5_000 },
       { id: idOf("b"), day, n: 5_000 },
     ]);
-    const { peer, name } = await readyNode(await newKeypair(), { name: null });
-    const res = await fetchWorker(`https://${name}.quaxar.xyz/`, { headers: { "x-quaxar-token": b } });
+    const { peer, base } = await apiNode();
+    const res = await fetchWorker(`${base}/`, { headers: { "x-quaxar-token": b } });
     expect(res.status).toBe(429);
     expect(res.headers.get("x-quaxar-quota-remaining")).toBe("0");
     expect(a).toBeTruthy();
@@ -572,8 +573,9 @@ describe("L5: the daily quota is per account", () => {
     const b = (await createToken(s, "b"))!;
     const id = (await accountsStub().listTokens(s.sub)).find((t) => t.name === "a")!.id;
     await accountsStub().addUsage([{ id, day: utcDay(Date.now()), n: 9_999 }]);
-    const { peer, name } = await readyNode(await newKeypair(), { name: null });
-    const base = `https://${name}.quaxar.xyz/`;
+    const { peer } = await apiNode();
+    const name = "api";
+    const base = "https://api.quaxar.xyz/";
     const first = fetchWorker(base, { headers: { "x-quaxar-token": a } });
     const req = await peer.nextOf("request");
     peer.send({ type: "response", id: req.id, status: 200, headers: [], body: "" });
@@ -592,7 +594,7 @@ describe("L5: the daily quota is per account", () => {
     for (let i = 0; i < 3; i++) expect(await createToken(s, `t${i}`)).not.toBeNull();
     const res = await post("/tokens/create", { name: "t3" }, s);
     expect(res.status).toBe(400);
-    expect(await res.text()).toContain("at most 3 active tokens");
+    expect(await res.text()).toContain("at most 3 active API keys");
     expect(await accountsStub().listTokens(s.sub)).toHaveLength(3);
   });
 });

@@ -16,6 +16,9 @@ export default defineConfig({
           GOOGLE_CLIENT_SECRET: "test-client-secret",
           SESSION_SECRET: "test-session-secret-0123456789abcdef0123456789abcdef",
           ADMIN_EMAILS: "admin@example.com",
+          // Test-only operator key (private half in test/helpers.ts) plus a
+          // second entry, to check list parsing. Production keeps it empty.
+          OPERATOR_KEYS: " Q97Eyo1XVR-LjML7GZUD7VkX4wn4W0z7YjkpC9JJW3Q , AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
         },
       },
     }),

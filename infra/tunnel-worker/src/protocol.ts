@@ -109,6 +109,21 @@ export function textResponse(
   return new Response(body, { status, headers: h });
 }
 
+/**
+ * Error answer of the hosted API host (api.<base>): `{"error", "message"}`
+ * JSON with the same security headers as every relay response.
+ */
+export function apiErrorResponse(
+  status: number,
+  error: string,
+  message: string,
+  extra: Record<string, string> = {},
+): Response {
+  const h = new Headers({ "content-type": "application/json", ...extra });
+  for (const [k, v] of Object.entries(SECURITY_HEADERS)) h.set(k, v);
+  return new Response(JSON.stringify({ error, message }), { status, headers: h });
+}
+
 /** Reads at most `max` bytes. Returns null if the body is larger. */
 export async function readBounded(
   body: ReadableStream<Uint8Array> | null,

@@ -75,25 +75,30 @@ export interface PageOptions {
   body: Html;
 }
 
-/** Dashboard sections: the tab row under the eyebrow (signed in only). */
+/** Dashboard sections in the header (signed in only). */
 export const TABS: readonly [string, string][] = [
   ["/", "Overview"],
-  ["/tokens", "API tokens"],
+  ["/nodes", "Nodes"],
+  ["/keys", "API keys"],
   ["/usage", "Usage"],
-  ["/plan", "Plan"],
+  ["/pricing", "Pricing"],
   ["/settings", "Settings"],
 ];
 
-/** The quaxar.xyz header links, in the site's order; the dashboard is the current one. */
-const SITE_NAV: readonly [string, string][] = [
+/**
+ * The quaxar.xyz header links, in the site's order. The site does not link
+ * the dashboard from its header for now, so neither does this one.
+ */
+export const SITE_NAV: readonly [string, string][] = [
   ["https://quaxar.xyz/why", "Why Rust"],
   ["https://quaxar.xyz/improvements", "Improvements"],
   ["https://quaxar.xyz/benchmarks", "Benchmarks"],
   ["https://quaxar.xyz/run", "Run a node"],
+  ["https://quaxar.xyz/pricing", "Pricing"],
 ];
 
 /** Bumped when an asset changes so browsers drop the cached copy. */
-export const ASSET_VERSION = "8";
+export const ASSET_VERSION = "9";
 
 function current(on: boolean): Html | "" {
   return on ? raw(' aria-current="page"') : "";
@@ -108,7 +113,7 @@ function headerLinks(o: PageOptions): Html {
   if (o.user) {
     return html`${TABS.map(([href, label]) => html`<a href="${href}"${current(o.current === href)}>${label}</a>`)}<a class="nav-site" href="https://quaxar.xyz/">quaxar.xyz</a>`;
   }
-  return html`${SITE_NAV.map(([href, label]) => html`<a href="${href}">${label}</a>`)}<a aria-current="page" href="/">Dashboard</a>`;
+  return html`${SITE_NAV.map(([href, label]) => html`<a href="${href}">${label}</a>`)}`;
 }
 
 export function page(o: PageOptions): Html {
@@ -134,7 +139,7 @@ export function page(o: PageOptions): Html {
 <header class="site-header">
   <nav class="nav" aria-label="${o.user ? "Dashboard" : "Primary"}">
     <a class="brand" href="https://quaxar.xyz/"><img class="brand-mark" src="/assets/quaxar-mark.webp?v=${v}" width="34" height="34" alt="" aria-hidden="true"><span>quaxar</span></a>
-    <div class="nav-links">${headerLinks(o)}</div>
+    <div class="nav-links${o.user ? " nav-app" : ""}">${headerLinks(o)}</div>
   </nav>
 </header>
 <main id="main" class="article-page">
@@ -144,7 +149,7 @@ ${o.body}
 </div>
 </main>
 <footer class="footer">
-  <p>quaxar / public URL dashboard</p>
+  <p>quaxar / dashboard</p>
   <nav class="footer-links" aria-label="Footer">
     <a href="https://quaxar.xyz/">quaxar.xyz</a>
     <a href="https://github.com/TusharPardhe/quaxar">Source</a>

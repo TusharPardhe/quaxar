@@ -2,6 +2,9 @@
 //   tunnel.<base>/            plain-text status
 //   tunnel.<base>/v1/connect  node control WebSocket -> Tunnel DO
 //   <name>.<base>/*           client HTTP / WebSocket -> Tunnel DO(name)
+//                             (self-hosted nodes: free, fair-use limits only)
+//   api.<base>/*              hosted API: API key required -> Tunnel DO("api"),
+//                             served by an operator node (OPERATOR_KEYS)
 //   tunnel.<base>/v1/link/*   device linking (start, poll, remove)
 //   DASHBOARD_HOST/*          accounts dashboard (src/dashboard.ts)
 // Everything else (apex, www, reserved and invalid names, deeper labels) is 404.
@@ -9,9 +12,10 @@
 import { TOKEN_RE, sha256Hex } from "./crypto";
 import { handleDashboard } from "./dashboard";
 import { handleLink } from "./link";
-import { checkName, parseBlocked } from "./names";
+import { API_NAME, checkName, isOperatorKey, parseBlocked } from "./names";
 import {
   FORWARDED_REQUEST_HEADERS,
+  apiErrorResponse,
   FORWARDED_WS_HEADERS,
   MAX_REQUEST_BODY,
   SECURITY_HEADERS,
@@ -22,7 +26,7 @@ import {
   textResponse,
 } from "./protocol";
 import { EDGE_LIMIT, EDGE_WINDOW_MS, EdgeLimiter, rateKey } from "./ratelimit";
-import { REGISTRY_INSTANCE, type ErrorCode } from "./registry";
+import { OPERATOR_ONLY_MESSAGE, REGISTRY_INSTANCE, type ErrorCode } from "./registry";
 import { H_IP, H_KEY, H_METHOD, H_NAME, H_OP, H_PATH, H_RATE, H_REQUESTED, H_TOKEN } from "./tunnel";
 
 export { Accounts } from "./accounts";
@@ -34,6 +38,8 @@ const STATUS_TEXT = `quaxar public URL relay
 Nodes connect to wss://tunnel.<base>/v1/connect and get a URL like
 https://brave-otter-42.<base>. Each URL serves only that node's public
 JSON-RPC / WebSocket API; admin methods are never reachable through it.
+These URLs are free, with fair-use limits. https://api.<base> is the
+hosted API: it needs an API key from https://dashboard.<base>.
 `;
 
 const ALLOWED_METHODS = "GET, POST, OPTIONS";
@@ -89,8 +95,14 @@ async function handleConnect(request: Request, url: URL, env: Env): Promise<Resp
   }
   let target: string;
   if (name !== null) {
-    const check = checkName(name);
-    if (check !== "ok") return wsError(check, `name ${check.slice(5)}`);
+    if (name === API_NAME) {
+      // The hosted API name: only operator keys get past this point (the
+      // Registry checks again after the signed hello).
+      if (!isOperatorKey(env.OPERATOR_KEYS, key)) return wsError("name_reserved", OPERATOR_ONLY_MESSAGE);
+    } else {
+      const check = checkName(name);
+      if (check !== "ok") return wsError(check, `name ${check.slice(5)}`);
+    }
     if (parseBlocked(env.BLOCKED_NAMES).has(name)) {
       return wsError("name_reserved", "this name is blocked");
     }
@@ -124,7 +136,8 @@ function corsPreflight(): Response {
 }
 
 /**
- * The client's API token: `x-quaxar-token`, or `Authorization: Bearer qx_...`.
+ * The client's API key (a `qx_` token): `x-quaxar-token`, or
+ * `Authorization: Bearer qx_...`. Read on the hosted API host only.
  * Returns undefined when there is none, null when one is present but malformed.
  * Other Authorization schemes are ignored (and, like every header outside the
  * allow-list, never forwarded).
@@ -139,10 +152,33 @@ export function clientToken(h: Headers): string | null | undefined {
   return TOKEN_RE.test(m[1]!) ? m[1]! : null;
 }
 
-function unauthorized(): Response {
-  return textResponse(401, "invalid or revoked API token\n", { "www-authenticate": 'Bearer realm="quaxar"' });
+const WWW_AUTHENTICATE = { "www-authenticate": 'Bearer realm="quaxar"' };
+
+/** 401 of the hosted API: no API key, or one that is not a `qx_` key. */
+export function apiKeyRequired(env: Env, malformed: boolean): Response {
+  const where = `https://${env.DASHBOARD_HOST}`;
+  return malformed
+    ? apiErrorResponse(
+        401,
+        "invalid_api_key",
+        `This is not a valid quaxar API key. Create a free one at ${where}.`,
+        WWW_AUTHENTICATE,
+      )
+    : apiErrorResponse(
+        401,
+        "api_key_required",
+        `api.${env.BASE_DOMAIN} needs an API key. Create a free one at ${where} and send it as ` +
+          "x-quaxar-token or Authorization: Bearer. Your own node's public URL needs no key.",
+        WWW_AUTHENTICATE,
+      );
 }
 
+/**
+ * Client traffic. On a self-hosted name the request is anonymous: an API key
+ * header is ignored (and, like every header outside the allow-list, never
+ * forwarded), and only the fair-use limits apply. On the hosted API name a
+ * key is required and its tier sets the limits.
+ */
 async function handleClient(request: Request, url: URL, name: string, env: Env): Promise<Response> {
   const method = request.method;
   if (method === "OPTIONS") return corsPreflight();
@@ -152,10 +188,13 @@ async function handleClient(request: Request, url: URL, name: string, env: Env):
   const stub = env.TUNNEL.getByName(name);
   const path = url.pathname + url.search;
   const ip = clientIp(request);
-  const token = clientToken(request.headers);
-  if (token === null) return unauthorized();
-  // Only the hash crosses into the Durable Object; the token is never forwarded.
-  const tokenHash = token === undefined ? null : await sha256Hex(token);
+  let tokenHash: string | null = null;
+  if (name === API_NAME) {
+    const token = clientToken(request.headers);
+    if (token === undefined || token === null) return apiKeyRequired(env, token === null);
+    // Only the hash crosses into the Durable Object; the key is never forwarded.
+    tokenHash = await sha256Hex(token);
+  }
 
   if (isWebSocketUpgrade(request)) {
     if (method !== "GET") return textResponse(405, "method not allowed\n", { allow: ALLOWED_METHODS });
@@ -223,6 +262,11 @@ export async function route(request: Request, env: Env): Promise<Response> {
       return textResponse(200, STATUS_TEXT.replaceAll("<base>", env.BASE_DOMAIN));
     }
     return textResponse(404, "not found\n");
+  }
+
+  // The hosted API. Blocking "api" (BLOCKED_NAMES) takes it down like any name.
+  if (label === API_NAME && !parseBlocked(env.BLOCKED_NAMES).has(label)) {
+    return handleClient(request, url, label, env);
   }
 
   // Apex never reaches us (route is *.<base>/*); www and every other

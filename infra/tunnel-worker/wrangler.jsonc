@@ -44,7 +44,14 @@
     "GOOGLE_CLIENT_ID": "677843868561-b2mpab6qilt85jj6jj3kedsdsmpeph3f.apps.googleusercontent.com",
     // Comma-separated. Admin = signed in with one of these emails AND
     // Google says email_verified.
-    "ADMIN_EMAILS": "tpardhe@gmail.com"
+    "ADMIN_EMAILS": "tpardhe@gmail.com",
+    // Comma-separated base64url Ed25519 public keys of quaxar-operated nodes.
+    // Only these keys may claim the reserved name "api", which serves the
+    // hosted API at https://api.<BASE_DOMAIN> (API keys and tiers apply
+    // there and nowhere else). Empty: nobody can serve api.<BASE_DOMAIN>
+    // and it answers 503 hosted_api_offline. Deploying drops every live
+    // tunnel, so removing a key here cuts that node off at once.
+    "OPERATOR_KEYS": ""
   },
 
   // Set with `wrangler secret put` (never in this file). Without them the

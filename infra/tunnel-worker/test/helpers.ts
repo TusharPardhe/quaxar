@@ -203,6 +203,30 @@ export async function readyNode(
   return { peer, name: reply.name as string };
 }
 
+/**
+ * The test-only operator key listed in OPERATOR_KEYS (vitest.config.ts):
+ * the only key that may claim the hosted API name "api" in the tests.
+ */
+const OPERATOR_PKCS8 = "MC4CAQAwBQYDK2VwBCIEID50JZF952FBFMftUfrkOArWsfzRBYpVhUc4k9xg34zr";
+export const OPERATOR_PUBLIC_KEY = "Q97Eyo1XVR-LjML7GZUD7VkX4wn4W0z7YjkpC9JJW3Q";
+export const API_BASE = "https://api.quaxar.xyz";
+
+export async function operatorKeypair(): Promise<Keypair> {
+  const der = Uint8Array.from(atob(OPERATOR_PKCS8), (ch) => ch.charCodeAt(0));
+  const privateKey = await crypto.subtle.importKey("pkcs8", der, { name: "Ed25519" }, false, ["sign"]);
+  return { publicKey: OPERATOR_PUBLIC_KEY, privateKey };
+}
+
+/**
+ * Connects the operator node under "api" (serving api.quaxar.xyz). A newer
+ * connection replaces an older one, so each test can call this afresh.
+ */
+export async function apiNode(): Promise<{ peer: Peer; base: string }> {
+  const { peer, name } = await readyNode(await operatorKeypair(), { name: "api", link: false });
+  if (name !== "api") throw new Error(`operator node got ${name}`);
+  return { peer, base: API_BASE };
+}
+
 export function b64(s: string): string {
   return btoa(s);
 }

@@ -8,7 +8,7 @@
 // methods below still bound lengths before storing anything.
 
 import { DurableObject } from "cloudflare:workers";
-import { isTier, limitsFor, utcDay, type Tier } from "./tiers";
+import { LINKED_KEYS_PER_ACCOUNT, MAX_CUSTOM_NAMES_OVERRIDE, isTier, limitsFor, utcDay, type Tier } from "./tiers";
 
 export const ACCOUNTS_INSTANCE = "accounts";
 
@@ -48,9 +48,12 @@ export interface SessionUser {
   emailVerified: boolean;
   name: string;
   picture: string | null;
+  /** Hosted API tier (api.<base> only). */
   tier: Tier;
   suspended: boolean;
   createdAt: number;
+  /** Admin override of the custom-name limit, or null for the default. */
+  customNamesLimit: number | null;
 }
 
 export type LinkStatus = "pending" | "linked" | "denied" | "expired";
@@ -123,6 +126,7 @@ export interface AdminUserRow {
   suspended: boolean;
   createdAt: number;
   keys: number;
+  customNamesLimit: number | null;
 }
 
 type UserDb = {
@@ -134,6 +138,7 @@ type UserDb = {
   tier: string;
   suspended: number;
   created_at: number;
+  custom_names_limit: number | null;
 };
 
 function cap(s: string, n: number): string {
@@ -170,6 +175,7 @@ function toUser(r: UserDb): SessionUser {
     tier: isTier(r.tier) ? r.tier : "free",
     suspended: r.suspended === 1,
     createdAt: r.created_at,
+    customNamesLimit: r.custom_names_limit ?? null,
   };
 }
 
@@ -262,6 +268,17 @@ export class Accounts extends DurableObject<Env> {
       }
       if (!cols.has("country")) this.ctx.storage.sql.exec("ALTER TABLE link_codes ADD COLUMN country TEXT");
       this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS link_codes_ip ON link_codes(ip_key)");
+      // Free self-hosting model: an admin can raise one account's custom-name
+      // limit (NULL = the default CUSTOM_NAMES_PER_ACCOUNT).
+      const userCols = new Set(
+        this.ctx.storage.sql
+          .exec<{ name: string }>("SELECT name FROM pragma_table_info('users')")
+          .toArray()
+          .map((r) => r.name),
+      );
+      if (!userCols.has("custom_names_limit")) {
+        this.ctx.storage.sql.exec("ALTER TABLE users ADD COLUMN custom_names_limit INTEGER");
+      }
     });
   }
 
@@ -500,12 +517,12 @@ export class Accounts extends DurableObject<Env> {
       .toArray()[0];
     if (prev?.sub !== sub) {
       const n = this.count("SELECT COUNT(*) AS n FROM linked_keys WHERE sub = ?", sub);
-      const max = limitsFor(user.tier).maxLinkedKeys;
+      const max = LINKED_KEYS_PER_ACCOUNT;
       if (n >= max) {
         return {
           ok: false,
           code: "key_limit",
-          message: `an account on this plan can link at most ${max} nodes; ask for more on the plan page`,
+          message: `an account can link at most ${max} nodes; linking is free, write to team@quaxar.xyz for more`,
         };
       }
     }
@@ -539,15 +556,24 @@ export class Accounts extends DurableObject<Env> {
     return this.sql.exec("DELETE FROM linked_keys WHERE pubkey = ? AND sub = ?", pubkey, sub).rowsWritten > 0;
   }
 
-  async accountForKey(pubkey: string): Promise<{ sub: string; suspended: boolean; tier: Tier } | null> {
+  async accountForKey(
+    pubkey: string,
+  ): Promise<{ sub: string; suspended: boolean; tier: Tier; customNamesLimit: number | null } | null> {
     const row = this.sql
-      .exec<{ sub: string; suspended: number; tier: string }>(
-        `SELECT u.sub, u.suspended, u.tier FROM linked_keys k JOIN users u ON u.sub = k.sub
+      .exec<{ sub: string; suspended: number; tier: string; custom_names_limit: number | null }>(
+        `SELECT u.sub, u.suspended, u.tier, u.custom_names_limit FROM linked_keys k JOIN users u ON u.sub = k.sub
          WHERE k.pubkey = ?`,
         pubkey,
       )
       .toArray()[0];
-    return row ? { sub: row.sub, suspended: row.suspended === 1, tier: isTier(row.tier) ? row.tier : "free" } : null;
+    return row
+      ? {
+          sub: row.sub,
+          suspended: row.suspended === 1,
+          tier: isTier(row.tier) ? row.tier : "free",
+          customNamesLimit: row.custom_names_limit ?? null,
+        }
+      : null;
   }
 
   async linkedKeys(sub: string): Promise<{ pubkey: string; linkedAt: number }[]> {
@@ -575,7 +601,7 @@ export class Accounts extends DurableObject<Env> {
       "SELECT COUNT(*) AS n FROM tokens WHERE sub = ? AND revoked_at IS NULL",
       sub,
     );
-    if (active >= max) return { ok: false, message: `at most ${max} active tokens on your plan` };
+    if (active >= max) return { ok: false, message: `at most ${max} active API keys on your plan` };
     const id = crypto.randomUUID();
     this.sql.exec(
       "INSERT INTO tokens (id, sub, name, hash, prefix, created_at) VALUES (?, ?, ?, ?, ?, ?)",
@@ -787,8 +813,9 @@ export class Accounts extends DurableObject<Env> {
         suspended: number;
         created_at: number;
         keys: number;
+        custom_names_limit: number | null;
       }>(
-        `SELECT u.sub, u.email, u.name, u.tier, u.suspended, u.created_at,
+        `SELECT u.sub, u.email, u.name, u.tier, u.suspended, u.created_at, u.custom_names_limit,
                 (SELECT COUNT(*) FROM linked_keys k WHERE k.sub = u.sub) AS keys
          FROM users u ORDER BY u.created_at DESC LIMIT 500`,
       )
@@ -801,7 +828,17 @@ export class Accounts extends DurableObject<Env> {
         suspended: r.suspended === 1,
         createdAt: r.created_at,
         keys: r.keys,
+        customNamesLimit: r.custom_names_limit ?? null,
       }));
+  }
+
+  /**
+   * Admin: sets one account's custom-name limit (null = back to the
+   * default). Returns false for an unknown account or an out-of-range value.
+   */
+  async setCustomNamesLimit(sub: string, limit: number | null): Promise<boolean> {
+    if (limit !== null && (!Number.isInteger(limit) || limit < 0 || limit > MAX_CUSTOM_NAMES_OVERRIDE)) return false;
+    return this.sql.exec("UPDATE users SET custom_names_limit = ? WHERE sub = ?", limit, sub).rowsWritten > 0;
   }
 
   async setSuspended(sub: string, suspended: boolean): Promise<boolean> {

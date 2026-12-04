@@ -2,6 +2,12 @@
 // control WebSocket and the client WebSockets with the Hibernation API, and
 // relays client HTTP requests as `request` frames.
 //
+// Two kinds of names share this code. A self-hosted name (<name>.<base>) is
+// free: every request is anonymous and only the fair-use limits apply
+// (NAME_RPS, IP_RPS, MAX_CLIENT_WEBSOCKETS, MAX_PENDING_HTTP). The hosted API
+// name (API_NAME, api.<base>) is served by an operator node and needs an API
+// key: tiers, daily quotas and usage counting live there only.
+//
 // State that survives hibernation: the per-socket attachments and the
 // `owner`/`name`/`last_touch` storage keys. In-memory state (pending HTTP
 // requests, pending ws_open waiters, rate-limit buckets) only exists while a
@@ -11,6 +17,7 @@
 import { DurableObject } from "cloudflare:workers";
 import {
   FORWARDED_REQUEST_HEADERS,
+  apiErrorResponse,
   FORWARDED_WS_HEADERS,
   HELLO_TIMEOUT_MS,
   HTTP_TIMEOUT_MS,
@@ -35,6 +42,7 @@ import {
   type ResponseFrame,
 } from "./protocol";
 import { ACCOUNTS_INSTANCE, type TokenCheck } from "./accounts";
+import { API_NAME, isOperatorKey } from "./names";
 import { NAME_EXPIRY_MS, REGISTRY_INSTANCE, type ErrorCode } from "./registry";
 import { TIER_LIMITS, secondsToUtcMidnight, utcDay, type Tier } from "./tiers";
 
@@ -48,15 +56,16 @@ export const H_KEY = "x-quaxar-key";
 export const H_REQUESTED = "x-quaxar-requested";
 export const H_METHOD = "x-quaxar-method";
 export const H_PATH = "x-quaxar-path";
-/** SHA-256 (hex) of the client's API token, set by the Worker. */
+/** SHA-256 (hex) of the client's API key, set by the Worker on the hosted API name only. */
 export const H_TOKEN = "x-quaxar-token-hash";
 
 /**
- * All requests per name per second (anonymous and every token together):
+ * Fair use: all requests per name per second (every client together):
  * about 20% of what one 4-core node serves for heavy reads (README "Capacity").
+ * Also the total of the hosted API name over every API key.
  */
 export const NAME_RPS = 100;
-/** Anonymous requests per client IP per name (tier table: 5/s). */
+/** Fair use: requests per client IP per self-hosted name. */
 export const IP_RPS = 5;
 /** Token lookups are cached this long; usage is flushed at most this often. */
 export const TOKEN_CACHE_MS = 60_000;
@@ -337,7 +346,7 @@ export class Tunnel extends DurableObject<Env> {
     const name = await this.myName();
     if (name === null) return this.fail(ws, att, "name_invalid", "no name");
 
-    let account: { sub: string; suspended: boolean; tier: Tier } | null = null;
+    let account: { sub: string; suspended: boolean; tier: Tier; customNamesLimit: number | null } | null = null;
     try {
       account = await this.env.ACCOUNTS.getByName(ACCOUNTS_INSTANCE).accountForKey(key);
     } catch (e) {
@@ -426,9 +435,35 @@ export class Tunnel extends DurableObject<Env> {
     }
   }
 
-  /** RPC for the dashboard overview. */
+  /**
+   * RPC for the dashboard. On the hosted API name, only an operator node
+   * counts as online (OPERATOR_KEYS can shrink while a node is connected).
+   */
   async status(): Promise<{ online: boolean }> {
-    return { online: this.node() !== null };
+    return { online: (await this.servingNode()) !== null };
+  }
+
+  /** The node that may serve clients now, if any. */
+  private async servingNode(): Promise<{ ws: WebSocket; att: ControlAttachment } | null> {
+    const node = this.node();
+    if (node === null) return null;
+    if ((await this.myName()) === API_NAME && !isOperatorKey(this.env.OPERATOR_KEYS, node.att.key)) return null;
+    return node;
+  }
+
+  private async isApi(): Promise<boolean> {
+    return (await this.myName()) === API_NAME;
+  }
+
+  /** 503 of the hosted API when no operator node is connected. */
+  private hostedApiOffline(): Response {
+    return apiErrorResponse(
+      503,
+      "hosted_api_offline",
+      `The hosted API at api.${this.env.BASE_DOMAIN} is not live yet. ` +
+        "Run your own quaxar node for free: https://quaxar.xyz/run",
+      { "retry-after": "300" },
+    );
   }
 
   private async isSuspended(): Promise<boolean> {
@@ -775,19 +810,26 @@ export class Tunnel extends DurableObject<Env> {
   }
 
   /**
-   * Rate limits and quotas for one client request. Anonymous: per client IP
-   * and per name. With a token: the token's tier (per second here, per day
-   * from the flushed totals plus the local count) and per name.
+   * Rate limits and quotas for one client request. Self-hosted name: fair
+   * use only (per client IP and per name), any API key header is ignored.
+   * Hosted API name: the API key's tier (per second here, per day from the
+   * flushed totals plus the local count) and the name's total.
    */
-  private async admit(request: Request, rk: string): Promise<Response | { quota: Quota | null }> {
+  private async admit(request: Request, rk: string, api: boolean): Promise<Response | { quota: Quota | null }> {
     const now = Date.now();
-    const hash = request.headers.get(H_TOKEN);
-    if (!hash) {
+    if (!api) {
       // Check the IP first so one noisy client does not drain the name's budget.
       if (!this.ipBucket(rk, now).take(now) || !this.nameBucket.take(now)) {
-        return textResponse(429, "too many requests\n", { "retry-after": "1" });
+        return textResponse(429, "too many requests (fair-use limit)\n", { "retry-after": "1" });
       }
       return { quota: null };
+    }
+    const hash = request.headers.get(H_TOKEN);
+    if (!hash || !/^[0-9a-f]{64}$/.test(hash)) {
+      // The Worker always sets it on this name; never serve the API without a key.
+      return apiErrorResponse(401, "api_key_required", `api.${this.env.BASE_DOMAIN} needs an API key`, {
+        "www-authenticate": 'Bearer realm="quaxar"',
+      });
     }
     const cached = this.tokens.get(hash);
     let entry: TokenEntry | "error";
@@ -799,16 +841,23 @@ export class Tunnel extends DurableObject<Env> {
         // A lookup costs an Accounts request: charge it to the client IP so
         // random tokens cannot flood Accounts.
         if (!this.ipBucket(rk, now).take(now)) {
-          return textResponse(429, "too many requests\n", { "retry-after": "1" });
+          return apiErrorResponse(429, "rate_limited", "too many requests, slow down", { "retry-after": "1" });
         }
         lookup = this.lookupToken(hash, now).finally(() => this.tokenLookups.delete(hash));
         this.tokenLookups.set(hash, lookup);
       }
       entry = await lookup;
     }
-    if (entry === "error") return textResponse(503, "token check unavailable, try again\n", { "retry-after": "5" });
+    if (entry === "error") {
+      return apiErrorResponse(503, "key_check_unavailable", "API key check unavailable, try again", { "retry-after": "5" });
+    }
     if (entry.info === null) {
-      return textResponse(401, "invalid or revoked API token\n", { "www-authenticate": 'Bearer realm="quaxar"' });
+      return apiErrorResponse(
+        401,
+        "invalid_api_key",
+        `invalid or revoked API key; manage your keys at https://${this.env.DASHBOARD_HOST}/keys`,
+        { "www-authenticate": 'Bearer realm="quaxar"' },
+      );
     }
     const today = utcDay(now);
     const { id, sub, tier } = entry.info;
@@ -819,14 +868,14 @@ export class Tunnel extends DurableObject<Env> {
     // every 60 s) plus what this name counted and has not flushed yet.
     const used = base + (this.accountUnflushed.get(`${sub}|${today}`) ?? 0);
     if (used >= limits.perDay) {
-      return textResponse(429, "daily request quota exceeded\n", {
+      return apiErrorResponse(429, "daily_quota_exceeded", "daily request quota of your plan used up; it resets at 00:00 UTC", {
         "retry-after": String(secondsToUtcMidnight(now)),
         ...quotaHeaders({ limit: limits.perDay, remaining: 0 }),
       });
     }
     if (entry.bucket === null || entry.bucket.rate !== limits.rps) entry.bucket = new TokenBucket(limits.rps);
     if (!entry.bucket.take(now) || !this.nameBucket.take(now)) {
-      return textResponse(429, "too many requests\n", {
+      return apiErrorResponse(429, "rate_limited", "requests per second of your plan exceeded", {
         "retry-after": "1",
         ...quotaHeaders({ limit: limits.perDay, remaining: limits.perDay - used }),
       });
@@ -856,10 +905,11 @@ export class Tunnel extends DurableObject<Env> {
 
   private async relayHttp(request: Request): Promise<Response> {
     if (await this.isSuspended()) return textResponse(404, "not found\n");
-    const node = this.node();
-    if (!node) return textResponse(502, "this node is offline\n");
+    const api = await this.isApi();
+    const node = await this.servingNode();
+    if (!node) return api ? this.hostedApiOffline() : textResponse(502, "this node is offline\n");
     const ip = request.headers.get(H_IP) ?? "0.0.0.0";
-    const gate = await this.admit(request, request.headers.get(H_RATE) || ip);
+    const gate = await this.admit(request, request.headers.get(H_RATE) || ip, api);
     if (gate instanceof Response) return gate;
     if (this.pendingHttp.size >= MAX_PENDING_HTTP) {
       return textResponse(429, "too many requests in flight\n", { "retry-after": "1" });
@@ -904,10 +954,11 @@ export class Tunnel extends DurableObject<Env> {
 
   private async relayWebSocket(request: Request): Promise<Response> {
     if (await this.isSuspended()) return textResponse(404, "not found\n");
-    const node = this.node();
-    if (!node) return textResponse(502, "this node is offline\n");
+    const api = await this.isApi();
+    const node = await this.servingNode();
+    if (!node) return api ? this.hostedApiOffline() : textResponse(502, "this node is offline\n");
     const ip = request.headers.get(H_IP) ?? "0.0.0.0";
-    const gate = await this.admit(request, request.headers.get(H_RATE) || ip);
+    const gate = await this.admit(request, request.headers.get(H_RATE) || ip, api);
     if (gate instanceof Response) return gate;
     if (this.ctx.getWebSockets("client").length >= MAX_CLIENT_WEBSOCKETS) {
       return textResponse(429, "too many WebSocket connections\n", { "retry-after": "10" });

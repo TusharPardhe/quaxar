@@ -452,6 +452,11 @@ Gives the node's public JSON-RPC and WebSocket API a URL like
 `https://brave-otter-42.quaxar.xyz` without opening a port. The node dials the
 quaxar relay over `wss://` (the relay's certificate is checked against the
 webpki roots) and serves the traffic the relay forwards. Off unless enabled.
+The URL is free for any node you run, with fair-use limits at the relay
+(per name 100 requests/s, 200 WebSockets, 128 requests in flight; 5
+requests/s per visitor IP; over them the relay answers 429). There are no
+plans or API keys for it; those are only for the hosted API at
+`https://api.quaxar.xyz`.
 
 ```
 [public_url]
@@ -488,8 +493,9 @@ key_file = /var/lib/quaxar/db/public_url.key  # optional
   `quaxar login`) once: it prints a dashboard URL and a code, you sign in with
   Google and approve, and the node's key is linked to your account. Until
   then the relay refuses a custom name with `login_required`, and the node
-  stops with `state: "error"` instead of retrying. The free plan holds at most
-  3 custom names (`name_limit`, also terminal). `quaxar public-url logout`
+  stops with `state: "error"` instead of retrying. Custom names are free; an
+  account holds at most 3 (`name_limit`, also terminal; write to
+  team@quaxar.xyz for more). `quaxar public-url logout`
   unlinks the key.
 - Control it at runtime with the admin-only `public_url` RPC:
   `{"action": "status" | "start" | "stop" | "release" | "login" |
