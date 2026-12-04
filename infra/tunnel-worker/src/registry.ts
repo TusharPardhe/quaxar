@@ -4,7 +4,7 @@
 
 import { DurableObject } from "cloudflare:workers";
 import { checkName, parseBlocked, randomName } from "./names";
-import { MAX_CUSTOM_NAMES } from "./tiers";
+import { limitsFor, type Tier } from "./tiers";
 
 export const REGISTRY_INSTANCE = "registry";
 
@@ -54,7 +54,7 @@ export interface ClaimRequest {
   /** Rate key (IPv4 or IPv6 /64, see ratelimit.ts) of the node connection. */
   rateKey: string;
   /** Account the key is linked to (looked up by the Tunnel DO), or null. */
-  account?: { sub: string; suspended: boolean } | null;
+  account?: { sub: string; suspended: boolean; tier?: Tier } | null;
 }
 
 type NameRow = {
@@ -289,11 +289,12 @@ export class Registry extends DurableObject<Env> {
           key,
         )
         .one().n;
-      if (held >= MAX_CUSTOM_NAMES) {
+      const max = limitsFor(acc.tier).maxCustomNames;
+      if (held >= max) {
         return {
           ok: false,
           code: "name_limit",
-          message: `an account can hold at most ${MAX_CUSTOM_NAMES} custom names on the free plan`,
+          message: `an account on this plan can hold at most ${max} custom names`,
         };
       }
       account = acc.sub;

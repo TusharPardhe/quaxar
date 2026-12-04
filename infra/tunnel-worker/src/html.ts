@@ -68,21 +68,23 @@ export interface NavUser {
 export interface PageOptions {
   title: string;
   user: NavUser | null;
-  csrf?: string;
-  /** Path of the current page, for aria-current. */
+  /** Dashboard tab of the current page (one of the TABS paths), for aria-current. */
   current?: string;
+  /** Eyebrow above the tabs and the page heading. */
+  kicker?: string;
   body: Html;
 }
 
-/** Dashboard sections (second header row, signed in only). */
-const NAV: readonly [string, string][] = [
+/** Dashboard sections: the tab row under the eyebrow (signed in only). */
+export const TABS: readonly [string, string][] = [
   ["/", "Overview"],
   ["/tokens", "API tokens"],
   ["/usage", "Usage"],
   ["/plan", "Plan"],
+  ["/settings", "Settings"],
 ];
 
-/** The quaxar.xyz header links, in the site's order. */
+/** The quaxar.xyz header links, in the site's order; the dashboard is the current one. */
 const SITE_NAV: readonly [string, string][] = [
   ["https://quaxar.xyz/why", "Why Rust"],
   ["https://quaxar.xyz/improvements", "Improvements"],
@@ -91,29 +93,21 @@ const SITE_NAV: readonly [string, string][] = [
 ];
 
 /** Bumped when an asset changes so browsers drop the cached copy. */
-const ASSET_VERSION = "4";
+export const ASSET_VERSION = "5";
 
-function navLink(href: string, label: string, current: string | undefined): Html {
-  return html`<a href="${href}"${current === href ? raw(' aria-current="page"') : ""}>${label}</a>`;
+function current(on: boolean): Html | "" {
+  return on ? raw(' aria-current="page"') : "";
+}
+
+function tabs(active: string | undefined): Html {
+  return html`<nav class="dash-tabs" aria-label="Dashboard">${TABS.map(
+    ([href, label], i) =>
+      html`<a href="${href}"${current(active === href)}><span class="tab-num" aria-hidden="true">${String(i + 1).padStart(2, "0")} /</span> ${label}</a>`,
+  )}</nav>`;
 }
 
 export function page(o: PageOptions): Html {
   const v = ASSET_VERSION;
-  const subnav = o.user
-    ? html`<nav class="subnav" aria-label="Dashboard">
-    <div class="subnav-links">${NAV.map(([href, label]) => navLink(href, label, o.current))}${o.user.admin ? navLink("/admin", "Admin", o.current) : ""}</div>
-    <div class="who">
-      ${o.user.picture
-        ? html`<img class="avatar" src="${o.user.picture}" alt="" width="24" height="24" referrerpolicy="no-referrer">`
-        : ""}
-      <span class="who-name">${o.user.name || o.user.email}</span>
-      <form method="post" action="/auth/logout">
-        <input type="hidden" name="csrf" value="${o.csrf ?? ""}">
-        <button type="submit" class="link-button">Sign out</button>
-      </form>
-    </div>
-  </nav>`
-    : "";
   return html`<!doctype html>
 <html lang="en">
 <head>
@@ -133,17 +127,17 @@ export function page(o: PageOptions): Html {
 <body>
 <a class="skip-link" href="#main">Skip to content</a>
 <header class="site-header">
-  <nav class="nav" aria-label="quaxar.xyz">
-    <div class="brand-group">
-      <a class="brand" href="https://quaxar.xyz/"><img class="brand-mark" src="/assets/quaxar-mark.webp?v=${v}" width="34" height="34" alt="" aria-hidden="true"><span>quaxar</span></a>
-      <a class="brand-section" href="/"${o.current === "/" ? raw(' aria-current="page"') : ""}>dashboard</a>
-    </div>
-    <div class="nav-links">${SITE_NAV.map(([href, label]) => html`<a href="${href}">${label}</a>`)}</div>
+  <nav class="nav" aria-label="Primary">
+    <a class="brand" href="https://quaxar.xyz/"><img class="brand-mark" src="/assets/quaxar-mark.webp?v=${v}" width="34" height="34" alt="" aria-hidden="true"><span>quaxar</span></a>
+    <div class="nav-links">${SITE_NAV.map(([href, label]) => html`<a href="${href}">${label}</a>`)}<a aria-current="page" href="/">Dashboard</a></div>
   </nav>
-  ${subnav}
 </header>
-<main id="main" class="page">
+<main id="main" class="article-page">
+<div class="article">
+<p class="kicker${o.user ? " kicker-tabs" : ""}">${o.kicker ?? "Dashboard"}</p>
+${o.user ? tabs(o.current) : ""}
 ${o.body}
+</div>
 </main>
 <footer class="footer">
   <p>quaxar / public URL dashboard</p>
@@ -165,4 +159,8 @@ export function formatTime(ms: number | null): string {
 
 export function formatNumber(n: number): string {
   return n.toLocaleString("en-US");
+}
+
+export function formatDate(ms: number): string {
+  return new Date(ms).toISOString().slice(0, 10);
 }

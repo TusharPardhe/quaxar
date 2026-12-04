@@ -39,7 +39,7 @@ describe("escape helper", () => {
 describe("dashboard pages", () => {
   it("serve security headers everywhere and no-store on pages", async () => {
     const s = await signIn();
-    for (const path of ["/", "/tokens", "/usage", "/plan", "/link", "/privacy", "/terms", "/nope"]) {
+    for (const path of ["/", "/tokens", "/usage", "/plan", "/settings", "/settings/admin", "/link", "/privacy", "/terms", "/nope"]) {
       const res = await get(path, s);
       expectSecurityHeaders(res);
       expect(res.headers.get("cache-control"), path).toBe("no-store");
@@ -63,12 +63,13 @@ describe("dashboard pages", () => {
 
   it("pages have no inline script or style", async () => {
     const s = await signIn();
-    for (const path of ["/", "/tokens", "/plan", "/privacy"]) {
-      const text = await (await get(path, s)).text();
+    const admin = await signIn({ email: "admin@example.com" });
+    for (const [path, who] of [["/", s], ["/tokens", s], ["/usage", s], ["/plan", s], ["/settings", s], ["/settings/admin", admin], ["/privacy", s]] as const) {
+      const text = await (await get(path, who)).text();
       expect(text).not.toMatch(/<script(?![^>]*\bsrc=)/);
       expect(text).not.toMatch(/\sstyle=/);
       expect(text).not.toMatch(/\son[a-z]+=/);
-      if (path !== "/privacy") expect(text).toMatch(/<label for=/);
+      if (["/tokens", "/plan", "/settings"].includes(path)) expect(text).toMatch(/<label for=/);
     }
   });
 
@@ -135,22 +136,66 @@ describe("CSRF", () => {
 describe("admin", () => {
   it("is forbidden for a non-admin and for signed-out users", async () => {
     const s = await signIn({ email: "someone@example.com" });
-    expect((await get("/admin", s)).status).toBe(403);
+    for (const path of ["/settings/admin", "/admin"]) {
+      expect((await get(path, s)).status, path).toBe(403);
+      const out = await get(path);
+      expect(out.status, path).toBe(303);
+      expect(out.headers.get("location"), path).toBe("/");
+    }
     expect((await post("/admin/suspend", { sub: s.sub, action: "suspend" }, s)).status).toBe(403);
-    expect((await get("/admin")).status).toBe(303);
+    expect((await post("/admin/upgrade", { id: "1", decision: "approve" }, s)).status).toBe(403);
     expect((await accountsStub().user(s.sub))?.suspended).toBe(false);
   });
 
   it("is forbidden for an admin email whose email_verified is false", async () => {
     const s = await signIn({ email: "admin@example.com" });
-    expect((await get("/admin", s)).status).toBe(200);
+    expect((await get("/settings/admin", s)).status).toBe(200);
+    const old = await get("/admin", s);
+    expect(old.status).toBe(303);
+    expect(old.headers.get("location")).toBe("/settings/admin");
     await runInDurableObject(accountsStub(), (_i, state) => {
       state.storage.sql.exec("UPDATE users SET email_verified = 0 WHERE sub = ?", s.sub);
     });
     const victim = await signIn();
+    expect((await get("/settings/admin", s)).status).toBe(403);
     expect((await get("/admin", s)).status).toBe(403);
+    expect(await (await get("/settings", s)).text()).not.toContain('href="/settings/admin"');
     expect((await post("/admin/suspend", { sub: victim.sub, action: "suspend" }, s)).status).toBe(403);
     expect((await accountsStub().user(victim.sub))?.suspended).toBe(false);
+  });
+
+  it("the Admin entry is only rendered for admins, and only inside Settings", async () => {
+    const user = await signIn({ email: "someone@example.com" });
+    for (const path of ["/", "/tokens", "/usage", "/plan", "/settings"]) {
+      const text = await (await get(path, user)).text();
+      expect(text, path).not.toContain('href="/settings/admin"');
+      expect(text, path).not.toContain('href="/admin"');
+      expect(text, path).not.toMatch(/>\s*Admin\s*</);
+    }
+    const admin = await signIn({ email: "admin@example.com" });
+    for (const path of ["/", "/tokens", "/usage", "/plan"]) {
+      const text = await (await get(path, admin)).text();
+      expect(text, path).not.toContain('href="/settings/admin"');
+      expect(text, path).not.toContain('href="/admin"');
+    }
+    const settings = await (await get("/settings", admin)).text();
+    expect(settings).toContain('<nav class="sub-tabs" aria-label="Settings">');
+    expect(settings).toContain('href="/settings/admin"');
+    // On the admin page, Settings is the current tab.
+    const page = await (await get("/settings/admin", admin)).text();
+    expect(page).toMatch(/<a href="\/settings" aria-current="page"><span class="tab-num"/);
+    expect(page).toContain('<a href="/settings/admin" aria-current="page">Admin</a>');
+    expect(page).toContain("Pending upgrade requests");
+  });
+
+  it("admin actions return to the admin page inside Settings", async () => {
+    const admin = await signIn({ email: "admin@example.com" });
+    const victim = await signIn();
+    const res = await post("/admin/suspend", { sub: victim.sub, action: "suspend" }, admin);
+    expect(res.status).toBe(303);
+    expect(res.headers.get("location")).toBe("/settings/admin");
+    expect((await accountsStub().user(victim.sub))?.suspended).toBe(true);
+    expect((await post("/admin/suspend", { sub: victim.sub, action: "unsuspend" }, admin)).headers.get("location")).toBe("/settings/admin");
   });
 
   it("upgrade requests: user asks, admin approves or denies", async () => {
@@ -164,7 +209,7 @@ describe("admin", () => {
     expect(plan).not.toContain("<script>alert");
 
     const admin = await signIn({ email: "admin@example.com" });
-    const page = await (await get("/admin", admin)).text();
+    const page = await (await get("/settings/admin", admin)).text();
     expect(page).toContain("&lt;script&gt;alert(&#39;reason&#39;)&lt;/script&gt;");
     expect(page).not.toContain("<script>alert");
     const { pending } = await accountsStub().listUpgrades();
@@ -192,15 +237,17 @@ describe("XSS", () => {
       name: '<script>alert("name")</script>',
       picture: "https://evil.example/x.png",
     });
-    const page = await (await get("/", s)).text();
-    expect(page).not.toContain('<script>alert("name")');
-    expect(page).toContain("&lt;script&gt;alert(&quot;name&quot;)&lt;/script&gt;");
-    expect(page).not.toContain("evil.example");
+    for (const path of ["/", "/settings"]) {
+      const page = await (await get(path, s)).text();
+      expect(page).not.toContain('<script>alert("name")');
+      expect(page).toContain("&lt;script&gt;alert(&quot;name&quot;)&lt;/script&gt;");
+      expect(page).not.toContain("evil.example");
+    }
   });
 
   it("escapes a Google avatar URL", async () => {
     const s = await signIn({ picture: 'https://lh3.googleusercontent.com/a"><script>alert(1)</script>' });
-    const page = await (await get("/", s)).text();
+    const page = await (await get("/settings", s)).text();
     expect(page).not.toContain("<script>alert(1)");
     expect(page).toContain("&quot;&gt;&lt;script&gt;");
   });
@@ -210,6 +257,56 @@ describe("XSS", () => {
     await post("/tokens/create", { name: "<img src=x onerror=alert(1)>" }, s);
     const page = await (await get("/tokens", s)).text();
     expect(page).not.toContain("<img src=x");
+  });
+});
+
+describe("settings", () => {
+  it("requires sign-in", async () => {
+    for (const path of ["/settings", "/settings/admin"]) {
+      const res = await get(path);
+      expect(res.status, path).toBe(303);
+      expect(res.headers.get("location"), path).toBe("/");
+    }
+  });
+
+  it("shows the account, sign out and account deletion; the overview no longer does", async () => {
+    const s = await signIn({ name: "Ada Lovelace", picture: "https://lh3.googleusercontent.com/a/ada" });
+    const page = await (await get("/settings", s)).text();
+    // Email addresses carry <wbr> break hints before "@" and ".".
+    expect(page.replaceAll("<wbr>", "")).toContain(s.email);
+    for (const text of ["Ada Lovelace", "verified by Google", "Signed in with", "Google", "Account created", "Free", 'src="https://lh3.googleusercontent.com/a/ada"']) {
+      expect(page, text).toContain(text);
+    }
+    const created = new Date((await accountsStub().user(s.sub))!.createdAt).toISOString().slice(0, 10);
+    expect(page).toContain(`<time datetime="${created}">${created}</time>`);
+    expect(page).toContain('action="/auth/logout"');
+    expect(page).toContain('action="/account/delete"');
+    expect(page).toContain("Type <strong>delete</strong> to confirm");
+    expect(page).toMatch(/<a href="\/settings" aria-current="page">/);
+    const overview = await (await get("/", s)).text();
+    expect(overview).not.toContain('action="/account/delete"');
+    expect(overview).not.toContain("Delete account");
+    expect(overview).toContain('href="/settings"');
+  });
+
+  it("the header is the quaxar.xyz header with Dashboard as the current page", async () => {
+    const s = await signIn();
+    for (const page of [await (await get("/", s)).text(), await (await get("/")).text(), await (await get("/privacy")).text()]) {
+      const header = /<header class="site-header">([\s\S]*?)<\/header>/.exec(page)![1]!;
+      const links = [...header.matchAll(/<a ([^>]*)>([^<]*(?:<img[^>]*><span>[^<]*<\/span>)?)<\/a>/g)].map((m) => m[1]);
+      expect(links).toEqual([
+        'class="brand" href="https://quaxar.xyz/"',
+        'href="https://quaxar.xyz/why"',
+        'href="https://quaxar.xyz/improvements"',
+        'href="https://quaxar.xyz/benchmarks"',
+        'href="https://quaxar.xyz/run"',
+        'aria-current="page" href="/"',
+      ]);
+      expect(header).toContain(">Dashboard</a>");
+      // Nothing about the signed-in user lives in the header.
+      expect(header).not.toContain("avatar");
+      expect(header).not.toContain("Sign out");
+    }
   });
 });
 

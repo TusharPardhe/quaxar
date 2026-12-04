@@ -23,11 +23,13 @@ Parts:
   `sub`), sessions and API tokens (SHA-256 hashes only), linked node keys,
   link codes, usage counters, upgrade requests.
 - `src/dashboard.ts`: `dashboard.quaxar.xyz` (sign-in, overview, tokens,
-  usage, plan, link approval, admin, privacy, terms). `src/html.ts`: the
-  escaping template and page layout. `src/oidc.ts`: Google OpenID Connect
+  usage, plan, settings with admin inside it, link approval, privacy,
+  terms). `src/html.ts`: the escaping template and page layout (the
+  quaxar.xyz header, article column and footer). `src/compare.ts`: the
+  "How this compares" figures on the plan page. `src/oidc.ts`: Google OpenID Connect
   (PKCE, signed state cookie, JWKS, ID token checks).
 - `src/link.ts`: `/v1/link/start|poll|remove` on `tunnel.quaxar.xyz`.
-- `src/tiers.ts`: token tiers and account limits.
+- `src/tiers.ts`: tiers, prices and account limits (see "Plans and costs").
 - `src/names.ts`, `src/words.ts`, `src/protocol.ts`, `src/crypto.ts`: name
   rules, word lists, frame validation, WebCrypto helpers.
 - `assets/`: dashboard CSS and JS (design tokens copied from the quaxar.xyz
@@ -160,9 +162,66 @@ tpardhe@gmail.com:
 A deploy restarts the Durable Objects and closes every WebSocket. Nodes
 reconnect on their own (backoff 1 to 60 s) and keep their names.
 
-## Free plan limits
+## Plans and costs
 
-The relay runs on Workers Free. The limits that matter (check
+The paid tiers need Cloudflare **Workers Paid** ($5 a month). Prices as
+checked in December 2026 (see
+[Workers pricing](https://developers.cloudflare.com/workers/platform/pricing/)
+and [Durable Objects pricing](https://developers.cloudflare.com/durable-objects/platform/pricing/)):
+
+- Workers: 10 million requests a month included, then $0.30 per million.
+- Durable Objects: 1 million requests a month included, then $0.15 per
+  million. Incoming WebSocket messages are billed 20:1 (20 messages = one
+  request). Duration: 400,000 GB-s a month included, then $12.50 per
+  million GB-s.
+
+Tiers (`src/tiers.ts`; months are 30 days; requests/day count every token
+of the account on every name):
+
+| Tier | Price/month | Requests/day per account | ≈ per month | Requests/s per token | Active tokens | Custom names | Linked nodes |
+|---|---|---|---|---|---|---|---|
+| no token | free | none | - | 10 per client IP per name | - | - | - |
+| Free | $0 | 60,000 | 1.8M | 25 | 5 | 3 | 10 |
+| Standard | $29 | 800,000 | 24M | 70 | 20 | 10 | 25 |
+| Pro | $99 | 4,000,000 | 120M | 175 | 50 | 25 | 100 |
+| Scale | $299 | 10,000,000 | 300M | 350 | 100 | 100 | 250 |
+| Enterprise | custom | custom | custom | custom | custom | custom | custom |
+
+Per name, all traffic together: 500 requests/s, 1,000 client WebSockets,
+1,024 HTTP requests in flight (the node's own `max_streams`, 256 today,
+answers 503 above it). Paid tiers are granted by an admin from an upgrade
+request; payment is arranged by email after approval. There is no payment
+integration.
+
+Cost model. One proxied HTTP request costs about **$0.50 per million**:
+one Worker request ($0.30/M), one Tunnel DO request ($0.15/M), the node's
+reply frame as an incoming WebSocket message (1/20 of a DO request,
+$0.0075/M) and CPU time (the rest, rounded up). A month of full quota then
+costs at most:
+
+| Tier | Requests/month | Relay cost | Price |
+|---|---|---|---|
+| Free | 1.8M | $0.90 | $0 |
+| Standard | 24M | $12 | $29 |
+| Pro | 120M | $60 | $99 |
+| Scale | 300M | $150 | $299 |
+
+Not in that per-request figure: DO duration. A Tunnel object that serves
+traffic around the clock stays awake: 30 days x 128 MB = 324,000 GB-s,
+about $4 a month per busy name once the 400,000 GB-s included are used
+(idle tunnels hibernate and cost nothing). Usage flushes add one Accounts
+request and one row write per token per name per minute at most. Free
+accounts are covered by the $5 base plan and the included requests.
+
+The plan page compares request volume and rate with Quicknode and Bithomp
+at similar prices (`src/compare.ts`, figures from their published pricing
+pages, December 2026). It compares volume and rate only: those providers
+run their own infrastructure with archive data and SLAs; quaxar URLs relay
+community-run nodes.
+
+## Platform limits
+
+With Workers Free (no paid tiers) the limits that matter are below (check
 [Workers limits](https://developers.cloudflare.com/workers/platform/limits/)
 and [Durable Objects pricing](https://developers.cloudflare.com/durable-objects/platform/pricing/)
 for current values):
@@ -204,16 +263,21 @@ See "Accounts, dashboard and API tokens" in the spec. Summary:
 
 - `https://dashboard.quaxar.xyz`: Google sign-in, linked nodes (unlink),
   API tokens (secret shown once), usage per token per day (30 days), plan
-  and upgrade requests, link approval (`/link?code=ABCD-EFGH`), admin,
-  `/privacy`, `/terms`, and account deletion (deletes the user, sessions,
-  tokens, usage and upgrade requests, unlinks keys, frees custom names).
+  and upgrade requests, link approval (`/link?code=ABCD-EFGH`),
+  `/settings` (account details, sign out, account deletion: deletes the
+  user, sessions, tokens, usage and upgrade requests, unlinks keys, frees
+  custom names), `/settings/admin` for admins, `/privacy`, `/terms`. The
+  header is the quaxar.xyz header with "Dashboard" as the current page;
+  the dashboard sections are a tab row under the page eyebrow.
 - Admin = signed in with an email in `ADMIN_EMAILS` that Google reports as
-  verified. The admin page lists upgrade requests (approve sets the tier,
+  verified. The admin page (`/settings/admin`, linked from Settings for
+  admins only; `/admin` redirects there after the same check) lists upgrade requests (approve sets the tier,
   deny records it) and accounts (suspend/unsuspend). Every admin action is a
   POST with CSRF and the admin check. There are no admin HTTP endpoints
   outside the signed-in dashboard.
 - Custom names need a linked account (`login_required`), at most 3 per
-  account (`name_limit`). Random names need nothing.
+  free account, more on paid tiers (`name_limit`). Random names need
+  nothing.
 - Suspending an account (admin page) suspends, in the Registry, its linked
   keys and every name they hold (random included) plus its custom names:
   they answer 404, the live nodes are dropped, and a hello gets
@@ -227,9 +291,9 @@ See "Accounts, dashboard and API tokens" in the spec. Summary:
   and Cloudflare country the CLI started from, and when, with a warning to
   approve only a `quaxar public-url login` you just ran yourself.
 - Tokens: `x-quaxar-token: qx_...` or `Authorization: Bearer qx_...` on any
-  `<name>.quaxar.xyz` request. Never forwarded to the node. Tiers: free 20/s
-  per token, 50,000/day per account, 5 tokens; standard 50/s, 1,000,000/day,
-  20 tokens; pro 200/s, 10,000,000/day, 20 tokens. The daily quota counts
+  `<name>.quaxar.xyz` request. Never forwarded to the node. Tiers: see
+  "Plans and costs" (free 25/s per token, 60,000/day per account, 5
+  tokens; up to scale 350/s, 10,000,000/day, 100 tokens). The daily quota counts
   all tokens of the account on all names. Anonymous: 10/s per IP (IPv6 /64)
   per name. 401 for an
   invalid or revoked token, 429 with `Retry-After`, `x-quaxar-quota-limit`
@@ -275,10 +339,10 @@ Variables), which creates a new deployment the same way.
   `tunnel.quaxar.xyz/v1/connect` is the node control WebSocket; other paths 404.
 - `<name>.quaxar.xyz`: `GET`/`POST` proxied, `OPTIONS` answered with CORS,
   others 405. Body over 1 MiB: 413. No node: 502 `this node is offline`.
-  No answer in 30 s: 504. Over 50 req/s per name, 10 req/s per client IP
-  (IPv6: per /64) per name (anonymous), the token's tier limit, or 256
+  No answer in 30 s: 504. Over 500 req/s per name, 10 req/s per client IP
+  (IPv6: per /64) per name (anonymous), the token's tier limit, or 1,024
   in-flight requests: 429
-  with `Retry-After`. Over 200 client
+  with `Retry-After`. Over 1,000 client
   WebSockets per name: 429.
 - Apex, `www`, reserved, invalid and blocked names, and `a.b.quaxar.xyz`:
   404, never proxied.

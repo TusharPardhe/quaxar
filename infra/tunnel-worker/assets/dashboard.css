@@ -1,5 +1,6 @@
-/* Hallmark · pre-emit critique: P4 H4 E4 S4 R5 V3
+/* Hallmark · pre-emit critique: P4 H4 E5 S4 R5 V3
  * macrostructure: app pages inside the quaxar.xyz technical-manual system
+ * frame: header, article column and footer copied from quaxar.xyz styles.css (identical geometry)
  * theme: quaxar.xyz tokens (studied: yes · DNA-source: user's own site, tokens.css + styles.css)
  * observed-fonts: Departure Mono (display, mono) + arizona/EB Garamond (body) + Inter (UI)
  * observed-accent: oklch(52% 0.2 268) ledger-blue · rule-led, no shadows, light only (site has no dark mode)
@@ -69,6 +70,7 @@
   --space-2xl: 3rem;
   --space-3xl: 4rem;
   --space-4xl: 6rem;
+  --space-5xl: 8rem;
 
   --radius-sm: 0.25rem;
   --radius-md: 0.5rem;
@@ -79,10 +81,8 @@
   --dur-fast: 120ms;
   --dur-med: 220ms;
 
-  --width-nav: 1540px;
-  --width-page: 1080px;
+  /* quaxar.xyz .article column. */
   --width-text: 760px;
-  --gutter: 32px;
 }
 
 /* ------------------------------------------------------------ base */
@@ -112,7 +112,6 @@ body {
   color: var(--color-ink);
   font-family: var(--font-body);
   font-size: var(--text-base);
-  line-height: 1.6;
   -webkit-font-smoothing: antialiased;
   text-rendering: geometricPrecision;
 }
@@ -209,40 +208,35 @@ pre code {
   white-space: nowrap;
 }
 
-/* ------------------------------------------------------------ header (as quaxar.xyz) */
+/* ------------------------------------------------------------ header (identical to quaxar.xyz article pages)
+   Same rules as quaxar.xyz styles.css (.site-header, .nav, .brand,
+   .nav-links and their 900 / 620 / 420 px breakpoints), so the header has
+   the same height, brand position and link positions at every width. The
+   only addition is a larger hit area on each link (::after), which does not
+   change the layout. */
 
 .site-header {
-  position: sticky;
+  position: fixed;
   top: 0;
+  left: 0;
+  right: 0;
   z-index: 20;
-  background: color-mix(in oklch, var(--color-paper), transparent 8%);
+  background: color-mix(in oklch, var(--color-paper), transparent 12%);
   border-bottom: var(--rule-hair) dotted color-mix(in oklch, var(--color-accent), transparent 54%);
   backdrop-filter: blur(12px);
 }
 
-.nav,
-.subnav {
+.nav {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: var(--space-sm) var(--space-lg);
-  width: min(100% - var(--gutter), var(--width-nav));
+  width: min(100% - 32px, 1540px);
   margin: 0 auto;
+  padding: var(--space-sm) 0;
   font-family: var(--font-display);
   font-size: var(--text-xs);
   letter-spacing: 0.08em;
   text-transform: uppercase;
-}
-
-.nav {
-  padding: var(--space-sm) 0;
-}
-
-.brand-group {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-sm);
-  min-width: 0;
 }
 
 .brand {
@@ -253,7 +247,6 @@ pre code {
   font-size: var(--text-sm);
   letter-spacing: 0.02em;
   text-transform: lowercase;
-  white-space: nowrap;
 }
 
 .brand:hover {
@@ -267,125 +260,77 @@ pre code {
   flex: 0 0 auto;
 }
 
-.brand-section {
-  position: relative;
-  padding-left: var(--space-sm);
-  border-left: var(--rule-hair) solid var(--color-rule-strong);
-  color: var(--color-ink-muted);
-  font-size: var(--text-sm);
-  letter-spacing: 0.02em;
-  line-height: 1.2;
-  text-transform: lowercase;
-  white-space: nowrap;
-}
-
 .nav-links {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: var(--space-xs) var(--space-lg);
+  gap: var(--space-lg);
 }
 
-.nav-links a,
-.subnav-links a {
-  color: var(--color-accent);
-  white-space: nowrap;
+.nav-links a {
+  color: color-mix(in oklch, var(--color-accent), transparent 24%);
 }
 
-.subnav {
-  padding: 0;
-  border-top: var(--rule-hair) dotted var(--color-rule);
-}
-
-.subnav-links {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0 var(--space-lg);
-}
-
-.subnav-links a {
-  display: inline-block;
-  padding: var(--space-sm) 0 calc(var(--space-sm) - var(--rule-thin));
-  border-bottom: var(--rule-thin) solid transparent;
-  color: var(--color-ink-muted);
-}
-
-.subnav-links a:hover {
-  color: var(--color-accent);
-  text-decoration: none;
-}
-
-.subnav-links a[aria-current="page"] {
-  border-bottom-color: var(--color-accent);
+.nav-links a[aria-current="page"] {
   color: var(--color-accent);
 }
 
-.who {
-  display: flex;
-  align-items: center;
-  gap: var(--space-xs) var(--space-sm);
-  min-width: 0;
-  text-transform: none;
-  letter-spacing: 0.02em;
+/* Hit areas: 44px tall on the one-row header, as large as the row spacing
+   allows on the stacked phone header. */
+.brand,
+.nav-links a {
+  position: relative;
 }
 
-.who form {
-  margin: 0;
+.brand::after,
+.nav-links a::after {
+  position: absolute;
+  content: "";
 }
 
-.avatar {
-  width: 24px;
-  height: 24px;
-  flex: 0 0 auto;
-  border-radius: 50%;
+.brand::after {
+  inset: -5px -4px;
 }
 
-.who-name {
-  max-width: 16rem;
-  overflow: hidden;
-  color: var(--color-ink-muted);
-  font-family: var(--font-sans);
-  font-size: var(--text-sm);
-  letter-spacing: 0;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.nav-links a::after {
+  inset: -15px calc(var(--space-lg) / -2);
 }
 
-.link-button {
-  min-height: 2.25rem;
-  padding: 0 var(--space-2xs);
-  background: none;
-  border: 0;
-  color: var(--color-accent);
-  cursor: pointer;
-  font: inherit;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  white-space: nowrap;
-}
+/* ------------------------------------------------------------ page frame (as quaxar.xyz .article-page / .article) */
 
-.link-button:hover {
-  text-decoration: underline dotted;
-  text-underline-offset: 0.25em;
-}
-
-/* ------------------------------------------------------------ page frame */
-
-.page {
+.article-page {
   flex: 1 0 auto;
-  width: min(100% - var(--gutter), var(--width-page));
+  padding-top: clamp(5.5rem, 9vw, 7.5rem);
+  line-height: 1.6;
+}
+
+.article {
+  width: min(100% - 32px, var(--width-text));
   margin: 0 auto;
-  padding: clamp(var(--space-2xl), 7vw, var(--space-4xl)) 0 var(--space-4xl);
+  padding: var(--space-2xl) 0 var(--space-5xl);
+  color: var(--color-ink);
 }
 
 .kicker {
   margin: 0 0 var(--space-md);
-  color: var(--color-accent);
+  color: color-mix(in oklch, var(--color-accent), transparent 28%);
   font-family: var(--font-display);
   font-size: var(--text-xs);
   letter-spacing: 0.08em;
   line-height: 1.2;
   text-transform: uppercase;
+}
+
+/* quaxar.xyz sets article paragraphs to 18px / 1.72, and its eyebrow is a
+   paragraph, so the eyebrow renders at that size there too. */
+.article > .kicker {
+  margin-bottom: var(--space-2xl);
+  font-size: var(--text-md);
+  line-height: 1.72;
+}
+
+/* Signed in: the eyebrow, then the dashboard tabs, then the heading. */
+.article > .kicker.kicker-tabs {
+  margin-bottom: var(--space-2xs);
 }
 
 h1,
@@ -396,29 +341,89 @@ h3 {
 }
 
 h1 {
-  margin: 0 0 var(--space-md);
+  margin: 0 0 var(--space-lg);
   color: var(--color-ink);
   font-family: var(--font-body);
-  font-size: clamp(2.2rem, 5vw, 3.4rem);
+  font-size: clamp(2.45rem, 6vw, 4.25rem);
   font-weight: 500;
-  letter-spacing: -0.03em;
-  line-height: 1.06;
+  letter-spacing: -0.035em;
+  line-height: 1.04;
 }
 
 .lede {
-  max-width: 46rem;
   color: var(--color-ink-muted);
-  font-size: var(--text-md);
-  line-height: 1.6;
+  font-size: var(--text-lg);
+  line-height: 1.55;
+}
+
+.article .lede {
+  margin-bottom: var(--space-2xl);
 }
 
 .page-head {
-  max-width: var(--width-text);
   margin-bottom: var(--space-2xl);
 }
 
 .page-head .lede {
   margin-bottom: 0;
+}
+
+.email {
+  overflow-wrap: break-word;
+}
+
+/* Dashboard tabs: the site's section-label type ("01 / Overview"). */
+.dash-tabs,
+.sub-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: var(--space-lg);
+  margin: 0 0 var(--space-2xl);
+  border-bottom: var(--rule-hair) dotted var(--color-rule-strong);
+  font-family: var(--font-display);
+  font-size: var(--text-xs);
+  letter-spacing: 0.08em;
+  line-height: 1.2;
+  text-transform: uppercase;
+}
+
+.dash-tabs a,
+.sub-tabs a {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5em;
+  min-height: 44px;
+  margin-bottom: -1px;
+  border-bottom: var(--rule-thin) solid transparent;
+  color: var(--color-ink-muted);
+  white-space: nowrap;
+}
+
+.tab-num {
+  color: color-mix(in oklch, var(--color-accent), transparent 34%);
+}
+
+.dash-tabs a:hover,
+.sub-tabs a:hover {
+  color: var(--color-accent);
+  text-decoration: none;
+}
+
+.dash-tabs a[aria-current="page"],
+.sub-tabs a[aria-current="page"] {
+  border-bottom-color: var(--color-accent);
+  color: var(--color-accent);
+}
+
+.dash-tabs a[aria-current="page"] .tab-num {
+  color: var(--color-accent);
+}
+
+.sub-tabs {
+  margin-top: calc(var(--space-2xl) * -0.5);
+  border-bottom-style: solid;
+  border-bottom-color: var(--color-rule);
+  letter-spacing: 0.06em;
 }
 
 .fine,
@@ -431,6 +436,13 @@ h1 {
 
 .hint {
   margin: var(--space-2xs) 0 0;
+}
+
+.section-lede {
+  margin: 0 0 var(--space-lg);
+  color: var(--color-ink-muted);
+  font-size: var(--text-md);
+  line-height: 1.6;
 }
 
 .action-row {
@@ -446,6 +458,7 @@ h1 {
 }
 
 .action-link {
+  position: relative;
   padding: var(--space-xs) 0;
   border-bottom: var(--rule-hair) dotted var(--color-accent);
   font-family: var(--font-display);
@@ -453,6 +466,13 @@ h1 {
   letter-spacing: 0.06em;
   text-transform: uppercase;
   white-space: nowrap;
+}
+
+/* The underline stays under the text; the hit area grows to 44px. */
+.action-link::after {
+  position: absolute;
+  inset: -7px -4px;
+  content: "";
 }
 
 .action-link:hover {
@@ -583,6 +603,21 @@ h1 {
   font-weight: 400;
 }
 
+/* Column named after a token: wraps at spaces and hyphens; a single word
+   longer than the cap breaks, never a short one. */
+.data-table thead .col-name {
+  display: inline-block;
+  max-width: 16ch;
+  overflow-wrap: break-word;
+  text-align: right;
+  vertical-align: bottom;
+  white-space: normal;
+}
+
+.data-table thead th:has(.col-name) {
+  vertical-align: bottom;
+}
+
 .data-table .num {
   text-align: right;
   font-family: var(--font-display);
@@ -639,6 +674,17 @@ h1 {
   font-family: var(--font-display);
   font-size: var(--text-sm);
   overflow-wrap: anywhere;
+}
+
+.host {
+  position: relative;
+}
+
+/* 44px hit area for a host link in a table row. */
+.host::after {
+  position: absolute;
+  inset: -13px -2px;
+  content: "";
 }
 
 .host-base {
@@ -830,14 +876,14 @@ h1 {
 }
 
 .btn-small {
-  min-height: 2.25rem;
+  min-height: 2.75rem;
   padding: 0 var(--space-md);
 }
 
 .btn-quiet {
   display: inline-flex;
   align-items: center;
-  min-height: 2.25rem;
+  min-height: 2.75rem;
   padding: 0 var(--space-2xs);
   color: var(--color-ink-muted);
   cursor: pointer;
@@ -1039,22 +1085,15 @@ textarea {
 
 .signin {
   display: grid;
-  grid-template-columns: minmax(0, 1.25fr) minmax(0, 0.75fr);
-  gap: var(--space-3xl);
-  align-items: end;
-  padding-top: clamp(0rem, 4vw, var(--space-2xl));
+  gap: var(--space-2xl);
 }
 
 .signin h1 {
   max-width: 14ch;
-  font-size: clamp(2.45rem, 6vw, 4.25rem);
-  letter-spacing: -0.035em;
-  line-height: 1.04;
-  margin-bottom: var(--space-lg);
 }
 
 .signin .lede {
-  max-width: 38rem;
+  margin-bottom: 0;
 }
 
 .signin-action {
@@ -1116,7 +1155,6 @@ textarea {
 
 .notice {
   max-width: 40rem;
-  padding-top: clamp(0rem, 4vw, var(--space-2xl));
 }
 
 .notice-wide {
@@ -1317,82 +1355,111 @@ textarea {
 
 /* ------------------------------------------------------------ plan */
 
-.tiers {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  border-top: var(--rule-hair) solid var(--color-rule-strong);
-  border-bottom: var(--rule-hair) solid var(--color-rule-strong);
+/* Tier table: one row per tier, the current one highlighted. */
+.tier-table thead th {
+  vertical-align: bottom;
+  white-space: normal;
 }
 
-.tier {
-  min-width: 0;
-  padding: var(--space-lg) var(--space-md);
-  border-top: var(--rule-thin) solid transparent;
-  margin-top: calc(var(--rule-thin) * -1);
+.tier-table .num {
+  white-space: normal;
 }
 
-.tier + .tier {
-  border-left: var(--rule-hair) solid var(--color-rule);
+.tier-table th,
+.tier-table td {
+  padding-right: var(--space-sm);
 }
 
-.tier.is-current {
-  background: var(--color-accent-wash);
-  border-top-color: var(--color-accent);
-}
-
-.tier-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-xs);
-}
-
-.tier h3 {
-  margin: 0;
+.tier-name {
   color: var(--color-ink);
   font-family: var(--font-display);
-  font-size: var(--text-sm);
-  font-weight: 400;
+  font-size: var(--text-xs);
   letter-spacing: 0.06em;
   text-transform: uppercase;
 }
 
-.tier-price {
-  margin: var(--space-xs) 0 var(--space-lg);
-  color: var(--color-ink-muted);
-  font-family: var(--font-sans);
-  font-size: var(--text-sm);
+.data-table tr.is-current > *,
+.data-table tr.is-ours > * {
+  background: var(--color-accent-wash);
 }
 
-.tier dl {
-  display: grid;
-  gap: var(--space-md);
-  margin: 0;
+.data-table tr.is-current > :first-child,
+.data-table tr.is-ours > :first-child {
+  box-shadow: inset var(--rule-thin) 0 0 var(--color-accent);
+  padding-left: var(--space-sm);
 }
 
-.tier dt {
-  color: var(--color-ink-muted);
-  font-family: var(--font-sans);
-  font-size: var(--text-xs);
-  line-height: 1.4;
-}
-
-.tier dd {
-  margin: var(--space-2xs) 0 0;
-  color: var(--color-ink);
-  font-family: var(--font-display);
-  font-size: var(--text-md);
-  font-variant-numeric: tabular-nums;
-  line-height: 1.2;
-}
-
-.tier.is-current dd {
+.tier-table tr.is-current .num,
+.compare-table tr.is-ours .num {
   color: var(--color-accent);
 }
 
-.tiers + .fine {
+.table-wrap + .fine {
   margin-top: var(--space-md);
+}
+
+/* "How this compares": one small table per price point. */
+.compare {
+  margin: 0 0 var(--space-2xl);
+}
+
+.compare-table caption {
+  padding: 0 0 var(--space-sm);
+  color: var(--color-ink);
+  font-family: var(--font-display);
+  font-size: var(--text-xs);
+  letter-spacing: 0.06em;
+  text-align: left;
+  text-transform: uppercase;
+}
+
+.compare-table tbody th {
+  font-family: var(--font-sans);
+}
+
+.compare-table tr.is-ours th {
+  font-weight: 600;
+}
+
+.cell {
+  display: block;
+}
+
+.cell-note {
+  display: block;
+  color: var(--color-ink-muted);
+  font-family: var(--font-sans);
+  font-size: var(--text-xs);
+  font-variant-numeric: normal;
+  letter-spacing: 0;
+  white-space: normal;
+}
+
+.diff-list {
+  margin: var(--space-md) 0 0;
+  padding: 0;
+  list-style: none;
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+
+.diff-list li {
+  margin-bottom: var(--space-xs);
+}
+
+.diff-against {
+  margin-right: 0.35em;
+  color: var(--color-accent);
+  font-family: var(--font-display);
+  font-size: var(--text-xs);
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
+.footnote {
+  padding-top: var(--space-md);
+  border-top: var(--rule-hair) dotted var(--color-rule-strong);
 }
 
 .record-list {
@@ -1450,34 +1517,24 @@ textarea {
   max-width: none;
 }
 
-/* ------------------------------------------------------------ legal pages */
+/* ------------------------------------------------------------ legal pages (as quaxar.xyz .article) */
 
-.article {
-  max-width: var(--width-text);
-}
-
-.article h1 {
-  font-size: clamp(2.45rem, 6vw, 4.25rem);
-  letter-spacing: -0.035em;
-  line-height: 1.04;
-  margin-bottom: var(--space-lg);
-}
-
-.article .lede {
-  margin-bottom: var(--space-2xl);
-}
-
-.article h2 {
+.legal h2 {
   margin: var(--space-2xl) 0 var(--space-md);
-  font-size: clamp(1.4rem, 3vw, 1.9rem);
+  color: var(--color-ink);
+  font-size: clamp(1.55rem, 3vw, 2.15rem);
   font-weight: 600;
   line-height: 1.16;
 }
 
-.article p,
-.article li {
+.legal p,
+.legal li {
   font-size: var(--text-md);
   line-height: 1.72;
+}
+
+.legal p {
+  margin-bottom: var(--space-lg);
 }
 
 .plain-list {
@@ -1489,13 +1546,69 @@ textarea {
   margin-bottom: var(--space-sm);
 }
 
-/* ------------------------------------------------------------ footer (as quaxar.xyz) */
+/* ------------------------------------------------------------ settings */
+
+.profile {
+  display: flex;
+  align-items: center;
+  gap: var(--space-md);
+  margin: 0 0 var(--space-lg);
+}
+
+.avatar {
+  display: block;
+  width: 48px;
+  height: 48px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+}
+
+.avatar-empty {
+  display: grid;
+  place-items: center;
+  background: var(--color-accent-wash);
+  border: var(--rule-hair) solid var(--color-accent-soft);
+  color: var(--color-accent);
+  font-family: var(--font-display);
+  font-size: var(--text-lg);
+}
+
+.profile-text {
+  min-width: 0;
+}
+
+.profile-name {
+  margin: 0;
+  color: var(--color-ink);
+  font-size: var(--text-lg);
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+}
+
+.profile-email {
+  margin: 0;
+  color: var(--color-ink-muted);
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+}
+
+.provider {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-xs);
+}
+
+.provider img {
+  display: block;
+}
+
+/* ------------------------------------------------------------ footer (identical to quaxar.xyz) */
 
 .footer {
   display: flex;
   justify-content: space-between;
   gap: var(--space-md);
-  width: min(100% - var(--gutter), var(--width-page));
+  width: min(100% - 32px, 1180px);
   margin: 0 auto;
   padding: var(--space-xl) 0 var(--space-2xl);
   border-top: var(--rule-hair) solid var(--color-rule);
@@ -1518,37 +1631,33 @@ textarea {
 }
 
 .footer-links a {
+  position: relative;
+  font-family: var(--font-display);
+  font-size: var(--text-xs);
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
   white-space: nowrap;
 }
 
-/* ------------------------------------------------------------ responsive */
+.footer-links a::after {
+  position: absolute;
+  inset: -15px calc(var(--space-lg) / -2);
+  content: "";
+}
+
+/* ------------------------------------------------------------ responsive
+   900 / 760 / 620 / 420 px, the quaxar.xyz breakpoints. */
 
 @media (max-width: 900px) {
-  .signin {
-    grid-template-columns: minmax(0, 1fr);
-    gap: var(--space-2xl);
-    align-items: start;
+  /* As the site: the links drop under the brand. */
+  .nav {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: var(--space-sm);
   }
 
-  .steps {
-    max-width: var(--width-text);
-  }
-
-  .tiers {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .tier:nth-child(3) {
-    border-left: 0;
-  }
-
-  .tier:nth-child(n + 3) {
-    border-top: var(--rule-hair) solid var(--color-rule);
-    margin-top: 0;
-  }
-
-  .tier.is-current:nth-child(n + 3) {
-    border-top: var(--rule-thin) solid var(--color-accent);
+  .nav-links a::after {
+    inset: -12px calc(var(--space-lg) / -2) -17px;
   }
 
   .ledger {
@@ -1581,41 +1690,8 @@ textarea {
 }
 
 @media (max-width: 760px) {
-  :root {
-    --gutter: 24px;
-  }
-
-  .nav {
-    flex-direction: column;
-    align-items: flex-start;
-    gap: var(--space-xs);
-  }
-
-  .nav-links {
-    width: 100%;
-    justify-content: space-between;
-    gap: var(--space-xs) var(--space-sm);
-  }
-
-  .subnav {
-    flex-wrap: wrap;
-    gap: 0 var(--space-md);
-  }
-
-  .subnav-links {
-    width: 100%;
-    justify-content: space-between;
-    gap: 0 var(--space-sm);
-  }
-
-  .who {
-    width: 100%;
-    padding: var(--space-2xs) 0 var(--space-xs);
-    border-top: var(--rule-hair) dotted var(--color-rule);
-  }
-
-  .who form {
-    margin-left: auto;
+  .article {
+    width: min(100% - 24px, var(--width-text));
   }
 
   .ledger-3 {
@@ -1652,6 +1728,10 @@ textarea {
     width: 100%;
   }
 
+  .data-table.stack caption {
+    display: block;
+  }
+
   .data-table.stack thead {
     position: absolute;
     width: 1px;
@@ -1678,15 +1758,19 @@ textarea {
     padding: var(--space-2xs) 0;
     border: 0;
     text-align: right;
+    white-space: normal;
   }
 
   .data-table.stack td::before {
-    flex: 0 0 auto;
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 60%;
     color: var(--color-ink-muted);
     content: attr(data-label);
     font-family: var(--font-display);
     font-size: var(--text-xs);
     letter-spacing: 0.05em;
+    overflow-wrap: break-word;
     text-align: left;
     text-transform: uppercase;
   }
@@ -1716,32 +1800,43 @@ textarea {
     justify-content: space-between;
   }
 
-  .data-table.stack tr.today {
+  .data-table.stack tr.today,
+  .data-table.stack tr.is-current,
+  .data-table.stack tr.is-ours {
     background: var(--color-accent-wash);
   }
 
-  .data-table.stack tr.today > * {
+  .data-table.stack tr.today > *,
+  .data-table.stack tr.is-current > *,
+  .data-table.stack tr.is-ours > * {
     background: none;
+    box-shadow: none;
+  }
+
+  .data-table.stack tr.is-current > :first-child,
+  .data-table.stack tr.is-ours > :first-child {
+    padding-left: 0;
+  }
+
+  .data-table.stack tr.is-current,
+  .data-table.stack tr.is-ours {
+    box-shadow: inset var(--rule-thin) 0 0 var(--color-accent);
   }
 
   .data-table.stack tr.today,
-  .data-table.stack tr.is-suspended {
+  .data-table.stack tr.is-suspended,
+  .data-table.stack tr.is-current,
+  .data-table.stack tr.is-ours {
     padding-left: var(--space-xs);
     padding-right: var(--space-xs);
   }
 
+  .data-table.stack .cell {
+    text-align: right;
+  }
+
   .confirm-panel {
-    width: min(20rem, calc(100vw - var(--gutter)));
-  }
-
-  .data-table.numeric th,
-  .data-table.numeric td {
-    padding-right: var(--space-sm);
-  }
-
-  .data-table.numeric thead th {
-    white-space: normal;
-    overflow-wrap: anywhere;
+    width: min(20rem, calc(100vw - 24px));
   }
 
   .chart-axis {
@@ -1750,42 +1845,59 @@ textarea {
 }
 
 @media (max-width: 620px) {
-  .tiers {
-    grid-template-columns: minmax(0, 1fr);
+  /* As the site: narrower gutters, and five links in three columns. */
+  .nav {
+    width: min(100% - 24px, 1540px);
   }
 
-  .tier + .tier,
-  .tier:nth-child(3) {
-    border-left: 0;
-    border-top: var(--rule-hair) solid var(--color-rule);
-    margin-top: 0;
+  .nav-links {
+    display: grid;
+    grid-template-columns: repeat(3, auto);
+    width: 100%;
+    justify-content: space-between;
+    gap: var(--space-xs) var(--space-sm);
   }
 
-  .tier.is-current + .tier,
-  .tier.is-current {
-    border-top-width: var(--rule-thin);
+  .nav-links a,
+  .brand,
+  .footer a {
+    white-space: nowrap;
   }
 
-  .tier {
-    padding-left: 0;
-    padding-right: 0;
+  /* Two link rows 8px apart: the hit areas meet in the middle of the gap. */
+  .nav-links a::after {
+    inset: -4px -6px;
   }
 
-  .tier.is-current {
-    padding-left: var(--space-md);
-    padding-right: var(--space-md);
+  .nav-links a:nth-child(-n + 3)::after {
+    top: -12px;
   }
 
-  .tier dl {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: var(--space-sm);
+  .nav-links a:nth-child(n + 4)::after {
+    bottom: -12px;
   }
 
-  .tier dd {
-    font-size: var(--text-base);
+  .article-page {
+    padding-top: 6.5rem;
+  }
+
+  h1 {
+    font-size: clamp(2.25rem, 13vw, 3.35rem);
+  }
+
+
+  .dash-tabs {
+    column-gap: var(--space-md);
+    font-size: 0.68rem;
+    letter-spacing: 0.02em;
+  }
+
+  .tab-num {
+    display: none;
   }
 
   .footer {
+    width: min(100% - 24px, 1180px);
     flex-direction: column;
   }
 
@@ -1793,8 +1905,22 @@ textarea {
     justify-content: flex-start;
   }
 
+  .footer-links a::after {
+    inset: -6px -12px;
+  }
+
+  .form-line {
+    align-items: stretch;
+  }
+
+  .form-line > .field {
+    flex: 1 1 100%;
+  }
+
   .form-line > .btn,
-  .form-line > .btn-danger {
+  .form-line > .btn-secondary,
+  .form-line > .btn-danger,
+  .form-stack .btn {
     width: 100%;
   }
 
@@ -1817,15 +1943,14 @@ textarea {
 }
 
 @media (max-width: 420px) {
-  .nav,
-  .subnav {
+  /* As the site. */
+  .nav {
     font-size: 0.68rem;
     letter-spacing: 0.02em;
   }
 
-  .brand,
-  .brand-section {
-    font-size: var(--text-xs);
+  .nav-links {
+    gap: var(--space-xs);
   }
 
   .ledger dd {
@@ -1837,23 +1962,14 @@ textarea {
   }
 }
 
-@media (min-width: 1800px) {
-  :root {
-    --width-page: 1180px;
-  }
-
-  body {
-    font-size: 1.0625rem;
-  }
-}
-
 @media (prefers-reduced-motion: no-preference) {
   .btn,
   .btn-secondary,
   .btn-danger,
   .btn-google,
   .btn-quiet,
-  .subnav-links a,
+  .dash-tabs a,
+  .sub-tabs a,
   input[type="text"],
   select,
   textarea {
