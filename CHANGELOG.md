@@ -7,6 +7,55 @@ and this project adheres to [Conventional Commits](https://www.conventionalcommi
 
 ## [Unreleased]
 
+### rippled 3.5.0 sync
+
+- All 114 rippled 3.5.0 commits that never reached `develop` are now
+  ported or classified. See
+  docs/incidents/2026-12-05-rippled-3.5.0-sync.md.
+- **Consensus:** the `fixCleanup3_5_0` behaviour now matches rippled 3.5.0:
+  - LPToken pool-asset authorization.
+  - AMMBid LPToken floor and nonzero price.
+  - Payment strand fills, overflow handling and funded-offer retention.
+  - Canonical paths (temBAD_PATH) and array element types (temMALFORMED).
+  - Weak Ed25519 keys.
+  - The Batch sequence check.
+  - PaymentChannel, Escrow, LoanSet and LedgerStateFix checks.
+  - TransfersNotFrozen issuer grouping.
+  - The NFToken page walk.
+- **Without an amendment:**
+  - The transaction size limit is 918,744 bytes.
+  - Oversized metadata gives tecOVERSIZE or tefTOO_BIG instead of a panic.
+  - STObject/STArray end markers are required.
+- **Peer DoS hardening:**
+  - Per-type message limits are checked before parsing.
+  - LZ4 frames may expand at most 255×.
+  - The send queue counts bytes (busy at 32 MiB, fail at 128 MiB).
+  - Replies to TMGetLedger and TMGetObjectByHash have byte budgets and are
+    charged by size.
+  - Replies and fetch packs are accepted only when this node requested them.
+  - Squelches are capped at 1,000 per peer.
+  - Manifest intake is bounded, with a probation tier for unlisted
+    validators.
+  - Duplicate validations are dropped before parsing.
+  - Validations from signers on no list are not tracked, and
+    `seq_enforcers` is pruned.
+- **Validators:**
+  - Validators are tracked by master-key NodeID.
+  - A validator stops when its own key is revoked or replaced.
+  - Publisher revocations survive a restart.
+  - Validator lists use the same wire format as rippled.
+- **RPC:**
+  - `owner_info` is admin-only.
+  - `account_currencies` and `noripple_check` have markers.
+  - JSON-RPC batches hold at most 100 entries.
+  - WebSocket messages over 1,000,000 bytes are closed with 1009.
+  - `subscribe` supports `accounts`, `accounts_proposed`, `books` and
+    `account_history_tx_stream`, with rippled's caps.
+  - path_find updates are pushed.
+  - `simulate` reports tecOVERSIZE.
+- **New config:** `[disabled_public_rpcs]`, `[local_load_fee_updates]`,
+  `[ledger_build] max_cached_items`, `[max_subscriptions_per_connection]`.
+
 ### Added
 
 - Public URLs: `[public_url]` and the admin-only `public_url` RPC give the
