@@ -19,6 +19,7 @@ pub use transport::connect_attempt;
 pub use transport::handshake;
 pub use transport::inbound;
 pub use transport::message;
+pub use transport::message_limits;
 pub use transport::port_limit;
 pub use transport::protocol_version;
 pub use transport::router;
@@ -78,7 +79,7 @@ pub use slot::{
     Clock, ManualClock, PeerState, Slot, SlotPeerSnapshot, SlotState, Slots, SquelchHandler,
     SystemClock,
 };
-pub use squelch::Squelch;
+pub use squelch::{AddSquelchResult, Squelch};
 pub use traffic_count::{TrafficCategory, TrafficCount, TrafficStats};
 pub use transport::port_limit::{PortConnection, PortConnectionLimit};
 pub use tuning::{

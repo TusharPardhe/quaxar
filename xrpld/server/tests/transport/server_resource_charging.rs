@@ -501,3 +501,31 @@ async fn websocket_message_over_the_size_cap_is_rejected() {
     assert_eq!(fixture.calls(), 0);
     task.abort();
 }
+
+/// rippled ebc499e908: an overloaded consumer is disconnected, and charged
+/// `kFeeDrop`, once per batch, not once per element.
+#[tokio::test]
+async fn an_overloaded_batch_is_charged_the_drop_fee_once() {
+    let fixture = Fixture::new();
+    fixture.charge_to(LOCALHOST, rpc::resource::DROP_THRESHOLD);
+    let before = fixture.balance(LOCALHOST);
+    let (status, body) = send(
+        fixture.server(false, false),
+        post(
+            "/v2/batch",
+            json!([
+                method("ping"),
+                method("ping"),
+                method("ping"),
+                method("ping")
+            ]),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let reply: Value = serde_json::from_str(&body).expect("json reply");
+    assert_eq!(reply.as_array().expect("array").len(), 4);
+    // kFeeDrop is 6000; the balance is the decaying sum / 32.
+    assert_eq!(fixture.balance(LOCALHOST) - before, 6_000 / 32, "{body}");
+    assert_eq!(fixture.calls(), 0);
+}

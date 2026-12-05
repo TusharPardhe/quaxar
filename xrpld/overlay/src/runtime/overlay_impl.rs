@@ -653,11 +653,94 @@ impl PeerSessionHooks for OverlayPeerSessionHooks {
         self.overlay.discard_deferred_ledger_data(peer.id());
     }
 
-    fn on_message_unknown(&self, _peer: &Arc<PeerImp>, _message_type: u16) {
-        tracing::warn!(target: "overlay", "Failed to decode message from peer");
-        let bytes = self.take_inbound_bytes().unwrap_or(0);
-        self.overlay.observe_inbound_unknown(bytes);
+    /// rippled `PeerImp::onMessageUnknown`.
+    fn on_message_unknown(&self, peer: &Arc<PeerImp>, _message_type: u16, received: usize) {
+        self.overlay.observe_inbound_unknown(received as u64);
+        peer.charge(
+            (*resource::FEE_USELESS_DATA).clone(),
+            "unknown type".to_owned(),
+        );
     }
+
+    /// rippled `PeerImp::onMessageRejected`.
+    fn on_message_rejected(
+        &self,
+        peer: &Arc<PeerImp>,
+        message_type: u16,
+        size: crate::message::RejectedSize,
+        reason: crate::message::MessageRejection,
+    ) {
+        self.overlay.observe_inbound_unknown(size.received as u64);
+        let (fee, context) = rejected_message_charge(message_type, reason);
+        peer.charge(fee, context.to_owned());
+    }
+
+    fn on_skipped_bytes(&self, _peer: &Arc<PeerImp>, bytes: usize) {
+        self.overlay.observe_inbound_skipped(bytes as u64);
+    }
+}
+
+/// A cluster load source's uint32 cost as a gossip balance: rippled 3.5.0
+/// (ebc499e908) clamps it to the int range, where it used to wrap negative.
+pub(crate) fn load_source_balance(cost: u32) -> i64 {
+    i64::from(cost.min(i32::MAX as u32))
+}
+
+/// rippled `PeerImp::onMessageRejected`'s charge for a frame dropped before
+/// it was parsed.
+pub(crate) fn rejected_message_charge(
+    message_type: u16,
+    reason: crate::message::MessageRejection,
+) -> (resource::Charge, &'static str) {
+    use crate::message::MessageRejection as Rejection;
+    let why = reason.reason();
+
+    // Older releases relay these as received (with unknown fields before
+    // 3.4.0, and before 3.5.0 oversized, or a TMGetLedger with too many node
+    // IDs), so the sender may be an honest relay.
+    let relayed_as_received = [
+        ProtocolMessageType::MtValidation,
+        ProtocolMessageType::MtProposeLedger,
+        ProtocolMessageType::MtGetLedger,
+        ProtocolMessageType::MtLedgerData,
+    ];
+    if relayed_as_received
+        .iter()
+        .any(|relayed| *relayed as u16 == message_type)
+    {
+        return ((*resource::FEE_TRIVIAL_PEER).clone(), why);
+    }
+
+    let fee = match reason {
+        // A TMGetObjectByHash over its cap may be a query or a reply, so it
+        // pays the query's oversized charge, which is the larger.
+        Rejection::TooManyEntries if message_type == ProtocolMessageType::MtGetObjects as u16 => {
+            oversized_get_object_by_hash_query_fee()
+        }
+        Rejection::TooManyEntries
+        | Rejection::EntryTooSmall
+        | Rejection::TooManyUnknownFields
+        | Rejection::RepeatedSingularField => (*resource::FEE_INVALID_DATA).clone(),
+        Rejection::Oversized | Rejection::NotFromCluster => (*resource::FEE_USELESS_DATA).clone(),
+        Rejection::OverConfiguredSize => (*resource::FEE_TRIVIAL_PEER).clone(),
+    };
+    (fee, why)
+}
+
+/// rippled `computeOversizedGetObjectByHashFee(true, kHardMaxReplyNodes)`:
+/// `computeGetObjectByHashFee(12288, 0)` plus `kFeeInvalidData`. Every
+/// billable object is a miss: (12288 - 16) * 8, plus the large band's 1000,
+/// plus 400.
+fn oversized_get_object_by_hash_query_fee() -> resource::Charge {
+    const FREE_OBJECTS_PER_REQUEST: i32 = 16;
+    const COST_PER_LOOKUP_MISS: i32 = 8;
+    const COST_BAND_LARGE: i32 = 1000;
+    let objects = crate::tuning::HARD_MAX_REPLY_NODES as i32;
+    let limit_fee = (objects - FREE_OBJECTS_PER_REQUEST) * COST_PER_LOOKUP_MISS + COST_BAND_LARGE;
+    resource::Charge::new(
+        limit_fee + resource::FEE_INVALID_DATA.cost(),
+        "oversized get object",
+    )
 }
 
 fn sha512_half(bytes: &[u8]) -> Uint256 {
@@ -935,9 +1018,8 @@ impl MessageRouter for OverlayInboundRouter<'_> {
                             .ok()
                             .map(|ip| SocketAddr::new(ip, 0))
                     })?;
-                    // rippled `item.balance = node.cost()`: uint32 into int.
                     Some(resource::GossipItem::new(
-                        i64::from(source.cost as i32),
+                        load_source_balance(source.cost),
                         address,
                     ))
                 })
@@ -1521,13 +1603,25 @@ impl MessageRouter for OverlayInboundRouter<'_> {
     }
 
     fn on_squelch(&mut self, message: &crate::message::TmSquelch) -> crate::router::RouteAction {
+        // rippled charges kFeeInvalidData for a missing or unparseable key.
+        if message.validator_pub_key.is_empty() {
+            self.peer.charge(
+                (*resource::FEE_INVALID_DATA).clone(),
+                "squelch no pubkey".to_owned(),
+            );
+            return crate::router::RouteAction::Continue;
+        }
         let Ok(validator) = PublicKey::from_slice(&message.validator_pub_key) else {
             tracing::debug!(
                 target: "overlay",
                 peer_id = %self.peer.id(),
                 "Invalid squelch public key"
             );
-            return self.reject_malformed("squelch malformed public key");
+            self.peer.charge(
+                (*resource::FEE_INVALID_DATA).clone(),
+                "squelch bad pubkey".to_owned(),
+            );
+            return crate::router::RouteAction::Continue;
         };
 
         if !message.squelch {
@@ -1543,7 +1637,16 @@ impl MessageRouter for OverlayInboundRouter<'_> {
             duration_secs = duration.as_secs(),
             "Squelch applied"
         );
-        let _ = self.peer.apply_squelch(validator, duration);
+        // Only an out-of-range duration is charged: a squelch refused at
+        // MAX_SQUELCHED_VALIDATORS is not the sender's fault.
+        if self.peer.apply_squelch(validator, duration)
+            == crate::squelch::AddSquelchResult::InvalidDuration
+        {
+            self.peer.charge(
+                (*resource::FEE_INVALID_DATA).clone(),
+                "squelch duration".to_owned(),
+            );
+        }
         crate::router::RouteAction::Continue
     }
 
@@ -3567,13 +3670,20 @@ impl OverlayImpl {
         router.ledger_data_deferred
     }
 
+    /// rippled `PeerImp::reportUnknownInbound(bytes, IsNewMessage::Yes)`.
     fn observe_inbound_unknown(&self, bytes: u64) {
-        if bytes == 0 {
-            return;
-        }
+        self.traffic.add_count(TrafficCategory::Total, true, bytes);
         self.traffic
             .add_count(TrafficCategory::Unknown, true, bytes);
-        self.traffic.add_count(TrafficCategory::Total, true, bytes);
+    }
+
+    /// rippled `PeerImp::reportUnknownInbound(bytes, IsNewMessage::No)`: the
+    /// rest of a frame handled from its header.
+    fn observe_inbound_skipped(&self, bytes: u64) {
+        self.traffic
+            .add_inbound_bytes(TrafficCategory::Total, bytes);
+        self.traffic
+            .add_inbound_bytes(TrafficCategory::Unknown, bytes);
     }
 
     fn active_peers_snapshot(&self) -> Vec<Arc<PeerImp>> {

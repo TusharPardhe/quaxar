@@ -7,8 +7,11 @@ use prost::Message as ProstMessage;
 use protocol::PublicKey;
 
 use crate::compression::{
-    Compressed, CompressionAlgorithm, HEADER_BYTES, HEADER_BYTES_COMPRESSED, compress, decompress,
+    Compressed, CompressionAlgorithm, HEADER_BYTES, HEADER_BYTES_COMPRESSED, MAX_LZ4_EXPANSION,
+    MAX_PAYLOAD_BYTES, compress, decompress,
 };
+pub use crate::message_limits::{MessageRejection, RejectedSize};
+use crate::message_limits::{check_limits, reject_from_header};
 use crate::traffic_count::TrafficCategory;
 
 pub const MAXIMUM_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
@@ -349,6 +352,8 @@ pub struct DecodedProtocolMessage {
     pub consumed: usize,
     pub hint: usize,
     pub dropped: bool,
+    /// Why a dropped frame was rejected.
+    pub rejection: Option<MessageRejection>,
 }
 
 #[derive(Debug)]
@@ -393,13 +398,29 @@ pub trait ProtocolMessageHandler {
         MAXIMUM_MANIFESTS_MESSAGE_SIZE
     }
 
+    /// Whether the sender is in this node's cluster.
+    fn cluster(&self) -> bool {
+        false
+    }
+
     fn on_message_begin(&mut self, _header: &MessageHeader, _compressed: bool) {}
 
     fn on_message(&mut self, message: &ProtocolMessage);
 
     fn on_message_end(&mut self, _header: &MessageHeader, _message: &ProtocolMessage) {}
 
-    fn on_message_unknown(&mut self, _message_type: u16) {}
+    /// A frame whose type has no handler, handled from its header.
+    /// `received` is how much of its payload arrived with the header.
+    fn on_message_unknown(&mut self, _message_type: u16, _received: usize) {}
+
+    /// A frame dropped before it was parsed (rippled `onMessageRejected`).
+    fn on_message_rejected(
+        &mut self,
+        _message_type: u16,
+        _size: RejectedSize,
+        _reason: MessageRejection,
+    ) {
+    }
 }
 
 pub fn protocol_message_name(message_type: i32) -> &'static str {
@@ -452,7 +473,7 @@ pub fn parse_message_header(bytes: &[u8]) -> Result<Option<MessageHeader>, Proto
         }
 
         let payload_wire_size =
-            u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) & 0x0FFF_FFFF;
+            u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) & MAX_PAYLOAD_BYTES;
         let message_type = u16::from_be_bytes([bytes[4], bytes[5]]);
         let uncompressed_size = u32::from_be_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]);
 
@@ -486,37 +507,61 @@ pub fn parse_message_header(bytes: &[u8]) -> Result<Option<MessageHeader>, Proto
     Err(ProtocolMessageError::InvalidHeader)
 }
 
-pub fn decode_protocol_message(
-    bytes: &[u8],
-    compression_enabled: bool,
-) -> Result<DecodedProtocolMessage, ProtocolMessageError> {
-    decode_protocol_message_with_manifests_limit(
-        bytes,
-        compression_enabled,
-        MAXIMUM_MANIFESTS_MESSAGE_SIZE,
-    )
+/// rippled `kMaximumPingMessageSize`: a ping, with its header, is at most this.
+pub const MAXIMUM_PING_MESSAGE_SIZE: usize = 1024;
+
+// The message limit must be the smallest size the header's size field cannot
+// express.
+const _: () = assert!(MAXIMUM_MESSAGE_SIZE == MAX_PAYLOAD_BYTES as usize + 1);
+
+/// What one frame at the front of a buffer holds (rippled
+/// `invokeProtocolMessage`'s dispatch outcomes).
+#[derive(Debug, Clone, PartialEq)]
+pub enum FrameOutcome {
+    /// Not enough bytes for the header, or for a frame that is to be parsed.
+    /// `hint` is how many more bytes the frame needs, if its header is known.
+    Incomplete { hint: usize },
+    /// A frame whose payload decoded.
+    Message {
+        header: MessageHeader,
+        message: ProtocolMessage,
+    },
+    /// A frame whose type has no handler, handled from its header.
+    /// `received` is how much of its payload was buffered.
+    Unknown {
+        header: MessageHeader,
+        received: usize,
+    },
+    /// A frame dropped unparsed, from its header or by the pre-parse scan.
+    Rejected {
+        header: MessageHeader,
+        size: RejectedSize,
+        reason: MessageRejection,
+    },
 }
 
-fn decode_protocol_message_with_manifests_limit(
+/// What a frame's checks need to know about the connection.
+#[derive(Debug, Clone, Copy)]
+pub struct FrameContext {
+    pub compression_enabled: bool,
+    /// Whether the sender is in this node's cluster.
+    pub cluster: bool,
+    pub max_manifests_message_size: usize,
+}
+
+/// Check and decode the frame at the front of `bytes`, as rippled
+/// `invokeProtocolMessage` does.
+///
+/// Returns the outcome and the bytes it consumes. A frame handled from its
+/// header (unknown type, or rejected from its header) is consumed whole, so
+/// the count can exceed `bytes.len()`; the caller drops the rest as it
+/// arrives.
+pub fn process_frame(
     bytes: &[u8],
-    compression_enabled: bool,
-    max_manifests_message_size: usize,
-) -> Result<DecodedProtocolMessage, ProtocolMessageError> {
+    context: FrameContext,
+) -> Result<(FrameOutcome, usize), ProtocolMessageError> {
     let Some(header) = parse_message_header(bytes)? else {
-        return Ok(DecodedProtocolMessage {
-            header: MessageHeader {
-                total_wire_size: 0,
-                header_size: 0,
-                payload_wire_size: 0,
-                uncompressed_size: 0,
-                message_type: 0,
-                algorithm: CompressionAlgorithm::None,
-            },
-            message: None,
-            consumed: 0,
-            hint: 0,
-            dropped: false,
-        });
+        return Ok((FrameOutcome::Incomplete { hint: 0 }, 0));
     };
 
     if header.payload_wire_size as usize > MAXIMUM_MESSAGE_SIZE
@@ -525,91 +570,209 @@ fn decode_protocol_message_with_manifests_limit(
         return Err(ProtocolMessageError::MessageTooLarge);
     }
 
-    if !compression_enabled && header.algorithm != CompressionAlgorithm::None {
+    // We requested uncompressed messages from the peer but received compressed.
+    if !context.compression_enabled && header.algorithm != CompressionAlgorithm::None {
         return Err(ProtocolMessageError::CompressionDisabled);
     }
 
-    if header.total_wire_size as usize > bytes.len() {
-        return Ok(DecodedProtocolMessage {
-            header,
-            message: None,
-            consumed: 0,
-            hint: header.total_wire_size as usize - bytes.len(),
-            dropped: false,
-        });
+    // A compressed frame's inflated size is allocated before its payload is
+    // read, so it must be one the format can produce.
+    if header.algorithm != CompressionAlgorithm::None
+        && u64::from(header.uncompressed_size)
+            > u64::from(header.payload_wire_size) * MAX_LZ4_EXPANSION
+    {
+        return Err(ProtocolMessageError::MessageTooLarge);
     }
 
-    if header.message_type == ProtocolMessageType::MtManifests as u16
-        && (header.payload_wire_size as usize > max_manifests_message_size
-            || header.uncompressed_size as usize > max_manifests_message_size)
+    if header.message_type == ProtocolMessageType::MtPing as u16
+        && header.uncompressed_size as usize + header.header_size as usize
+            > MAXIMUM_PING_MESSAGE_SIZE
     {
-        return Ok(DecodedProtocolMessage {
+        return Err(ProtocolMessageError::MessageTooLarge);
+    }
+
+    // A frame whose header shows it is to be dropped, or whose type has no
+    // handler, is handled before its payload is buffered. Only the part of
+    // the payload received so far is reported, since the rest may never
+    // arrive.
+    let received = (header.payload_wire_size as usize)
+        .min(bytes.len().saturating_sub(header.header_size as usize));
+    let total = header.total_wire_size as usize;
+    let Ok(message_type) = ProtocolMessageType::try_from(i32::from(header.message_type)) else {
+        return Ok((FrameOutcome::Unknown { header, received }, total));
+    };
+    if let Some(reason) = reject_from_header(
+        message_type,
+        header.payload_wire_size,
+        header.uncompressed_size,
+        context.cluster,
+        context.max_manifests_message_size,
+    ) {
+        let size = RejectedSize {
+            received,
+            wire: header.payload_wire_size as usize,
+            uncompressed: header.uncompressed_size as usize,
+        };
+        return Ok((
+            FrameOutcome::Rejected {
+                header,
+                size,
+                reason,
+            },
+            total,
+        ));
+    }
+
+    // We don't have the whole message yet.
+    if total > bytes.len() {
+        return Ok((
+            FrameOutcome::Incomplete {
+                hint: total - bytes.len(),
+            },
+            0,
+        ));
+    }
+
+    let payload = &bytes[header.header_size as usize..total];
+    let decompressed;
+    let payload = if header.algorithm == CompressionAlgorithm::None {
+        payload
+    } else {
+        decompressed = decompress(payload, header.uncompressed_size as usize, header.algorithm)
+            .ok_or(ProtocolMessageError::DecompressionFailed)?;
+        &decompressed[..]
+    };
+
+    // Its entries and unknown fields are checked before it is decoded, so a
+    // message over a limit, or one the parser would fail, is never built.
+    if let Err(failure) = check_limits(message_type, payload) {
+        let Some(reason) = failure else {
+            return Err(ProtocolMessageError::BadMessage);
+        };
+        let size = RejectedSize {
+            received: header.payload_wire_size as usize,
+            wire: header.payload_wire_size as usize,
+            uncompressed: header.uncompressed_size as usize,
+        };
+        return Ok((
+            FrameOutcome::Rejected {
+                header,
+                size,
+                reason,
+            },
+            total,
+        ));
+    }
+
+    let message = ProtocolMessage {
+        message_type,
+        payload: ProtocolPayload::decode(message_type, payload)?,
+    };
+    Ok((FrameOutcome::Message { header, message }, total))
+}
+
+pub fn decode_protocol_message(
+    bytes: &[u8],
+    compression_enabled: bool,
+) -> Result<DecodedProtocolMessage, ProtocolMessageError> {
+    decode_protocol_message_with_context(
+        bytes,
+        FrameContext {
+            compression_enabled,
+            cluster: false,
+            max_manifests_message_size: MAXIMUM_MANIFESTS_MESSAGE_SIZE,
+        },
+    )
+}
+
+fn decode_protocol_message_with_context(
+    bytes: &[u8],
+    context: FrameContext,
+) -> Result<DecodedProtocolMessage, ProtocolMessageError> {
+    let empty_header = MessageHeader {
+        total_wire_size: 0,
+        header_size: 0,
+        payload_wire_size: 0,
+        uncompressed_size: 0,
+        message_type: 0,
+        algorithm: CompressionAlgorithm::None,
+    };
+    let (outcome, consumed) = process_frame(bytes, context)?;
+    Ok(match outcome {
+        FrameOutcome::Incomplete { hint } => DecodedProtocolMessage {
+            header: parse_message_header(bytes)?.unwrap_or(empty_header),
+            message: None,
+            consumed,
+            hint,
+            dropped: false,
+            rejection: None,
+        },
+        FrameOutcome::Message { header, message } => DecodedProtocolMessage {
+            header,
+            message: Some(message),
+            consumed,
+            hint: 0,
+            dropped: false,
+            rejection: None,
+        },
+        FrameOutcome::Unknown { header, .. } => DecodedProtocolMessage {
             header,
             message: None,
-            consumed: header.total_wire_size as usize,
+            consumed,
+            hint: 0,
+            dropped: false,
+            rejection: None,
+        },
+        FrameOutcome::Rejected { header, reason, .. } => DecodedProtocolMessage {
+            header,
+            message: None,
+            consumed,
             hint: 0,
             dropped: true,
-        });
-    }
-
-    let payload = &bytes[header.header_size as usize..header.total_wire_size as usize];
-    let payload = if header.algorithm == CompressionAlgorithm::None {
-        payload.to_vec()
-    } else {
-        decompress(payload, header.uncompressed_size as usize, header.algorithm)
-            .ok_or(ProtocolMessageError::DecompressionFailed)?
-    };
-
-    let message = match ProtocolMessageType::try_from(header.message_type as i32) {
-        Ok(message_type) => Some(ProtocolMessage {
-            message_type,
-            payload: ProtocolPayload::decode(message_type, &payload)?,
-        }),
-        Err(_) => {
-            tracing::warn!(target: "overlay", "Failed to decode message from peer");
-            None
-        }
-    };
-
-    Ok(DecodedProtocolMessage {
-        header,
-        message,
-        consumed: header.total_wire_size as usize,
-        hint: 0,
-        dropped: false,
+            rejection: Some(reason),
+        },
     })
 }
 
+/// Calls the handler for up to one protocol message at the front of `bytes`
+/// (rippled `invokeProtocolMessage`).
+///
+/// Returns the bytes consumed: zero if the frame is incomplete. A frame
+/// handled from its header is consumed whole, so this can exceed
+/// `bytes.len()`; the caller skips the rest as it arrives.
 pub fn invoke_protocol_message<H: ProtocolMessageHandler>(
     bytes: &[u8],
     handler: &mut H,
     hint: &mut usize,
 ) -> Result<usize, ProtocolMessageError> {
-    let decoded = decode_protocol_message_with_manifests_limit(
+    let (outcome, consumed) = process_frame(
         bytes,
-        handler.compression_enabled(),
-        handler.max_manifests_message_size(),
+        FrameContext {
+            compression_enabled: handler.compression_enabled(),
+            cluster: handler.cluster(),
+            max_manifests_message_size: handler.max_manifests_message_size(),
+        },
     )?;
-    *hint = decoded.hint;
-    if decoded.consumed == 0 {
-        return Ok(0);
+    *hint = 0;
+    match outcome {
+        FrameOutcome::Incomplete { hint: needed } => *hint = needed,
+        FrameOutcome::Message { header, message } => {
+            handler.on_message_begin(&header, header.algorithm != CompressionAlgorithm::None);
+            handler.on_message(&message);
+            handler.on_message_end(&header, &message);
+        }
+        FrameOutcome::Unknown { header, received } => {
+            // This charges the sender, so a new message type must be gated
+            // behind a capability check at every site that sends it.
+            handler.on_message_unknown(header.message_type, received);
+        }
+        FrameOutcome::Rejected {
+            header,
+            size,
+            reason,
+        } => handler.on_message_rejected(header.message_type, size, reason),
     }
-    if decoded.dropped {
-        return Ok(decoded.consumed);
-    }
-
-    if let Some(message) = decoded.message.as_ref() {
-        handler.on_message_begin(
-            &decoded.header,
-            decoded.header.algorithm != CompressionAlgorithm::None,
-        );
-        handler.on_message(message);
-        handler.on_message_end(&decoded.header, message);
-        Ok(decoded.consumed)
-    } else {
-        handler.on_message_unknown(decoded.header.message_type);
-        Ok(decoded.consumed)
-    }
+    Ok(consumed)
 }
 
 fn compress_message(inner: &MessageInner) -> Option<Vec<u8>> {
@@ -791,7 +954,7 @@ mod tests {
                 self.seen_message = true;
             }
 
-            fn on_message_unknown(&mut self, message_type: u16) {
+            fn on_message_unknown(&mut self, message_type: u16, _received: usize) {
                 self.unknown_type = Some(message_type);
             }
         }
@@ -895,8 +1058,10 @@ mod tests {
         buf.extend_from_slice(&payload_len.to_be_bytes());
         buf.extend_from_slice(&(ProtocolMessageType::MtTransaction as u16).to_be_bytes());
         buf.extend_from_slice(&payload);
+        // The pre-parse scan finds bytes the parser would not decode
+        // (rippled: bad_message).
         let result = decode_protocol_message(&buf, false);
-        assert!(matches!(result, Err(ProtocolMessageError::Decode(_))));
+        assert!(matches!(result, Err(ProtocolMessageError::BadMessage)));
     }
 
     #[test]
@@ -911,8 +1076,8 @@ mod tests {
         buf[7] = 0;
         buf[8..10].copy_from_slice(&((uncompressed_size >> 16) as u16).to_be_bytes());
         // Rest is garbage — decompression should fail
-        for i in 10..64 {
-            buf[i] = (i as u8) ^ 0xAB;
+        for (i, byte) in buf.iter_mut().enumerate().skip(10) {
+            *byte = (i as u8) ^ 0xAB;
         }
         let result = decode_protocol_message(&buf, true);
         assert!(result.is_err());
@@ -930,5 +1095,199 @@ mod tests {
             // If it succeeds, the message should be parseable (protobuf allows empty)
             assert!(decoded.message.is_some() || decoded.header.payload_wire_size == 0);
         }
+    }
+
+    // === rippled 3.5.0 header checks (e3791b2781) ===
+
+    fn compressed_header(payload_wire_size: u32, message_type: u16, uncompressed: u32) -> Vec<u8> {
+        let mut buf = vec![0u8; 10];
+        buf[0..4].copy_from_slice(&payload_wire_size.to_be_bytes());
+        buf[0] |= 0x90;
+        buf[4..6].copy_from_slice(&message_type.to_be_bytes());
+        buf[6..10].copy_from_slice(&uncompressed.to_be_bytes());
+        buf
+    }
+
+    fn plain_header(payload_wire_size: u32, message_type: u16) -> Vec<u8> {
+        let mut buf = vec![0u8; 6];
+        buf[0..4].copy_from_slice(&payload_wire_size.to_be_bytes());
+        buf[4..6].copy_from_slice(&message_type.to_be_bytes());
+        buf
+    }
+
+    #[test]
+    fn header_size_field_is_26_bits() {
+        assert_eq!(super::MAX_PAYLOAD_BYTES, 0x03FF_FFFF);
+        assert_eq!(MAXIMUM_MESSAGE_SIZE, super::MAX_PAYLOAD_BYTES as usize + 1);
+        // The reserved bits (0x0C) of a compressed header's first byte must be
+        // clear, and the algorithm nibble is not part of the size.
+        let header = parse_message_header(&compressed_header(0x03FF_FFFF, 3, 1))
+            .expect("header")
+            .expect("present");
+        assert_eq!(header.payload_wire_size, 0x03FF_FFFF);
+        let mut reserved = compressed_header(1, 3, 1);
+        reserved[0] |= 0x04;
+        assert!(parse_message_header(&reserved).is_err());
+    }
+
+    #[test]
+    fn compressed_frame_past_the_lz4_expansion_ratio_is_refused() {
+        // A 1000-byte payload cannot inflate past 255,000 bytes.
+        let mut frame = compressed_header(1000, ProtocolMessageType::MtLedgerData as u16, 255_001);
+        frame.resize(10 + 1000, 0);
+        let error = decode_protocol_message(&frame, true).expect_err("ratio");
+        assert!(matches!(error, ProtocolMessageError::MessageTooLarge));
+
+        // Refused from the header alone, before the payload is buffered: a
+        // tiny frame cannot declare 64 MiB.
+        let header = compressed_header(16, ProtocolMessageType::MtLedgerData as u16, 64 << 20);
+        let error = decode_protocol_message(&header, true).expect_err("ratio from header");
+        assert!(matches!(error, ProtocolMessageError::MessageTooLarge));
+
+        // At the ratio the header passes; the frame is just incomplete.
+        let header = compressed_header(1000, ProtocolMessageType::MtLedgerData as u16, 255_000);
+        let decoded = decode_protocol_message(&header, true).expect("within ratio");
+        assert_eq!(decoded.consumed, 0);
+        assert_eq!(decoded.hint, 1000);
+    }
+
+    #[test]
+    fn a_ping_over_one_kilobyte_is_refused() {
+        let header = plain_header(1024 - 6, ProtocolMessageType::MtPing as u16);
+        let decoded = decode_protocol_message(&header, false).expect("1 KiB ping");
+        assert_eq!(decoded.consumed, 0);
+        let header = plain_header(1024 - 5, ProtocolMessageType::MtPing as u16);
+        let error = decode_protocol_message(&header, false).expect_err("ping limit");
+        assert!(matches!(error, ProtocolMessageError::MessageTooLarge));
+    }
+
+    #[test]
+    fn decompression_must_produce_the_declared_size() {
+        let payload = vec![7u8; 4096];
+        let compressed = lz4_flex::block::compress(&payload);
+        assert!(super::decompress(&compressed, 4096, super::CompressionAlgorithm::Lz4).is_some());
+        assert!(super::decompress(&compressed, 4097, super::CompressionAlgorithm::Lz4).is_none());
+        assert!(super::decompress(&[], 0, super::CompressionAlgorithm::Lz4).is_none());
+    }
+
+    // === rippled 3.5.0 frames handled from the header (1571eeb04c) ===
+
+    #[derive(Default)]
+    struct RecordingHandler {
+        messages: usize,
+        unknown: Vec<(u16, usize)>,
+        rejected: Vec<(u16, super::RejectedSize, super::MessageRejection)>,
+        cluster: bool,
+    }
+
+    impl ProtocolMessageHandler for RecordingHandler {
+        fn cluster(&self) -> bool {
+            self.cluster
+        }
+        fn on_message(&mut self, _message: &ProtocolMessage) {
+            self.messages += 1;
+        }
+        fn on_message_unknown(&mut self, message_type: u16, received: usize) {
+            self.unknown.push((message_type, received));
+        }
+        fn on_message_rejected(
+            &mut self,
+            message_type: u16,
+            size: super::RejectedSize,
+            reason: super::MessageRejection,
+        ) {
+            self.rejected.push((message_type, size, reason));
+        }
+    }
+
+    #[test]
+    fn an_unknown_type_is_handled_from_its_header() {
+        let mut frame = plain_header(50 << 20, 999);
+        frame.extend([0u8; 100]);
+        let mut handler = RecordingHandler::default();
+        let mut hint = 0;
+        let consumed = invoke_protocol_message(&frame, &mut handler, &mut hint).expect("unknown");
+        assert_eq!(
+            consumed,
+            6 + (50 << 20),
+            "consumed whole, before it arrives"
+        );
+        assert_eq!(handler.unknown, vec![(999, 100)]);
+    }
+
+    #[test]
+    fn an_oversized_frame_is_rejected_from_its_header() {
+        let mut frame = plain_header(64 * 1024 + 1, ProtocolMessageType::MtValidation as u16);
+        frame.extend([0u8; 10]);
+        let mut handler = RecordingHandler::default();
+        let mut hint = 0;
+        let consumed = invoke_protocol_message(&frame, &mut handler, &mut hint).expect("rejected");
+        assert_eq!(consumed, 6 + 64 * 1024 + 1);
+        assert_eq!(handler.messages, 0);
+        assert_eq!(
+            handler.rejected,
+            vec![(
+                ProtocolMessageType::MtValidation as u16,
+                super::RejectedSize {
+                    received: 10,
+                    wire: 64 * 1024 + 1,
+                    uncompressed: 64 * 1024 + 1,
+                },
+                super::MessageRejection::Oversized
+            )]
+        );
+    }
+
+    #[test]
+    fn a_cluster_message_from_outside_the_cluster_is_rejected() {
+        let message = Message::new(
+            ProtocolMessage::new(ProtocolPayload::Cluster(wire::TmCluster {
+                cluster_nodes: vec![wire::TmClusterNode::default()],
+                load_sources: Vec::new(),
+            })),
+            None,
+        );
+        let mut handler = RecordingHandler::default();
+        let mut hint = 0;
+        invoke_protocol_message(message.get_buffer(Compressed::Off), &mut handler, &mut hint)
+            .expect("rejected");
+        assert_eq!(handler.rejected.len(), 1);
+        assert_eq!(
+            handler.rejected[0].2,
+            super::MessageRejection::NotFromCluster
+        );
+
+        let mut handler = RecordingHandler {
+            cluster: true,
+            ..RecordingHandler::default()
+        };
+        invoke_protocol_message(message.get_buffer(Compressed::Off), &mut handler, &mut hint)
+            .expect("parsed");
+        assert_eq!(handler.messages, 1);
+    }
+
+    #[test]
+    fn a_compressed_frame_is_scanned_after_it_is_inflated() {
+        // 17 unknown fields compress well; the scan sees the inflated bytes.
+        let mut payload = vec![0x08, 0x00];
+        for _ in 0..200 {
+            payload.extend([0xC2, 0x3E, 0x00]); // field 1000, empty bytes
+        }
+        let compressed = lz4_flex::block::compress(&payload);
+        let mut frame = compressed_header(
+            compressed.len() as u32,
+            ProtocolMessageType::MtStatusChange as u16,
+            payload.len() as u32,
+        );
+        frame.extend(&compressed);
+        let mut handler = RecordingHandler::default();
+        let mut hint = 0;
+        let consumed = invoke_protocol_message(&frame, &mut handler, &mut hint).expect("scan");
+        assert_eq!(consumed, frame.len());
+        assert_eq!(
+            handler.rejected[0].2,
+            super::MessageRejection::TooManyUnknownFields
+        );
+        assert_eq!(handler.rejected[0].1.received, compressed.len());
     }
 }

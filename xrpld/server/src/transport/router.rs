@@ -563,6 +563,29 @@ where
         Some(consumer)
     }
 
+    /// `admit` for one element of a batch: a consumer an earlier element
+    /// found over the drop threshold is refused without another
+    /// `disconnect()`, so a batch is charged `kFeeDrop` once per consumer.
+    fn admit_in_batch(
+        &self,
+        metadata: &RequestMetadata,
+        dropped: &mut Vec<Consumer>,
+    ) -> Option<Consumer> {
+        let consumer = self.request_consumer(metadata);
+        if rpc::is_unlimited(metadata.role) {
+            return Some(consumer);
+        }
+        if dropped.contains(&consumer) {
+            return None;
+        }
+        if consumer.disconnect_with_manager_journal() {
+            tracing::debug!(target: "server", client_ip = %metadata.remote_addr.ip(), "RPC client over the resource drop threshold");
+            dropped.push(consumer);
+            return None;
+        }
+        Some(consumer)
+    }
+
     /// The role of a request whose method or parameters could not be read:
     /// rippled `requestRole(Role::FORBID, port, Object, remote, user)`.
     fn unparsed_request_role(&self, metadata: &RequestMetadata) -> RpcRole {
@@ -918,6 +941,11 @@ where
         }
 
         let mut responses = Vec::with_capacity(requests.len());
+        // Resource consumers an earlier element of this batch found over the
+        // drop threshold. Their later elements are rejected without calling
+        // disconnect() again, which would charge kFeeDrop each time
+        // (rippled ebc499e908).
+        let mut dropped_consumers = Vec::new();
         for payload in requests {
             let payload_echo = payload.clone();
             let mut rpc_request = match JsonRpcEnvelope::try_from(RawRequest::from_value(payload)) {
@@ -935,7 +963,8 @@ where
                     }
                     let mut unparsed = metadata.clone();
                     unparsed.role = server.unparsed_request_role(&unparsed);
-                    let Some(consumer) = server.admit(&unparsed) else {
+                    let Some(consumer) = server.admit_in_batch(&unparsed, &mut dropped_consumers)
+                    else {
                         responses.push(batch_error_entry(
                             payload_echo,
                             BATCH_SERVER_OVERLOADED,
@@ -984,7 +1013,8 @@ where
                 matches!(req_metadata.role, RpcRole::Admin | RpcRole::Identified);
             // rippled batch: one consumer per entry; an overloaded client
             // gets `kServerOverloaded` for the entry.
-            let Some(consumer) = server.admit(&req_metadata) else {
+            let Some(consumer) = server.admit_in_batch(&req_metadata, &mut dropped_consumers)
+            else {
                 responses.push(batch_error_entry(
                     payload_echo,
                     BATCH_SERVER_OVERLOADED,
@@ -1999,7 +2029,9 @@ pub(crate) mod tests {
             RpcServer::<NoopDispatcher>::api_version_from_params(&JsonValue::Object(object))
         };
         assert_eq!(
-            RpcServer::<NoopDispatcher>::api_version_from_params(&JsonValue::Object(BTreeMap::new())),
+            RpcServer::<NoopDispatcher>::api_version_from_params(&JsonValue::Object(
+                BTreeMap::new()
+            )),
             1
         );
         assert_eq!(version(JsonValue::Unsigned(2)), 2);
@@ -2018,7 +2050,9 @@ pub(crate) mod tests {
                    "error": {"error": {"code": -32606, "message": "invalid_API_version"}}})
         );
         assert_eq!(
-            super::invalid_api_version_ws_reply(&json!({"command": "ping", "id": 7, "api_version": 9})),
+            super::invalid_api_version_ws_reply(
+                &json!({"command": "ping", "id": 7, "api_version": 9})
+            ),
             json!({"type": "response", "status": "error", "error": "invalid_API_version",
                    "id": 7, "api_version": 9,
                    "request": {"command": "ping", "id": 7, "api_version": 9}})

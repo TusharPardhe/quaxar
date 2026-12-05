@@ -1812,11 +1812,13 @@ async fn inbound_session_queues_remaining_heavy_families() {
 
     // Kept for compatibility with the legacy overlay wire fixtures; these
     // deprecated fields still exist on the protobuf surface we ingest.
+    // rippled 3.5.0 drops a manifest entry smaller than the smallest
+    // manifest that can verify (MIN_MANIFEST_ENTRY_BYTES) before parsing.
     #[allow(deprecated)]
     let manifests = Message::new(
         ProtocolMessage::new(ProtocolPayload::Manifests(TmManifests {
             list: vec![wire::TmManifest {
-                stobject: vec![1, 2, 3],
+                stobject: vec![1; 60],
             }],
             history: None,
         })),
@@ -2954,4 +2956,156 @@ async fn listener_drops_connections_once_the_peer_port_is_full() {
         "only the first connection is handled"
     );
     overlay.signal_stop();
+}
+
+// === rippled 3.5.0 overlay hardening (1571eeb04c, b93a7249f2, 4ac50000b8, ebc499e908) ===
+
+#[test]
+fn rejected_messages_are_charged_as_rippled_3_5_0_charges_them() {
+    use crate::ProtocolMessageType as Mt;
+    use crate::message::MessageRejection as Rejection;
+    let charge =
+        |message_type: Mt, reason| super::rejected_message_charge(message_type as u16, reason);
+
+    // Older releases relay these as received, so the sender may be honest.
+    for message_type in [
+        Mt::MtValidation,
+        Mt::MtProposeLedger,
+        Mt::MtGetLedger,
+        Mt::MtLedgerData,
+    ] {
+        for reason in [
+            Rejection::Oversized,
+            Rejection::TooManyEntries,
+            Rejection::TooManyUnknownFields,
+        ] {
+            assert_eq!(
+                charge(message_type, reason).0.cost(),
+                1,
+                "{message_type:?} {reason:?}"
+            );
+        }
+    }
+    // (12288 - 16) * 8 + 1000 + 400.
+    assert_eq!(
+        charge(Mt::MtGetObjects, Rejection::TooManyEntries).0.cost(),
+        99_576
+    );
+    assert_eq!(
+        charge(Mt::MtEndpoints, Rejection::TooManyEntries).0.cost(),
+        400
+    );
+    assert_eq!(
+        charge(Mt::MtManifests, Rejection::EntryTooSmall).0.cost(),
+        400
+    );
+    assert_eq!(
+        charge(Mt::MtSquelch, Rejection::RepeatedSingularField)
+            .0
+            .cost(),
+        400
+    );
+    assert_eq!(
+        charge(Mt::MtPing, Rejection::TooManyUnknownFields).0.cost(),
+        400
+    );
+    assert_eq!(
+        charge(Mt::MtTransaction, Rejection::Oversized).0.cost(),
+        150
+    );
+    assert_eq!(
+        charge(Mt::MtCluster, Rejection::NotFromCluster).0.cost(),
+        150
+    );
+    assert_eq!(
+        charge(Mt::MtManifests, Rejection::OverConfiguredSize)
+            .0
+            .cost(),
+        1
+    );
+    assert_eq!(
+        charge(Mt::MtCluster, Rejection::NotFromCluster).1,
+        "unknown cluster"
+    );
+}
+
+#[test]
+fn unknown_and_rejected_frames_are_counted_and_charged() {
+    use crate::session::PeerSessionHooks;
+    let overlay = OverlayImpl::new(test_setup(), Arc::new(TestHandoff)).expect("overlay");
+    let peer = peer(101, 101);
+    let hooks = super::OverlayPeerSessionHooks::new(overlay.clone_for_tasks());
+
+    hooks.on_message_unknown(&peer, 999, 40);
+    hooks.on_skipped_bytes(&peer, 60);
+    hooks.on_message_rejected(
+        &peer,
+        crate::ProtocolMessageType::MtEndpoints as u16,
+        crate::message::RejectedSize {
+            received: 5,
+            wire: 200_000,
+            uncompressed: 200_000,
+        },
+        crate::message::MessageRejection::Oversized,
+    );
+
+    let charges = peer.charges();
+    assert_eq!(charges.len(), 2);
+    assert_eq!(charges[0].0, *resource::FEE_USELESS_DATA);
+    assert_eq!(charges[0].1, "unknown type");
+    assert_eq!(charges[1].0, *resource::FEE_USELESS_DATA);
+    assert_eq!(charges[1].1, "oversized message");
+
+    let unknown = &overlay.traffic.counts()[&TrafficCategory::Unknown];
+    assert_eq!(unknown.messages_in.load(Ordering::Relaxed), 2);
+    assert_eq!(unknown.bytes_in.load(Ordering::Relaxed), 40 + 60 + 5);
+}
+
+#[test]
+fn a_squelch_with_an_out_of_range_duration_is_charged_but_one_past_the_cap_is_not() {
+    let overlay = OverlayImpl::new(test_setup(), Arc::new(TestHandoff)).expect("overlay");
+    let peer = peer(102, 102);
+    let mut router = OverlayInboundRouter {
+        overlay: &overlay,
+        peer: &peer,
+        ledger_data_deferred: false,
+    };
+    let validator = |seed: u8| {
+        derive_public_key(KeyType::Ed25519, &SecretKey::from_bytes([seed; 32])).expect("validator")
+    };
+    let squelch = |key: PublicKey, duration: u32| crate::message::TmSquelch {
+        squelch: true,
+        validator_pub_key: key.as_bytes().to_vec(),
+        squelch_duration: Some(duration),
+    };
+
+    let _ = router.on_squelch(&squelch(validator(1), 10));
+    let charges = peer.charges();
+    assert_eq!(charges.len(), 1);
+    assert_eq!(charges[0].0, *resource::FEE_INVALID_DATA);
+    assert_eq!(charges[0].1, "squelch duration");
+
+    let _ = router.on_squelch(&squelch(validator(2), 300));
+    assert_eq!(peer.charges().len(), 1);
+    assert!(peer.is_squelched(validator(2)));
+
+    let _ = router.on_squelch(&crate::message::TmSquelch {
+        squelch: true,
+        validator_pub_key: vec![1, 2, 3],
+        squelch_duration: Some(300),
+    });
+    let charges = peer.charges();
+    assert_eq!(charges.len(), 2);
+    assert_eq!(charges[1].0, *resource::FEE_INVALID_DATA);
+    assert_eq!(charges[1].1, "squelch bad pubkey");
+}
+
+#[test]
+fn a_cluster_load_source_cost_is_clamped_to_the_int_range() {
+    assert_eq!(super::load_source_balance(5), 5);
+    assert_eq!(
+        super::load_source_balance(i32::MAX as u32),
+        i64::from(i32::MAX)
+    );
+    assert_eq!(super::load_source_balance(u32::MAX), i64::from(i32::MAX));
 }

@@ -20,7 +20,27 @@ pub enum ProtocolFeature {
 }
 
 pub trait Peer: Send + Sync {
+    /// Queue a message. A peer whose send queue would pass
+    /// `tuning::MAX_SEND_QUEUE_BYTES` is failed.
     fn send(&self, message: Message);
+    /// Queue a message this node passes on from another peer, unless the send
+    /// queue is at `tuning::DROP_SEND_QUEUE_BYTES` (rippled `sendRelayed`).
+    /// Never fails the peer. Returns whether the message was queued.
+    fn send_relayed(&self, message: Message) -> bool {
+        self.send(message);
+        true
+    }
+    /// Whether the send queue holds too much to take on serving a request:
+    /// `DROP_SEND_QUEUE` messages or `DROP_SEND_QUEUE_BYTES` bytes (rippled
+    /// `isSendQueueBusy`).
+    fn is_send_queue_busy(&self) -> bool {
+        false
+    }
+    /// Whether the send queue holds `DROP_SEND_QUEUE_BYTES` bytes, whatever
+    /// its message count (rippled `isSendQueueOverBytes`).
+    fn is_send_queue_over_bytes(&self) -> bool {
+        false
+    }
     /// Snapshot of messages accepted for outbound delivery. For live sessions,
     /// this includes the message being written until its async write completes.
     fn send_queue_size(&self) -> usize {
