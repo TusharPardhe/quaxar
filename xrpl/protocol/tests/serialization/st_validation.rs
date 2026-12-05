@@ -184,11 +184,17 @@ fn protocol_stvalidation_signing_hash_uses_validation_prefix() {
 fn signed_for_order_tests() -> STValidation {
     let secret = SecretKey::from_bytes([0x66; 32]);
     let public = derive_public_key(KeyType::Secp256k1, &secret).expect("public key");
-    STValidation::new_signed(1_000, &public, calc_node_id(&public), &secret, |validation| {
-        validation.set_field_h256(get_field_by_symbol("sfLedgerHash"), hash(0xD1));
-        validation.set_field_u32(get_field_by_symbol("sfLedgerSequence"), 99);
-        validation.set_flag(VF_FULL_VALIDATION);
-    })
+    STValidation::new_signed(
+        1_000,
+        &public,
+        calc_node_id(&public),
+        &secret,
+        |validation| {
+            validation.set_field_h256(get_field_by_symbol("sfLedgerHash"), hash(0xD1));
+            validation.set_field_u32(get_field_by_symbol("sfLedgerSequence"), 99);
+            validation.set_flag(VF_FULL_VALIDATION);
+        },
+    )
     .expect("signed validation should build")
 }
 

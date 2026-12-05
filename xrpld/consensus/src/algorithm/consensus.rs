@@ -1350,7 +1350,8 @@ impl<A: ConsensusAdaptor, C: ConsensusClock> Consensus<A, C> {
 
     /// The lines `log_round_failure` writes, in order.
     fn round_failure_lines(&mut self, adaptor: &A, reason: &str) -> Vec<String> {
-        let compact = |value: &protocol::JsonValue| serde_json::to_string(value).unwrap_or_default();
+        let compact =
+            |value: &protocol::JsonValue| serde_json::to_string(value).unwrap_or_default();
         let node_key = |node: &A::NodeId| adaptor.json_node_key(node);
         let peer_json = |position: &A::PeerPos| adaptor.json_peer_position(position);
         let seq = Into::<u64>::into(self.previous_ledger.seq()) + 1;
@@ -1377,7 +1378,11 @@ impl<A: ConsensusAdaptor, C: ConsensusClock> Consensus<A, C> {
                 compact(&peer_json(position))
             ));
         }
-        let mut acquired = self.acquired.keys().map(ToString::to_string).collect::<Vec<_>>();
+        let mut acquired = self
+            .acquired
+            .keys()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
         acquired.sort();
         for id in acquired {
             lines.push(format!("{header} acquired {id}"));
@@ -2334,7 +2339,14 @@ mod tests {
         let adaptor = MockAdaptor::new();
         let mut c: Consensus<MockAdaptor> = Consensus::new();
         let start = NetClockTimePoint::new(1000);
-        c.start_round(&adaptor, start, 0, genesis_ledger(), &HashSet::default(), true);
+        c.start_round(
+            &adaptor,
+            start,
+            0,
+            genesis_ledger(),
+            &HashSet::default(),
+            true,
+        );
         let effective_idle = adaptor
             .parms
             .ledger_idle_interval
@@ -2343,7 +2355,11 @@ mod tests {
         c.timer_entry(&adaptor, closed_at);
         let peer_set = MockTxSet::with(&[7, 8]);
         let peer_set_id = peer_set.id();
-        adaptor.state.borrow_mut().tx_sets.insert(peer_set_id, peer_set);
+        adaptor
+            .state
+            .borrow_mut()
+            .tx_sets
+            .insert(peer_set_id, peer_set);
         for node in [98, 99] {
             let proposal = ConsensusProposal::new(0, 1, peer_set_id, closed_at, closed_at, node);
             assert!(c.peer_proposal(&adaptor, closed_at, &MockPeerPos { proposal }));
@@ -2371,11 +2387,19 @@ mod tests {
         // A later failure in the same round logs only the reason.
         let again = c.round_failure_lines(&adaptor, "Unable to reach consensus");
         assert_eq!(again.len(), 1);
-        assert!(again[0].starts_with(&format!("Unable to reach consensus for ledger {next_seq}. ")));
+        assert!(again[0].starts_with(&format!(
+            "Unable to reach consensus for ledger {next_seq}. "
+        )));
 
         // The next round logs its full state again.
-        c.start_round(&adaptor, closed_at, 0, genesis_ledger(), &HashSet::default(), true);
+        c.start_round(
+            &adaptor,
+            closed_at,
+            0,
+            genesis_ledger(),
+            &HashSet::default(),
+            true,
+        );
         assert!(c.round_failure_lines(&adaptor, "Consensus expired").len() > 1);
     }
-
 }

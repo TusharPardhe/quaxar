@@ -322,10 +322,18 @@ fn amendment_votes_survive_a_signing_key_rotation() {
         hour(1),
         &BTreeSet::new(),
         &BTreeMap::new(),
-        &[signed_validation_for_node(0x31, node, parent_ledger, 256, &[amendment])],
+        &[signed_validation_for_node(
+            0x31,
+            node,
+            parent_ledger,
+            256,
+            &[amendment],
+        )],
     );
     assert_eq!(
-        table.last_vote().map(|vote| (vote.trusted_validations, vote.votes)),
+        table
+            .last_vote()
+            .map(|vote| (vote.trusted_validations, vote.votes)),
         Some((1, BTreeMap::from([(amendment, 1)])))
     );
 
@@ -341,10 +349,18 @@ fn amendment_votes_survive_a_signing_key_rotation() {
         hour(26),
         &BTreeSet::new(),
         &BTreeMap::new(),
-        &[signed_validation_for_node(0x32, node, parent_ledger, 256, &[])],
+        &[signed_validation_for_node(
+            0x32,
+            node,
+            parent_ledger,
+            256,
+            &[],
+        )],
     );
     assert_eq!(
-        table.last_vote().map(|vote| (vote.trusted_validations, vote.votes)),
+        table
+            .last_vote()
+            .map(|vote| (vote.trusted_validations, vote.votes)),
         Some((1, BTreeMap::new()))
     );
 }

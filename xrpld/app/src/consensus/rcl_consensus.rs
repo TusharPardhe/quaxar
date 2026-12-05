@@ -3207,5 +3207,4 @@ mod consensus_info_json_tests {
         let empty = ManifestCache::new();
         assert!(!super::own_signing_key_superseded(&empty, &master, &master));
     }
-
 }

@@ -1095,13 +1095,23 @@ fn update_trusted_reports_rotated_pending_lists_for_broadcast() {
     }];
     let hash = validator_list_collection_hash(&pending_publisher.manifest, 2, &blobs);
     assert_eq!(
-        list.apply_lists(&pending_publisher.manifest, 2, &blobs, String::new(), Some(hash))
-            .best_disposition(),
+        list.apply_lists(
+            &pending_publisher.manifest,
+            2,
+            &blobs,
+            String::new(),
+            Some(hash)
+        )
+        .best_disposition(),
         ListDisposition::Pending
     );
 
     // Before the effective time nothing rotates.
-    assert!(list.update_trusted(&HashSet::new(), clock.now_ripple).rotated.is_empty());
+    assert!(
+        list.update_trusted(&HashSet::new(), clock.now_ripple)
+            .rotated
+            .is_empty()
+    );
 
     let changes = list.update_trusted(&HashSet::new(), effective as u32);
     assert_eq!(

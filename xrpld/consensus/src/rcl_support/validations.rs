@@ -2264,11 +2264,17 @@ mod tests {
         // is up to date, `silent` sends nothing and `untrusted` validates
         // behind but is not in the trusted set.
         assert_eq!(
-            validations.add(rotated, val(ledger_a.id(), ledger_a.seq(), 1000, rotated, 500)),
+            validations.add(
+                rotated,
+                val(ledger_a.id(), ledger_a.seq(), 1000, rotated, 500)
+            ),
             ValStatus::Current
         );
         assert_eq!(
-            validations.add(current, val(ledger_ab.id(), ledger_ab.seq(), 1000, current, current)),
+            validations.add(
+                current,
+                val(ledger_ab.id(), ledger_ab.seq(), 1000, current, current)
+            ),
             ValStatus::Current
         );
         assert_eq!(
