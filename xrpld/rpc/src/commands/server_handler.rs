@@ -114,7 +114,8 @@ static HANDLER_MAP: phf::Map<&'static str, RpcHandlerSpec> = phf::phf_map! {
     "no_ripple_check"       => RpcHandlerSpec::new("no_ripple_check",       Role::User,  HandlerCondition::None,                1, u32::MAX),
     "nft_buy_offers"        => RpcHandlerSpec::new("nft_buy_offers",        Role::User,  HandlerCondition::None,                1, u32::MAX),
     "nft_sell_offers"       => RpcHandlerSpec::new("nft_sell_offers",       Role::User,  HandlerCondition::None,                1, u32::MAX),
-    "owner_info"            => RpcHandlerSpec::new("owner_info",            Role::User,  HandlerCondition::None,                1, u32::MAX),
+    // rippled 3.5.0 c849e95ea0: the deprecated owner_info is admin-only.
+    "owner_info"            => RpcHandlerSpec::new("owner_info",            Role::Admin, HandlerCondition::None,                1, u32::MAX),
     "print"                 => RpcHandlerSpec::new("print",                 Role::Admin, HandlerCondition::None,                1, u32::MAX),
     "random"                => RpcHandlerSpec::new("random",                Role::User,  HandlerCondition::None,                1, u32::MAX),
     "sign"                  => RpcHandlerSpec::new("sign",                  Role::User,  HandlerCondition::None,                1, u32::MAX),
@@ -468,7 +469,7 @@ const HANDLERS: &[RpcHandlerSpec] = &[
     ),
     RpcHandlerSpec::new(
         "owner_info",
-        Role::User,
+        Role::Admin,
         HandlerCondition::None,
         1,
         u32::MAX,
@@ -806,6 +807,29 @@ mod tests {
         assert_eq!(handler.required_role, Role::User);
         assert_eq!(handler.condition, HandlerCondition::None);
         assert_eq!(role_required(2, false, "ripple_path_find"), Role::User);
+    }
+
+    /// rippled 3.5.0 c849e95ea0: `owner_info` is admin-only, so a non-admin
+    /// request is refused as for any other admin method.
+    #[test]
+    fn owner_info_is_admin_only() {
+        let runtime = FakeRuntime {
+            max_jobs: Cell::new(50),
+            ..FakeRuntime::default()
+        };
+        assert_eq!(role_required(1, false, "owner_info"), Role::Admin);
+        assert!(
+            super::handler_specs()
+                .iter()
+                .any(|spec| spec.name == "owner_info" && spec.required_role == Role::Admin)
+        );
+        let request = object([("command", JsonValue::String("owner_info".to_owned()))]);
+        for role in [Role::Guest, Role::User, Role::Identified, Role::Proxy] {
+            let error = fill_handler(&request, role, 2, &runtime)
+                .expect_err("non-admin roles must be refused");
+            assert_eq!(error.error_code(), Some(RpcErrorCode::NoPermission));
+        }
+        assert!(fill_handler(&request, Role::Admin, 2, &runtime).is_ok());
     }
 
     #[test]

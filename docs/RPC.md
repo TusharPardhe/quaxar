@@ -56,10 +56,13 @@ Non-admin `sign`, `sign_for`, and `submit` with a secret need
 
 `account_info`, `account_lines`, `account_tx`, `account_channels`,
 `account_currencies`, `account_nfts`, `account_objects`, `account_offers`,
-`owner_info`, `gateway_balances`, `deposit_authorized`, `book_offers`,
+`gateway_balances`, `deposit_authorized`, `book_offers`,
 `book_changes`, `path_find`, `ripple_path_find`, `no_ripple_check`,
 `noripple_check`, `nft_buy_offers`, `nft_sell_offers`, `amm_info`,
 `vault_info`, `get_aggregate_price`, `channel_authorize`, `channel_verify`.
+
+`owner_info` is deprecated and admin-only (as in rippled 3.5.0). Use
+`account_objects` instead.
 
 ### Validators, amendments and relay
 
