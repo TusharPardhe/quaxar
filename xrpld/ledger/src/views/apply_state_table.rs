@@ -33,6 +33,8 @@ pub struct StateEntry {
 pub struct ApplyStateTable {
     items: BTreeMap<Uint256, StateEntry>,
     drops_destroyed: XRPAmount,
+    /// rippled 7b22c26670 `erasedRuns_`.
+    erased_runs: super::erased_runs::ErasedRuns,
 }
 
 impl Default for ApplyStateTable {
@@ -46,6 +48,7 @@ impl ApplyStateTable {
         Self {
             items: BTreeMap::new(),
             drops_destroyed: XRPAmount::new(),
+            erased_runs: Default::default(),
         }
     }
 
@@ -152,18 +155,18 @@ impl ApplyStateTable {
         key: Uint256,
         last: Option<Uint256>,
     ) -> Result<Option<Uint256>, ViewError> {
-        let mut next = Some(key);
-        // Find base successor that is not also deleted in our list
-        loop {
-            next = base.succ(next.unwrap(), last)?;
-            let Some(n) = next else { break };
-            if let Some(entry) = self.items.get(&n)
-                && entry.action == Action::Erase
-            {
-                continue;
-            }
-            break;
-        }
+        // Find base successor that is not also deleted in our list, skipping
+        // memoized runs of erased base keys (rippled 7b22c26670).
+        let next = self.erased_runs.skip_erased_base(
+            key,
+            last,
+            |current, last| base.succ(current, last),
+            |candidate| {
+                self.items
+                    .get(candidate)
+                    .is_some_and(|entry| entry.action == Action::Erase)
+            },
+        )?;
 
         // Find non-deleted successor in our list
         let local_next = self
@@ -258,6 +261,8 @@ impl ApplyStateTable {
                 Action::Erase => {
                     entry.sle = sle;
                     entry.action = Action::Modify;
+                    // Bringing an erased key back invalidates the memo.
+                    self.erased_runs.clear();
                 }
             }
             return Ok(());

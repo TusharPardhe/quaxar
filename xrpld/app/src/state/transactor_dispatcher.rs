@@ -5723,6 +5723,15 @@ fn handle_real_dispatch_inner<V: ledger::ApplyView>(
                         Ter::TEM_BAD_SIGNATURE
                     };
                 }
+                // rippled ae2c8c62c4: a stored sfPublicKey that is not a
+                // key is impossible; tefBAD_LEDGER keeps the transaction
+                // from being broadcast.
+                if sttx.is_field_present(sf("sfSignature"))
+                    && protocol::PublicKey::from_slice(&chan.get_field_vl(sf("sfPublicKey")))
+                        .is_err()
+                {
+                    return Ter::TEF_BAD_LEDGER;
+                }
                 if sttx.is_field_present(sf("sfSignature"))
                     && sttx.get_field_vl(sf("sfPublicKey")) != chan.get_field_vl(sf("sfPublicKey"))
                 {

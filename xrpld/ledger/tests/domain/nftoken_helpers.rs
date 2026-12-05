@@ -128,3 +128,34 @@ fn relocates_a_noncanonical_terminal_page_to_the_max_key() {
         Uint256::from_u64(2)
     );
 }
+
+/// rippled b0d74afe24: under fixCleanup3_5_0 the repair walk asks succ() from
+/// the current page key, so a page at key + 1 is linked. Before it, the walk
+/// asks succ(key + 1) and skips that page.
+#[test]
+fn page_walk_starts_from_the_current_page_key_with_cleanup() {
+    let min = nft_page_min_keylet(owner_raw());
+    let first_key = nft_page_keylet(min, Uint256::from_u64(1));
+    let adjacent_key = nft_page_keylet(min, Uint256::from_u64(2));
+    assert_eq!(adjacent_key.key, first_key.key.next());
+    let last_key = nft_page_max_keylet(owner_raw());
+
+    for (rules, expected_next) in [
+        (
+            protocol::Rules::new([protocol::fix_cleanup_3_5_0()]),
+            adjacent_key.key,
+        ),
+        (protocol::Rules::default(), last_key.key),
+    ] {
+        let mut ledger =
+            ledger_with([page(first_key, 1), page(adjacent_key, 2), page(last_key, 3)]);
+        ledger.set_rules(rules);
+        let mut view = ApplyViewImpl::new(Arc::new(ledger), ApplyFlags::NONE);
+        assert_eq!(
+            repair_nftoken_directory_links(&mut view, &owner()),
+            Ok(true)
+        );
+        let first = read_page(&view, first_key);
+        assert_eq!(first.get_field_h256(sf("sfNextPageMin")), expected_next);
+    }
+}

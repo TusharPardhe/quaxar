@@ -18,6 +18,11 @@ pub fn calculate_loan_pay_base_fee<V: ReadView>(
     }
 
     let loan_id = sttx.get_field_h256(sf("sfLoanID"));
+    // rippled 7826d8bc68: the fee can be estimated over RPC before preflight
+    // runs, and a zero key is never read. Preflight rejects the transaction.
+    if loan_id.is_zero() {
+        return Ok(normal_cost);
+    }
     let loan_sle = match base_fee_lookup(view.read(protocol::loan_keylet_from_key(loan_id))) {
         Ok(Some(sle)) => sle,
         Ok(None) => return Ok(normal_cost),
@@ -112,6 +117,68 @@ mod tests {
             runtime_number_floor_to_u32(RuntimeNumber::from_i64_and_exponent(5, 12)),
             u32::MAX
         );
+    }
+
+    /// rippled 7826d8bc68 LoanValidation_test: a zero LoanID costs the
+    /// normal fee and does not read a zero key.
+    #[test]
+    fn loan_pay_base_fee_with_zero_loan_id_is_the_normal_cost() {
+        #[derive(Debug)]
+        struct NoReads(ledger::Ledger);
+        impl ReadView for NoReads {
+            fn open(&self) -> bool {
+                false
+            }
+            fn header(&self) -> ledger::LedgerHeader {
+                self.0.header()
+            }
+            fn fees(&self) -> ledger::Fees {
+                ReadView::fees(&self.0)
+            }
+            fn rules(&self) -> protocol::Rules {
+                ReadView::rules(&self.0)
+            }
+            fn exists(&self, _: protocol::Keylet) -> Result<bool, ledger::ViewError> {
+                panic!("no ledger read expected")
+            }
+            fn succ(
+                &self,
+                _: basics::base_uint::Uint256,
+                _: Option<basics::base_uint::Uint256>,
+            ) -> Result<Option<basics::base_uint::Uint256>, ledger::ViewError> {
+                panic!("no ledger read expected")
+            }
+            fn read(
+                &self,
+                _: protocol::Keylet,
+            ) -> Result<Option<std::sync::Arc<protocol::STLedgerEntry>>, ledger::ViewError>
+            {
+                panic!("no ledger read expected")
+            }
+            fn sles(
+                &self,
+            ) -> Result<Vec<std::sync::Arc<protocol::STLedgerEntry>>, ledger::ViewError>
+            {
+                Ok(Vec::new())
+            }
+            fn tx_exists(&self, _: basics::base_uint::Uint256) -> Result<bool, ledger::ViewError> {
+                Ok(false)
+            }
+            fn tx_read(
+                &self,
+                _: basics::base_uint::Uint256,
+            ) -> Result<Option<ledger::ReadViewTx>, ledger::ViewError> {
+                Ok(None)
+            }
+            fn txs(&self) -> Result<Vec<ledger::ReadViewTx>, ledger::ViewError> {
+                Ok(Vec::new())
+            }
+        }
+        let view = NoReads(ledger::Ledger::new(ledger::LedgerHeader::default(), false));
+        let tx = STTx::new(protocol::TxType::LOAN_PAY, |tx| {
+            tx.set_field_h256(sf("sfLoanID"), basics::base_uint::Uint256::zero());
+        });
+        assert_eq!(calculate_loan_pay_base_fee(&view, &tx, 10), Ok(10));
     }
 
     #[test]

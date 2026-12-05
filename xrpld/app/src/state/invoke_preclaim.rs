@@ -216,6 +216,82 @@ where
     )
 }
 
+/// rippled `Transactor::checkSeqProxy` against `view`.
+fn ledger_check_seq_proxy<V: ReadView>(view: &V, tx: &STTx) -> Ter {
+    let adapted = LedgerPreclaimTx { tx };
+    let read_failed = Cell::new(false);
+    let result = run_transactor_check_seq_proxy(
+        &adapted,
+        |account| read_account(view, account, &read_failed).map(LedgerSignAccountState::from),
+        |account| account.sequence,
+        |account, seq_proxy| match view.exists(protocol::ticket_keylet_from_seq_proxy(
+            Uint160::from_void(account.data()),
+            seq_proxy,
+        )) {
+            Ok(exists) => exists,
+            Err(_) => {
+                read_failed.set(true);
+                false
+            }
+        },
+    );
+    if read_failed.get() {
+        Ter::TEF_BAD_LEDGER
+    } else {
+        result
+    }
+}
+
+/// rippled 9f1535de1e `Batch::checkSeqProxy`, after the outer
+/// `Transactor::checkSeqProxy` passed. Under fixCleanup3_5_0, on the open
+/// ledger only, an all-or-nothing Batch whose inner transaction uses an
+/// already consumed Sequence or Ticket returns that tef result. ter results
+/// are not checked: an earlier inner transaction can make them valid. In a
+/// closed ledger the losing batch must still pay its fee, so nothing is
+/// checked there.
+pub(crate) fn batch_check_seq_proxy<V: ReadView>(view: &V, tx: &STTx) -> Ter {
+    if !view.rules().enabled(&protocol::fix_cleanup_3_5_0())
+        || !view.open()
+        || tx.get_flags() & protocol::BatchTransactionFlags::ALL_OR_NOTHING.bits() == 0
+    {
+        return Ter::TES_SUCCESS;
+    }
+    let Ok(inner_transactions) = tx::canonical_batch_inner_transactions(tx) else {
+        // Batch::preflight already rejected a batch whose inner
+        // transactions cannot be built.
+        return Ter::TES_SUCCESS;
+    };
+    let outer_account = tx.get_account_id(sf("sfAccount"));
+    let outer_seq_proxy = tx.get_seq_proxy();
+    for inner in &inner_transactions {
+        let seq_proxy = inner.get_seq_proxy();
+        // The outer transaction consumes its Sequence or Ticket first, so an
+        // inner using the same value cannot be valid.
+        let result = if inner.get_account_id(sf("sfAccount")) == outer_account
+            && seq_proxy.value() == outer_seq_proxy.value()
+        {
+            if seq_proxy.is_seq() {
+                Ter::TEF_PAST_SEQ
+            } else {
+                Ter::TEF_NO_TICKET
+            }
+        } else {
+            ledger_check_seq_proxy(view, inner)
+        };
+        if protocol::is_tef_failure(result) {
+            tracing::debug!(
+                target: "tx",
+                batch = %tx.get_transaction_id(),
+                inner = %inner.get_transaction_id(),
+                ?result,
+                "BatchTrace: inner txn has a consumed Sequence or Ticket"
+            );
+            return result;
+        }
+    }
+    Ter::TES_SUCCESS
+}
+
 /// Shared `invokePreclaim` with the `parentBatchId` carried by
 /// `applySteps.cpp::preclaim` into `PreclaimContext`.
 #[allow(clippy::too_many_arguments)]
@@ -256,29 +332,11 @@ where
     run_transactor_invoke_preclaim(
         account_is_zero,
         || {
-            let read_failed = Cell::new(false);
-            let result = run_transactor_check_seq_proxy(
-                &adapted,
-                |account| {
-                    read_account(view, account, &read_failed).map(LedgerSignAccountState::from)
-                },
-                |account| account.sequence,
-                |account, seq_proxy| match view.exists(protocol::ticket_keylet_from_seq_proxy(
-                    Uint160::from_void(account.data()),
-                    seq_proxy,
-                )) {
-                    Ok(exists) => exists,
-                    Err(_) => {
-                        read_failed.set(true);
-                        false
-                    }
-                },
-            );
-            if read_failed.get() {
-                Ter::TEF_BAD_LEDGER
-            } else {
-                result
+            let result = ledger_check_seq_proxy(view, tx);
+            if result != Ter::TES_SUCCESS || tx.get_txn_type() != protocol::TxType::BATCH {
+                return result;
             }
+            batch_check_seq_proxy(view, tx)
         },
         || {
             let read_failed = Cell::new(false);

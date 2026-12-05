@@ -99,6 +99,10 @@ pub struct Serializer {
 impl Serializer {
     const DEFAULT_CAPACITY: usize = 256;
 
+    /// rippled `Serializer::kMaxValueOfLengthFor3ByteHeader`: the largest
+    /// length the variable-length encoder can write. `add_vl` panics above it.
+    pub const MAX_VALUE_OF_LENGTH_FOR_3_BYTE_HEADER: usize = 918_744;
+
     pub fn new(capacity_hint: usize) -> Self {
         Self {
             data: Blob::with_capacity(capacity_hint),

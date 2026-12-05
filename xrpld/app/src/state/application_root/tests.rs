@@ -5995,6 +5995,7 @@ fn open_batch_applies_only_the_outer_transaction() {
     record_applied_open_transactions(
         &mut inventory,
         Arc::clone(&batch),
+        outcome.result,
         &outcome.applied_batch_inner_transactions,
     );
     assert_eq!(
@@ -6363,6 +6364,50 @@ fn loan_set_counterparty_preflight_requires_signature_and_known_signing_key() {
     assert_eq!(
         loan_set_counterparty_preflight_ter(&unknown_key, &rules),
         Ter::TEM_BAD_SIGNATURE
+    );
+
+    // rippled ae2c8c62c4 / c2b95e777c: the counterparty signature's keys go
+    // through preflightCheckSigningKeys as an inner signature object.
+    let cleanup = Rules::new([protocol::fix_cleanup_3_5_0()]);
+    let with_signature = |signature: STObject| {
+        let mut tx = STTx::new(TxType::LOAN_SET, |tx| {
+            tx.set_account_id(get_field_by_symbol("sfAccount"), account);
+        });
+        tx.set_field_object(get_field_by_symbol("sfCounterpartySignature"), signature);
+        tx
+    };
+    let mut weak = STObject::make_inner_object(get_field_by_symbol("sfCounterpartySignature"));
+    weak.set_field_vl(
+        get_field_by_symbol("sfSigningPubKey"),
+        &protocol::ED25519_SMALL_ORDER_POINTS[4],
+    );
+    assert_eq!(
+        loan_set_counterparty_preflight_ter(&with_signature(weak.clone()), &cleanup),
+        Ter::TEM_BAD_SIGNATURE
+    );
+    assert_eq!(
+        loan_set_counterparty_preflight_ter(&with_signature(weak), &rules),
+        Ter::TES_SUCCESS
+    );
+    let mut signer = STObject::make_inner_object(get_field_by_symbol("sfSigner"));
+    signer.set_account_id(
+        get_field_by_symbol("sfAccount"),
+        AccountID::from_array([7; 20]),
+    );
+    signer.set_field_vl(get_field_by_symbol("sfSigningPubKey"), &[0x02; 33]);
+    let mut signers = STArray::new(get_field_by_symbol("sfSigners"));
+    signers.push_back(signer);
+    let mut empty_multisig =
+        STObject::make_inner_object(get_field_by_symbol("sfCounterpartySignature"));
+    empty_multisig.set_field_vl(get_field_by_symbol("sfSigningPubKey"), &[]);
+    empty_multisig.set_field_array(get_field_by_symbol("sfSigners"), signers);
+    assert_eq!(
+        loan_set_counterparty_preflight_ter(&with_signature(empty_multisig.clone()), &cleanup),
+        Ter::TEM_BAD_SIGNATURE
+    );
+    assert_eq!(
+        loan_set_counterparty_preflight_ter(&with_signature(empty_multisig), &rules),
+        Ter::TES_SUCCESS
     );
 }
 
@@ -6737,4 +6782,279 @@ fn cached_open_base(ledger: &Arc<Ledger>) -> Arc<ledger::CachedLedger> {
             basics::tagged_cache::MonotonicClock::default(),
         )),
     )
+}
+
+/// rippled dd67307e55: when the applied transaction's metadata is longer
+/// than a transaction entry can hold, nothing is written and the transaction
+/// is re-applied as a tecOVERSIZE fee claim (fee charged and destroyed,
+/// sequence consumed, every other change discarded).
+#[test]
+fn oversized_metadata_resets_to_tec_oversize_fee_claim() {
+    let source = AccountID::from_array([0xD7; 20]);
+    let ledger = Arc::new(ledger_view(10, source, 1, &[]));
+    let rules = ledger.rules().clone();
+    let account_set = STTx::new(TxType::ACCOUNT_SET, |tx| {
+        tx.set_account_id(get_field_by_symbol("sfAccount"), source);
+        tx.set_field_amount(
+            get_field_by_symbol("sfFee"),
+            STAmount::new_native(12, false),
+        );
+        tx.set_field_u32(get_field_by_symbol("sfSequence"), 1);
+    });
+    let uri = get_field_by_symbol("sfURI");
+    let did_key = |index: u64| Uint256::from_u64(0xD1D0_0000 + index);
+
+    let run = |extra_entries: u64| {
+        let mut parent = ledger::ApplyViewImpl::new(Arc::clone(&ledger), ApplyFlags::NONE);
+        let mut view = FlowSandbox::new(&mut parent);
+        let mut outcome =
+            apply_submit_transactor_shell_with_flags_batch_outcome_and_preclaim_and_network_id(
+                &mut view,
+                &account_set,
+                TxType::ACCOUNT_SET,
+                ApplyFlags::NONE,
+                Ter::TES_SUCCESS,
+                0,
+            );
+        assert_eq!(outcome.result, Ter::TES_SUCCESS);
+        assert!(outcome.applied);
+        // Stand in for a doApply whose effects produce about 1 KB of
+        // metadata per entry.
+        for index in 0..extra_entries {
+            let mut did = STLedgerEntry::from_type_and_key(LedgerEntryType::DID, did_key(index));
+            did.set_field_vl(uri, &[0x5A; 1000]);
+            view.insert(Arc::new(did)).expect("insert DID");
+        }
+        let committed = super::commit_closed_transaction_metadata(
+            view,
+            &mut outcome,
+            &account_set,
+            TxType::ACCOUNT_SET,
+            ApplyFlags::NONE,
+            0,
+            ledger.header().seq,
+            0,
+            &rules,
+        )
+        .expect("commit");
+        let account = parent
+            .read(account_keylet(raw_account_id(source)))
+            .expect("read")
+            .expect("account");
+        let did_present = parent
+            .read(protocol::Keylet::new(LedgerEntryType::DID, did_key(0)))
+            .expect("read")
+            .is_some();
+        (
+            outcome,
+            committed,
+            account.get_field_u32(get_field_by_symbol("sfSequence")),
+            account
+                .get_field_amount(get_field_by_symbol("sfBalance"))
+                .xrp()
+                .drops(),
+            did_present,
+            parent.into_table().drops_destroyed().drops(),
+        )
+    };
+
+    // Under the limit the transaction's own result and changes stand.
+    let (outcome, committed, sequence, balance, did_present, _) = run(10);
+    assert_eq!(outcome.result, Ter::TES_SUCCESS);
+    assert!(outcome.applied);
+    assert!(committed.is_some());
+    assert_eq!(sequence, 2);
+    assert_eq!(balance, 1_000_000_000 - 12);
+    assert!(did_present);
+
+    // Over the limit only the fee claim remains.
+    let (outcome, committed, sequence, balance, did_present, destroyed) = run(1000);
+    assert_eq!(outcome.result, Ter::TEC_OVERSIZE);
+    assert!(outcome.applied);
+    let committed = committed.expect("the fee claim is recorded");
+    assert!(
+        committed.serialized.data().len()
+            <= protocol::Serializer::MAX_VALUE_OF_LENGTH_FOR_3_BYTE_HEADER
+    );
+    let reparsed = protocol::TxMeta::from_raw(
+        account_set.get_transaction_id(),
+        ledger.header().seq,
+        committed.serialized.data(),
+    );
+    assert_eq!(reparsed.get_result_ter(), Ter::TEC_OVERSIZE);
+    assert_eq!(
+        reparsed.get_nodes().len(),
+        1,
+        "only the fee payer is modified"
+    );
+    assert_eq!(sequence, 2, "the fee claim consumes the sequence");
+    assert_eq!(balance, 1_000_000_000 - 12, "the fee claim charges the fee");
+    assert_eq!(destroyed, 12, "the fee is destroyed once");
+    assert!(!did_present, "doApply's changes are discarded");
+}
+
+/// rippled 9f1535de1e Batch::checkSeqProxy: on the open ledger under
+/// fixCleanup3_5_0, an all-or-nothing Batch whose inner transaction uses a
+/// consumed Sequence or Ticket fails with that tef result.
+#[test]
+fn batch_check_seq_proxy_rejects_consumed_inner_sequence_or_ticket() {
+    use crate::state::invoke_preclaim::batch_check_seq_proxy;
+
+    let alice = AccountID::from_array([0x5A; 20]);
+    let bob = AccountID::from_array([0x5B; 20]);
+    let ledger = Arc::new(ledger_view(10, alice, 5, &[]));
+    let cleanup = Rules::new([protocol::fix_cleanup_3_5_0()]);
+    let open = OpenView::new_open(Arc::clone(&ledger), cleanup.clone());
+    let open_pre = OpenView::new_open(Arc::clone(&ledger), Rules::default());
+
+    let inner = |account: AccountID, sequence: u32, ticket: Option<u32>| {
+        let mut tx = batch_policy_inner(account, sequence);
+        if let Some(ticket) = ticket {
+            tx.set_field_u32(get_field_by_symbol("sfSequence"), 0);
+            tx.set_field_u32(get_field_by_symbol("sfTicketSequence"), ticket);
+        }
+        tx
+    };
+    let batch = |flags: u32, outer_sequence: u32, inners: &[STTx]| {
+        let mut tx = batch_policy_batch(alice, inners);
+        tx.set_field_u32(get_field_by_symbol("sfSequence"), outer_sequence);
+        tx.set_field_u32(get_field_by_symbol("sfFlags"), flags);
+        tx
+    };
+    let all = BatchTransactionFlags::ALL_OR_NOTHING.bits();
+    let independent = BatchTransactionFlags::INDEPENDENT.bits();
+    let bob_inner = inner(bob, 1, None);
+
+    // A past inner Sequence.
+    let past = batch(all, 5, &[inner(alice, 4, None), bob_inner.clone()]);
+    assert_eq!(batch_check_seq_proxy(&open, &past), Ter::TEF_PAST_SEQ);
+    // invokePreclaim runs it as the Batch checkSeqProxy.
+    assert_eq!(
+        queue_apply_preclaim_ter(&open, &past, ledger.header().seq + 1, ApplyFlags::NONE),
+        Ter::TEF_PAST_SEQ
+    );
+    assert_ne!(
+        queue_apply_preclaim_ter(&open_pre, &past, ledger.header().seq + 1, ApplyFlags::NONE),
+        Ter::TEF_PAST_SEQ
+    );
+    // The outer consumes its Sequence first.
+    let same = batch(all, 5, &[inner(alice, 5, None), bob_inner.clone()]);
+    assert_eq!(batch_check_seq_proxy(&open, &same), Ter::TEF_PAST_SEQ);
+    // An inner Ticket with the outer Sequence's value.
+    let same_ticket = batch(all, 5, &[inner(alice, 0, Some(5)), bob_inner.clone()]);
+    assert_eq!(
+        batch_check_seq_proxy(&open, &same_ticket),
+        Ter::TEF_NO_TICKET
+    );
+    // A Ticket below the account Sequence that does not exist.
+    let missing_ticket = batch(all, 5, &[inner(alice, 0, Some(3)), bob_inner.clone()]);
+    assert_eq!(
+        batch_check_seq_proxy(&open, &missing_ticket),
+        Ter::TEF_NO_TICKET
+    );
+    // ter results are not final: a future Sequence, a future Ticket and an
+    // account that does not exist yet.
+    let future = batch(
+        all,
+        5,
+        &[inner(alice, 7, None), inner(alice, 0, Some(9)), bob_inner],
+    );
+    assert_eq!(batch_check_seq_proxy(&open, &future), Ter::TES_SUCCESS);
+
+    // Only all-or-nothing, only the open ledger, only with the amendment.
+    let past_independent = batch(independent, 5, &[inner(alice, 4, None)]);
+    assert_eq!(
+        batch_check_seq_proxy(&open, &past_independent),
+        Ter::TES_SUCCESS
+    );
+    assert_eq!(batch_check_seq_proxy(&open_pre, &past), Ter::TES_SUCCESS);
+    let closed = OpenView::new_closed(Arc::clone(&ledger));
+    assert!(!closed.open());
+    assert_eq!(batch_check_seq_proxy(&closed, &past), Ter::TES_SUCCESS);
+}
+
+/// rippled e6d4aaa14a: a tesSUCCESS Batch in the open ledger counts its
+/// declared inner transactions in `txCount()` (they are not inserted there).
+#[test]
+fn open_ledger_tx_count_includes_inner_batch_transactions() {
+    let alice = AccountID::from_array([0x6A; 20]);
+    let bob = AccountID::from_array([0x6B; 20]);
+    let batch = Arc::new(batch_policy_batch(
+        alice,
+        &[batch_policy_inner(alice, 2), batch_policy_inner(bob, 1)],
+    ));
+    let mut view = AppOpenLedgerView::new(5, 10);
+    view.push_applied_transaction(Arc::clone(&batch), Ter::TES_SUCCESS);
+    assert_eq!(view.open_tx_count(), 3);
+    assert_eq!(
+        view.tx_ids().len(),
+        1,
+        "inner transactions are not inserted"
+    );
+    // A Batch that only claimed its fee adds nothing, nor does a non-Batch.
+    view.push_applied_transaction(Arc::clone(&batch), Ter::TEC_INSUFFICIENT_RESERVE);
+    view.push_applied_transaction(Arc::new(batch_policy_inner(bob, 2)), Ter::TES_SUCCESS);
+    assert_eq!(view.open_tx_count(), 5);
+}
+
+/// rippled e6d4aaa14a TxQ::FeeMetrics::update: each applied inner
+/// transaction is sampled at its parent Batch's fee level instead of its own.
+#[test]
+fn closed_ledger_fee_sample_uses_parent_batch_fee_level_for_inners() {
+    let alice = AccountID::from_array([0x6C; 20]);
+    let bob = AccountID::from_array([0x6D; 20]);
+    let ledger = ledger_view(10, alice, 1, &[]);
+    let seq = ledger.header().seq;
+    let noop = |sequence: u32| {
+        Arc::new(STTx::new(TxType::ACCOUNT_SET, move |tx| {
+            tx.set_account_id(get_field_by_symbol("sfAccount"), bob);
+            tx.set_field_amount(
+                get_field_by_symbol("sfFee"),
+                STAmount::new_native(10, false),
+            );
+            tx.set_field_u32(get_field_by_symbol("sfSequence"), sequence);
+        }))
+    };
+    let inners = (2..6)
+        .map(|sequence| batch_policy_inner(alice, sequence))
+        .collect::<Vec<_>>();
+    let mut batch = batch_policy_batch(alice, &inners);
+    batch.set_field_amount(
+        get_field_by_symbol("sfFee"),
+        STAmount::new_native(1_000_000, false),
+    );
+    let batch = Arc::new(batch);
+    let batch_id = batch.get_transaction_id();
+
+    let mut entries = vec![
+        (noop(1), protocol::TxMeta::new(Uint256::from_u64(1), seq)),
+        (noop(2), protocol::TxMeta::new(Uint256::from_u64(2), seq)),
+        (Arc::clone(&batch), protocol::TxMeta::new(batch_id, seq)),
+    ];
+    for inner in inners {
+        let mut meta = protocol::TxMeta::new(inner.get_transaction_id(), seq);
+        meta.set_parent_batch_id(Some(batch_id));
+        entries.push((Arc::new(inner), meta));
+    }
+
+    let (count, mut levels) = super::closed_ledger_fee_sample_from_entries(&ledger, entries);
+    assert_eq!(count, 7);
+    assert_eq!(levels.len(), 7);
+    let (_, batch_only) = super::closed_ledger_fee_sample_from_entries(
+        &ledger,
+        vec![(Arc::clone(&batch), protocol::TxMeta::new(batch_id, seq))],
+    );
+    let batch_level = batch_only[0];
+    let (_, noop_only) = super::closed_ledger_fee_sample_from_entries(
+        &ledger,
+        vec![(noop(1), protocol::TxMeta::new(Uint256::from_u64(1), seq))],
+    );
+    let noop_level = noop_only[0];
+    assert!(batch_level > noop_level);
+    levels.sort_unstable();
+    assert_eq!(&levels[..2], &[noop_level, noop_level]);
+    assert!(
+        levels[2..].iter().all(|level| *level == batch_level),
+        "the outer Batch and its four inners are sampled at the Batch level"
+    );
 }

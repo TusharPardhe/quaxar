@@ -5471,3 +5471,41 @@ fn pf20_pc_self() {
         Ter::TEM_DST_IS_SRC
     );
 }
+
+/// rippled ae2c8c62c4 PaymentChannelClaim::doApply: a signed claim against a
+/// channel whose stored sfPublicKey is not a key is tefBAD_LEDGER and is not
+/// applied (previously the PublicKey constructor threw).
+#[test]
+fn paychan_claim_non_key_stored_public_key_is_bad_ledger() {
+    let alice = acct(0x11);
+    let bob = acct(0x22);
+    let channel = Uint256::from_array([0xCF; 32]);
+    let secret = SecretKey::from_bytes([7; 32]);
+    let public = derive_public_key(KeyType::Secp256k1, &secret).expect("public key");
+    let authorization = serialize_pay_chan_authorization(&channel, 500_000);
+    let signature = protocol::sign::sign(&public, &secret, &authorization).expect("signature");
+    let mut stored = payment_channel(channel, alice, bob, 1_000_000, 0);
+    stored.set_field_vl(sf("sfPublicKey"), &[0x04; 33]);
+    let ledger = make_ledger(vec![
+        account_root(alice, 5_000_000_000, 1, 0),
+        account_root(bob, 5_000_000_000, 0, 0),
+        stored,
+    ]);
+    let mut view = ApplyViewImpl::new(Arc::new(ledger), ApplyFlags::NONE);
+    let tx = STTx::new(TxType::PAYCHAN_CLAIM, |tx| {
+        tx.set_account_id(sf("sfAccount"), bob);
+        tx.set_field_h256(sf("sfChannel"), channel);
+        tx.set_field_amount(sf("sfBalance"), xrp(500_000));
+        tx.set_field_amount(sf("sfAmount"), xrp(500_000));
+        tx.set_field_vl(sf("sfPublicKey"), public.as_bytes());
+        tx.set_field_vl(sf("sfSignature"), &signature);
+        tx.set_field_amount(sf("sfFee"), xrp(10));
+        tx.set_field_u32(sf("sfSequence"), 1);
+    });
+
+    assert_eq!(
+        full_apply(&mut view, &tx, TxType::PAYCHAN_CLAIM),
+        Ter::TEF_BAD_LEDGER
+    );
+    assert_eq!(get_balance(&view, bob), 5_000_000_000);
+}

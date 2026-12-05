@@ -662,7 +662,7 @@ fn build_ledger_from_acquired_tx_with_order(
 ) -> Option<ledger::Ledger> {
     use crate::state::application_root::{
         apply_submit_transactor_shell_with_flags_batch_outcome_and_preclaim_and_network_id,
-        queue_apply_preclaim_ter,
+        commit_closed_transaction_metadata, queue_apply_preclaim_ter,
     };
     use std::sync::Arc;
 
@@ -855,7 +855,7 @@ fn build_ledger_from_acquired_tx_with_order(
         }));
 
         match apply_result {
-            Ok(outcome) if outcome.applied => {
+            Ok(mut outcome) if outcome.applied => {
                 let ter = outcome.result;
                 // === DEBUG: Log sandbox modifications before apply ===
                 let mods = format!("{} changes", view.item_count());
@@ -885,33 +885,33 @@ fn build_ledger_from_acquired_tx_with_order(
                 };
                 let canonical_meta =
                     protocol::TxMeta::from_raw(tx_id, acquired_header.seq, metadata.data());
-                let mut computed_meta = if let Some(outer) = outcome.prebuilt_outer_metadata {
-                    if let Err(error) = view.apply() {
-                        tracing::error!(target: "ledger", ?error, seq = acquired_header.seq,
-                            tx = %tx_id,
-                            "[build] Batch aggregate commit failed; refusing acquired ledger");
+                let computed = match commit_closed_transaction_metadata(
+                    view,
+                    &mut outcome,
+                    sttx,
+                    txn_type,
+                    protocol::ApplyFlags::NONE,
+                    node_network_id,
+                    acquired_header.seq,
+                    canonical_meta.get_index(),
+                    &rules,
+                ) {
+                    Ok(Some(computed)) => computed,
+                    Ok(None) => {
+                        tracing::error!(target: "ledger", seq = acquired_header.seq,
+                            tx = %tx_id, result = ?outcome.result,
+                            "[build] canonical transaction not applied after metadata bound; refusing acquired ledger");
                         return None;
                     }
-                    outer
-                } else {
-                    match view.apply_with_tx_meta(
-                        tx_id,
-                        acquired_header.seq,
-                        outcome.delivered_amount,
-                        None,
-                        &rules,
-                    ) {
-                        Ok(meta) => meta,
-                        Err(error) => {
-                            tracing::error!(target: "ledger", ?error, seq = acquired_header.seq,
-                                tx = %tx_id,
-                                "[build] transaction metadata/state commit failed; refusing acquired ledger");
-                            return None;
-                        }
+                    Err(error) => {
+                        tracing::error!(target: "ledger", ?error, seq = acquired_header.seq,
+                            tx = %tx_id,
+                            "[build] transaction metadata/state commit failed; refusing acquired ledger");
+                        return None;
                     }
                 };
-                let mut computed_raw = Serializer::default();
-                computed_meta.add_raw(&mut computed_raw, ter, canonical_meta.get_index());
+                let ter = outcome.result;
+                let computed_raw = computed.serialized;
                 if computed_raw.data() != metadata.data() {
                     tracing::error!(target: "ledger", seq = acquired_header.seq, tx = %tx_id,
                         canonical_result = ?canonical_meta.get_result_ter(),
@@ -1270,7 +1270,7 @@ pub fn build_ledger_from_consensus_with_network_id(
 ) -> Option<ledger::Ledger> {
     use crate::state::application_root::{
         apply_submit_transactor_shell_with_flags_batch_outcome_and_preclaim_and_network_id,
-        queue_apply_preclaim_ter,
+        commit_closed_transaction_metadata, queue_apply_preclaim_ter,
     };
     use std::sync::Arc;
 
@@ -1382,47 +1382,54 @@ pub fn build_ledger_from_consensus_with_network_id(
         }));
 
         match apply_result {
-            Ok(outcome) if outcome.applied => {
-                let ter = outcome.result;
-                let delivered_amount = outcome.delivered_amount;
+            Ok(mut outcome) if outcome.applied => {
                 // Match rippled ApplyStateTable::apply ordering: derive the
-                // TransactionMd payload from the uncommitted delta, thread and
-                // commit its state, then record the accepted transaction in
-                // the same cumulative OpenView. Without this insertion a
-                // later child cannot recognize a parent-accepted transaction
-                // and replays it into already-threaded state.
+                // TransactionMd payload from the uncommitted delta, serialize
+                // and bound it (rippled dd67307e55), thread and commit its
+                // state, then record the accepted transaction in the same
+                // cumulative OpenView. Without this insertion a later child
+                // cannot recognize a parent-accepted transaction and replays
+                // it into already-threaded state.
                 let rules = built.rules().clone();
-                let mut meta = if let Some(metadata) = outcome.prebuilt_outer_metadata {
-                    if let Err(error) = view.apply() {
+                let tx_index = accum.tx_count() as u32;
+                let committed = match commit_closed_transaction_metadata(
+                    view,
+                    &mut outcome,
+                    sttx,
+                    txn_type,
+                    apply_flags,
+                    node_network_id,
+                    header.seq,
+                    tx_index,
+                    &rules,
+                ) {
+                    Ok(committed) => committed,
+                    Err(error) => {
                         tracing::error!(target: "consensus", ?error, tx = %tx_id,
-                            "[build] Batch aggregate commit failed; refusing consensus ledger");
+                            "[build] transaction metadata/state commit failed; refusing consensus ledger");
                         return None;
                     }
-                    metadata
-                } else {
-                    match view.apply_with_tx_meta(tx_id, header.seq, delivered_amount, None, &rules)
-                    {
-                        Ok(meta) => meta,
-                        Err(error) => {
-                            tracing::error!(target: "consensus", ?error, tx = %tx_id,
-                                "[build] transaction metadata/state commit failed; refusing consensus ledger");
-                            return None;
-                        }
-                    }
+                };
+                let Some(committed) = committed else {
+                    tracing::debug!(target: "consensus",
+                        "SKIP oversized-metadata replay tx={} ter={:?}", tx_id, outcome.result);
+                    return Some(canonical_retry_disposition(ApplyResult::new(
+                        outcome.result,
+                        false,
+                        false,
+                    )));
                 };
                 if let Err(error) = tx_parent.into_table().apply(&mut accum) {
                     tracing::error!(target: "consensus", ?error, tx = %tx_id,
                         "[build] transaction accumulator commit failed; refusing consensus ledger");
                     return None;
                 }
-                let mut metadata = protocol::Serializer::default();
-                meta.add_raw(&mut metadata, ter, accum.tx_count() as u32);
                 if let Err(error) = accum.raw_tx_insert(
                     tx_id,
                     Arc::new(protocol::Serializer::from_bytes(
                         sttx.get_serializer().data(),
                     )),
-                    Some(Arc::new(metadata)),
+                    Some(Arc::new(committed.serialized)),
                 ) {
                     tracing::error!(target: "consensus", ?error, tx = %tx_id,
                         "[build] transaction-map commit failed; refusing consensus ledger");

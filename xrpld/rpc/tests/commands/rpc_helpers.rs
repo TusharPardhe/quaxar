@@ -656,3 +656,194 @@ fn transaction_sign_for_rejects_non_role_signature_targets() {
         ))
     );
 }
+
+fn sync_350_ctx<'a, Source>(
+    params: &'a JsonValue,
+    env: &'a Source,
+) -> RpcRequestContext<'a, Source, ()> {
+    RpcRequestContext {
+        params,
+        env,
+        runtime: &(),
+        role: RpcRole::Admin,
+        api_version: 2,
+        headers: rpc::JsonContextHeaders {
+            user: "",
+            forwarded_for: "",
+        },
+        request_headers: BTreeMap::new(),
+        unlimited: true,
+        remote_ip: None,
+        load_type: rpc::RpcLoadType::Reference,
+    }
+}
+
+fn sync_350_payment(source: AccountID, extra: &[(&'static str, JsonValue)]) -> JsonValue {
+    let mut tx_json = BTreeMap::from([
+        (
+            "TransactionType".to_owned(),
+            JsonValue::String("Payment".to_owned()),
+        ),
+        (
+            "Account".to_owned(),
+            JsonValue::String(protocol::to_base58(source)),
+        ),
+        (
+            "Destination".to_owned(),
+            JsonValue::String(protocol::to_base58(AccountID::from_array([0x9D; 20]))),
+        ),
+        ("Amount".to_owned(), JsonValue::String("1000".to_owned())),
+        ("Fee".to_owned(), JsonValue::String("10".to_owned())),
+        ("Sequence".to_owned(), JsonValue::Unsigned(40)),
+    ]);
+    for (key, value) in extra {
+        tx_json.insert((*key).to_owned(), value.clone());
+    }
+    JsonValue::Object(tx_json)
+}
+
+/// rippled c2b95e777c: sign_for with a signature_target leaves no
+/// SigningPubKey in the target object, even one the caller sent empty.
+#[test]
+fn transaction_sign_for_target_drops_empty_signing_pub_key() {
+    let (_seed, secret_text, signer_account) = seeded_account(0x91);
+    let source = AccountID::from_array([0x92; 20]);
+    let params = object([
+        ("secret", JsonValue::String(secret_text)),
+        (
+            "account",
+            JsonValue::String(protocol::to_base58(signer_account)),
+        ),
+        (
+            "signature_target",
+            JsonValue::String("SponsorSignature".to_owned()),
+        ),
+        (
+            "tx_json",
+            sync_350_payment(
+                source,
+                &[
+                    ("SigningPubKey", JsonValue::String(String::new())),
+                    (
+                        "SponsorSignature",
+                        object([("SigningPubKey", JsonValue::String(String::new()))]),
+                    ),
+                ],
+            ),
+        ),
+    ]);
+    let JsonValue::Object(result) =
+        transaction_sign_for(&sync_350_ctx(&params, &SignForSource)).expect("multisigns")
+    else {
+        panic!("expected object");
+    };
+    let Some(JsonValue::Object(tx_json)) = result.get("tx_json") else {
+        panic!("tx_json");
+    };
+    let Some(JsonValue::Object(target)) = tx_json.get("SponsorSignature") else {
+        panic!("SponsorSignature");
+    };
+    assert!(!target.contains_key("SigningPubKey"));
+    assert!(matches!(target.get("Signers"), Some(JsonValue::Array(signers)) if signers.len() == 1));
+}
+
+/// rippled c2b95e777c: the alreadySingleSig / alreadyMultisig checks look at
+/// the signature target object, not the top-level signature.
+#[test]
+fn signing_conflict_checks_use_the_signature_target() {
+    let (_seed, secret_text, signer_account) = seeded_account(0x93);
+    let source = AccountID::from_array([0x94; 20]);
+    let sign_for = |target: Option<&str>, tx_json: JsonValue| {
+        let mut params = BTreeMap::from([
+            ("secret".to_owned(), JsonValue::String(secret_text.clone())),
+            (
+                "account".to_owned(),
+                JsonValue::String(protocol::to_base58(signer_account)),
+            ),
+            ("tx_json".to_owned(), tx_json),
+        ]);
+        if let Some(target) = target {
+            params.insert(
+                "signature_target".to_owned(),
+                JsonValue::String(target.to_owned()),
+            );
+        }
+        let params = JsonValue::Object(params);
+        transaction_sign_for(&sync_350_ctx(&params, &SignForSource)).map(|_| ())
+    };
+    let signed = JsonValue::String("DEADBEEF".to_owned());
+
+    // A TxnSignature in the target object conflicts with multisigning it.
+    assert_eq!(
+        sign_for(
+            Some("SponsorSignature"),
+            sync_350_payment(
+                source,
+                &[(
+                    "SponsorSignature",
+                    object([("TxnSignature", signed.clone())])
+                )]
+            )
+        ),
+        Err(RpcStatus::new(RpcErrorCode::AlreadySingleSig))
+    );
+    // A top-level TxnSignature does not, because the signature goes into
+    // the target.
+    assert_eq!(
+        sign_for(
+            Some("SponsorSignature"),
+            sync_350_payment(
+                source,
+                &[
+                    ("TxnSignature", signed.clone()),
+                    ("SponsorSignature", object([])),
+                ]
+            )
+        ),
+        Ok(())
+    );
+    // Without a target the top-level TxnSignature conflicts.
+    assert_eq!(
+        sign_for(None, sync_350_payment(source, &[("TxnSignature", signed)])),
+        Err(RpcStatus::new(RpcErrorCode::AlreadySingleSig))
+    );
+
+    // Single signing: Signers in the target conflict, top-level Signers do
+    // not when a target is set.
+    let (_seed, single_secret, account) = seeded_account(0x95);
+    let sign = |tx_json: JsonValue| {
+        let params = object([
+            ("secret", JsonValue::String(single_secret.clone())),
+            ("offline", JsonValue::Bool(true)),
+            (
+                "signature_target",
+                JsonValue::String("SponsorSignature".to_owned()),
+            ),
+            ("tx_json", tx_json),
+        ]);
+        rpc::transaction_sign(&sync_350_ctx(&params, &SignSource)).map(|_| ())
+    };
+    let signers = JsonValue::Array(vec![object([(
+        "Signer",
+        object([(
+            "Account",
+            JsonValue::String(protocol::to_base58(signer_account)),
+        )]),
+    )])]);
+    assert_eq!(
+        sign(sync_350_payment(
+            account,
+            &[("SponsorSignature", object([("Signers", signers.clone())]))]
+        )),
+        Err(RpcStatus::new(RpcErrorCode::AlreadyMultisig))
+    );
+    let top_level = sign(sync_350_payment(
+        account,
+        &[("Signers", signers), ("SponsorSignature", object([]))],
+    ));
+    assert_ne!(
+        top_level,
+        Err(RpcStatus::new(RpcErrorCode::AlreadyMultisig)),
+        "top-level Signers do not conflict with a target signature"
+    );
+}

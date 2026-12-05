@@ -1838,6 +1838,7 @@ where
             record_applied_open_transactions(
                 self.view,
                 Arc::clone(&self.tx),
+                outcome.result,
                 &outcome.applied_batch_inner_transactions,
             );
             tracing::debug!(
@@ -2024,7 +2025,11 @@ where
             if !result.applied {
                 return result;
             }
-            applied_predecessors.push((Arc::clone(&queued.tx), applied_batch_inner_transactions));
+            applied_predecessors.push((
+                Arc::clone(&queued.tx),
+                result.ter,
+                applied_batch_inner_transactions,
+            ));
         }
 
         let (current, delivered, current_batch_inner_transactions) = Self::clear_ahead_apply(
@@ -2042,8 +2047,13 @@ where
             return ApplyResult::new(Ter::TEF_INTERNAL, false, false);
         }
 
-        for (queued, inner_transactions) in &applied_predecessors {
-            record_applied_open_transactions(self.view, Arc::clone(queued), inner_transactions);
+        for (queued, result, inner_transactions) in &applied_predecessors {
+            record_applied_open_transactions(
+                self.view,
+                Arc::clone(queued),
+                *result,
+                inner_transactions,
+            );
             self.record_clear_ahead_open_ledger_tx(queued);
             for inner in inner_transactions {
                 self.record_clear_ahead_open_ledger_tx(&Arc::new(inner.transaction.clone()));
@@ -2052,6 +2062,7 @@ where
         record_applied_open_transactions(
             self.view,
             Arc::clone(&self.tx),
+            current.ter,
             &current_batch_inner_transactions,
         );
         self.record_clear_ahead_open_ledger_tx(&self.tx);
@@ -2096,9 +2107,10 @@ pub(crate) struct AppliedBatchInnerTransaction {
 fn record_applied_open_transactions(
     open_ledger: &mut AppOpenLedgerView,
     outer: Arc<STTx>,
+    result: Ter,
     inner_transactions: &[AppliedBatchInnerTransaction],
 ) {
-    open_ledger.push_transaction(outer);
+    open_ledger.push_applied_transaction(outer, result);
     // `xrpl::apply` (the TxQ/OpenLedger boundary) never runs Batch's inner
     // phase. Inner transactions are inserted only by closed-ledger
     // `applyTransaction`, so this slice must be empty for every open-ledger
@@ -2349,11 +2361,8 @@ fn loan_set_counterparty_preflight_ter(tx: &STTx, rules: &Rules) -> Ter {
         &adapted,
         rules.enabled(&protocol::feature_batch()),
         |signature| {
-            let signing_pub_key = signature.get_field_vl(get_field_by_symbol("sfSigningPubKey"));
-            tx::run_preflight_check_signing_key(tx::TransactorPreflightSigningKeyFacts {
-                signing_pub_key_is_empty: signing_pub_key.is_empty(),
-                signing_pub_key_type_known: PublicKey::from_slice(&signing_pub_key).is_ok(),
-            })
+            // rippled ae2c8c62c4 / c2b95e777c preflightCheckSigningKeys.
+            tx::preflight_check_signing_keys(signature, rules, !tx.is_flag(tfInnerBatchTxn))
         },
     ) {
         Ok(_) => Ter::TES_SUCCESS,
@@ -2593,7 +2602,7 @@ fn transaction_preflight_ter_with_parent_batch_id_inner(
         }
     }
     if tx.get_txn_type() == TxType::BATCH {
-        return tx::validate_sttx_batch_preflight_sig_validated(tx);
+        return tx::validate_sttx_batch_preflight_sig_validated(tx, rules);
     }
     Ter::TES_SUCCESS
 }
@@ -3316,8 +3325,148 @@ pub(crate) fn apply_submit_transactor_shell_with_flags_batch_outcome_and_preclai
     tx: &STTx,
     txn_type: TxType,
     flags: ApplyFlags,
+    preclaim_result: Ter,
+    node_network_id: u32,
+) -> SubmitApplyOutcome {
+    apply_submit_transactor_shell_outer(
+        view,
+        tx,
+        txn_type,
+        flags,
+        preclaim_result,
+        node_network_id,
+        None,
+    )
+}
+
+/// rippled dd67307e55 `Transactor::resetToFeeClaim(claim, fee)` for a
+/// transaction whose first application was discarded: replay only the fee
+/// and sequence/ticket preamble, record `claim`, and re-check invariants
+/// against that fee-claim state. A failed re-check returns
+/// tefINVARIANT_FAILED and nothing is applied.
+pub(crate) fn apply_submit_fee_claim_reset<V: ledger::ApplyView>(
+    view: &mut V,
+    tx: &STTx,
+    txn_type: TxType,
+    flags: ApplyFlags,
+    node_network_id: u32,
+    claim: Ter,
+) -> SubmitApplyOutcome {
+    debug_assert!(is_tec_claim(claim));
+    apply_submit_transactor_shell_outer(
+        view,
+        tx,
+        txn_type,
+        flags,
+        Ter::TES_SUCCESS,
+        node_network_id,
+        Some(claim),
+    )
+}
+
+/// Closed-ledger result of [`commit_closed_transaction_metadata`].
+pub(crate) struct ClosedTransactionMetadata {
+    pub(crate) meta: protocol::TxMeta,
+    pub(crate) serialized: protocol::Serializer,
+}
+
+/// rippled dd67307e55, the `outcome.metaDataTooLarge` branch of
+/// `Transactor::operator()`, for the closed-ledger builders.
+///
+/// `view` holds the applied transaction. Its metadata is serialized with
+/// `tx_index` before anything reaches the parent. When it is larger than
+/// `Serializer::MAX_VALUE_OF_LENGTH_FOR_3_BYTE_HEADER` the view is discarded and the transaction is
+/// re-applied as a tecOVERSIZE fee claim. If that metadata is still too
+/// large the transaction becomes tefTOO_BIG and nothing is applied.
+///
+/// On return `outcome` holds the final result. `Ok(None)` means nothing was
+/// applied (`outcome.applied` is false).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn commit_closed_transaction_metadata<P: ledger::ApplyView>(
+    view: ledger::FlowSandbox<'_, P>,
+    outcome: &mut SubmitApplyOutcome,
+    tx: &STTx,
+    txn_type: TxType,
+    flags: ApplyFlags,
+    node_network_id: u32,
+    ledger_seq: u32,
+    tx_index: u32,
+    rules: &protocol::Rules,
+) -> Result<Option<ClosedTransactionMetadata>, ledger::ViewError> {
+    let tx_id = tx.get_transaction_id();
+    if let Some(mut meta) = outcome.prebuilt_outer_metadata.take() {
+        // The outer Batch metadata was committed inside the shell, before
+        // its inner transactions ran. It only records the fee payer and
+        // sequence/ticket changes.
+        view.apply()?;
+        let mut serialized = protocol::Serializer::default();
+        meta.add_raw(&mut serialized, outcome.result, tx_index);
+        return Ok(Some(ClosedTransactionMetadata { meta, serialized }));
+    }
+    let parent = match view.apply_with_tx_meta_bounded(
+        tx_id,
+        ledger_seq,
+        outcome.delivered_amount.clone(),
+        None,
+        rules,
+        outcome.result,
+        tx_index,
+    )? {
+        ledger::BoundedTxMetaApply::Applied { meta, serialized } => {
+            return Ok(Some(ClosedTransactionMetadata { meta, serialized }));
+        }
+        ledger::BoundedTxMetaApply::TooLarge(parent) => parent,
+    };
+
+    // The metadata does not fit in a transaction entry, so nothing was
+    // written. Replace the result with a tecOVERSIZE fee claim.
+    let mut retry = ledger::FlowSandbox::new(parent);
+    let claim = apply_submit_fee_claim_reset(
+        &mut retry,
+        tx,
+        txn_type,
+        flags,
+        node_network_id,
+        Ter::TEC_OVERSIZE,
+    );
+    if claim.result != Ter::TEC_OVERSIZE || !claim.applied {
+        *outcome = SubmitApplyOutcome {
+            applied: false,
+            ..claim
+        };
+        return Ok(None);
+    }
+    *outcome = claim;
+    match retry.apply_with_tx_meta_bounded(
+        tx_id,
+        ledger_seq,
+        None,
+        None,
+        rules,
+        Ter::TEC_OVERSIZE,
+        tx_index,
+    )? {
+        ledger::BoundedTxMetaApply::Applied { meta, serialized } => {
+            Ok(Some(ClosedTransactionMetadata { meta, serialized }))
+        }
+        ledger::BoundedTxMetaApply::TooLarge(_) => {
+            // Fee claims also consume the Ticket. If even that metadata
+            // cannot fit, reject without charging or applying anything.
+            outcome.result = Ter::TEF_TOO_BIG;
+            outcome.applied = false;
+            Ok(None)
+        }
+    }
+}
+
+fn apply_submit_transactor_shell_outer<V: ledger::ApplyView>(
+    view: &mut V,
+    tx: &STTx,
+    txn_type: TxType,
+    flags: ApplyFlags,
     mut preclaim_result: Ter,
     node_network_id: u32,
+    forced_fee_claim: Option<Ter>,
 ) -> SubmitApplyOutcome {
     // An inner Batch transaction is valid only while its parent Batch applies
     // it through apply_submit_batch_followup. Never allow one through the
@@ -3346,7 +3495,7 @@ pub(crate) fn apply_submit_transactor_shell_with_flags_batch_outcome_and_preclai
     // invokePreclaim. Keep the direct Batch guard structural so test and
     // builder callers retain Batch::preflight's inner validation without
     // duplicating the outer raw-signature gate that shared preclaim owns.
-    if txn_type == TxType::BATCH {
+    if txn_type == TxType::BATCH && forced_fee_claim.is_none() {
         let preflight = tx::validate_sttx_batch_preflight_with_rules_and_network_id(
             tx,
             &rules,
@@ -3432,6 +3581,7 @@ pub(crate) fn apply_submit_transactor_shell_with_flags_batch_outcome_and_preclai
                     preclaim_result,
                     &mut invariant_fee_reset,
                     node_network_id,
+                    forced_fee_claim,
                 )
             })) {
                 Ok(result) => result,
@@ -3598,6 +3748,7 @@ fn apply_submit_transactor_shell_impl<V: ledger::ApplyView + ?Sized>(
     preclaim_result: Ter,
     invariant_fee_reset: &mut bool,
     node_network_id: u32,
+    forced_fee_claim: Option<Ter>,
 ) -> Ter {
     let account_field = get_field_by_symbol("sfAccount");
 
@@ -3991,6 +4142,9 @@ fn apply_submit_transactor_shell_impl<V: ledger::ApplyView + ?Sized>(
         }
         let mut result = if is_tec_claim(fee_payment_result) {
             fee_payment_result
+        } else if let Some(claim) = forced_fee_claim {
+            // rippled resetToFeeClaim: doApply's effects are already gone.
+            claim
         } else if is_tec_claim(preclaim_result) {
             preclaim_result
         } else if is_tec_claim(offer_preclaim) {
@@ -4024,7 +4178,7 @@ fn apply_submit_transactor_shell_impl<V: ledger::ApplyView + ?Sized>(
             .chain(inner.items().keys().copied())
             .collect::<BTreeSet<_>>()
             .len();
-        if exceeds_oversize_metadata_cap(transaction_item_count) {
+        if forced_fee_claim.is_none() && exceeds_oversize_metadata_cap(transaction_item_count) {
             result = Ter::TEC_OVERSIZE;
         }
 
@@ -4054,7 +4208,25 @@ fn apply_submit_transactor_shell_impl<V: ledger::ApplyView + ?Sized>(
         let do_nf_token_offers = !fail_hard_tec && result == Ter::TEC_EXPIRED;
         let do_credentials = !fail_hard_tec && result == Ter::TEC_EXPIRED;
 
-        if result == Ter::TEC_INVARIANT_FAILED {
+        if let Some(claim) = forced_fee_claim.filter(|_| !is_tec_claim(fee_payment_result)) {
+            // rippled dd67307e55 resetToFeeClaim: a plain reset (no
+            // persistent cleanup), then the invariants against the fee
+            // claim. Any change to the claimed result excludes the
+            // transaction: tefINVARIANT_FAILED.
+            drop(inner);
+            let checked = crate::state::invariants::check_invariants_for_tx_with_expected_xrp_delta(
+                view,
+                tx,
+                claim,
+                fee_amt,
+                Some(-fee_amt.drops()),
+            );
+            result = if checked == claim {
+                claim
+            } else {
+                Ter::TEF_INVARIANT_FAILED
+            };
+        } else if result == Ter::TEC_INVARIANT_FAILED {
             // `inner` is the doApply portion of this transaction context. Its
             // drop is equivalent to Transactor::reset's discard because the
             // outer FlowSandbox contains only the already-replayed fee and
@@ -4418,6 +4590,7 @@ fn apply_submit_batch_followup<V: ledger::ApplyView + ?Sized>(
                     preclaim,
                     &mut invariant_fee_reset,
                     node_network_id,
+                    None,
                 );
                 let delivered_amount = delivered_amount_capture
                     .and_then(crate::state::payment::DeliveredAmountCapture::finish)
@@ -4438,10 +4611,84 @@ fn apply_submit_batch_followup<V: ledger::ApplyView + ?Sized>(
         } else {
             (preclaim, None)
         };
-        let (result, delivered_amount) = result;
+        let (mut result, delivered_amount) = result;
         let inner_applied = is_tes_success(result) || is_tec_claim(result);
 
-        if inner_applied {
+        if inner_applied && destination == BatchApplyDestination::Closed {
+            let inner_tx_id = inner_tx.get_transaction_id();
+            let inner_ledger_seq = per_tx_batch_view.seq();
+            // rippled dd67307e55: each inner transaction runs its own
+            // Transactor::operator(), so its metadata is bounded too. The
+            // TransactionIndex is assigned when the inner is staged; its
+            // value does not change the serialized size.
+            let committed = match per_tx_batch_view.apply_with_tx_meta_bounded(
+                inner_tx_id,
+                inner_ledger_seq,
+                delivered_amount,
+                Some(parent_batch_id),
+                &rules,
+                result,
+                0,
+            ) {
+                Ok(ledger::BoundedTxMetaApply::Applied { meta, .. }) => Ok(Some(meta)),
+                Ok(ledger::BoundedTxMetaApply::TooLarge(parent)) => {
+                    let mut retry = ledger::FlowSandbox::new_with_flags(parent, inner_flags);
+                    let claim = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let mut invariant_fee_reset = false;
+                        apply_submit_transactor_shell_impl(
+                            &mut retry,
+                            &inner_tx,
+                            inner_tx.get_txn_type(),
+                            inner_flags,
+                            Ter::TES_SUCCESS,
+                            &mut invariant_fee_reset,
+                            node_network_id,
+                            Some(Ter::TEC_OVERSIZE),
+                        )
+                    }))
+                    .unwrap_or(Ter::TEF_EXCEPTION);
+                    if claim != Ter::TEC_OVERSIZE {
+                        result = claim;
+                        Ok(None)
+                    } else {
+                        result = claim;
+                        match retry.apply_with_tx_meta_bounded(
+                            inner_tx_id,
+                            inner_ledger_seq,
+                            None,
+                            Some(parent_batch_id),
+                            &rules,
+                            claim,
+                            0,
+                        ) {
+                            Ok(ledger::BoundedTxMetaApply::Applied { meta, .. }) => Ok(Some(meta)),
+                            Ok(ledger::BoundedTxMetaApply::TooLarge(_)) => {
+                                result = Ter::TEF_TOO_BIG;
+                                Ok(None)
+                            }
+                            Err(error) => Err(error),
+                        }
+                    }
+                }
+                Err(error) => Err(error),
+            };
+            match committed {
+                Ok(Some(metadata)) => {
+                    applied_inner_transactions.push(AppliedBatchInnerTransaction {
+                        transaction: inner_tx,
+                        result,
+                        metadata,
+                    });
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    return BatchFollowupOutcome {
+                        result: Ter::TEF_INTERNAL,
+                        applied_inner_transactions: Vec::new(),
+                    };
+                }
+            }
+        } else if inner_applied {
             let inner_tx_id = inner_tx.get_transaction_id();
             let inner_ledger_seq = per_tx_batch_view.seq();
             let metadata = if destination.builds_metadata() {
@@ -4468,23 +4715,10 @@ fn apply_submit_batch_followup<V: ledger::ApplyView + ?Sized>(
                     };
                 }
             };
-            let committed = if destination == BatchApplyDestination::Closed {
-                per_tx_batch_view.apply_with_tx_meta(
-                    inner_tx_id,
-                    inner_ledger_seq,
-                    delivered_amount,
-                    Some(parent_batch_id),
-                    &rules,
-                )
-            } else {
-                // Open/DryRun Batch uses a fresh per-transaction open view.
-                // PaymentSandbox::apply(RawView&) commits only ledger state;
-                // deferred payment-tab adjustments must not leak into tx2.
-                per_tx_batch_view
-                    .apply_state_only()
-                    .map(|()| metadata.clone())
-            };
-            if committed.is_err() {
+            // Open/DryRun Batch uses a fresh per-transaction open view.
+            // PaymentSandbox::apply(RawView&) commits only ledger state;
+            // deferred payment-tab adjustments must not leak into tx2.
+            if per_tx_batch_view.apply_state_only().is_err() {
                 return BatchFollowupOutcome {
                     result: Ter::TEF_INTERNAL,
                     applied_inner_transactions: Vec::new(),
@@ -4556,6 +4790,61 @@ fn stage_accepted_batch_inner_transactions(
             delta_meta_nodes,
         });
     }
+}
+
+/// rippled `TxQ::FeeMetrics::update`: the closed ledger's transaction
+/// count, and the fee level paid by each transaction whose base fee can be
+/// calculated (`getFeeLevelPaid`). A transaction whose base fee calculation
+/// fails is counted but left out of the median sample.
+pub(crate) fn closed_ledger_fee_sample_from_entries<V: ReadView>(
+    ledger: &V,
+    entries: Vec<ledger::LedgerTxRead>,
+) -> (usize, Vec<u64>) {
+    let fee_field = get_field_by_symbol("sfFee");
+    let count = entries.len();
+    let mut levels = Vec::with_capacity(count);
+    // rippled e6d4aaa14a: each applied inner transaction is sampled at
+    // its parent Batch's fee level. Ledger order is by ID, so inners are
+    // resolved after the loop.
+    let mut batch_fee_levels = std::collections::HashMap::new();
+    let mut parent_batches = std::collections::BTreeMap::<Uint256, usize>::new();
+    for (tx, meta) in entries {
+        if tx.is_flag(tfInnerBatchTxn) {
+            if let Some(parent) = meta.get_parent_batch_id() {
+                *parent_batches.entry(parent).or_default() += 1;
+            }
+            continue;
+        }
+        let Ok(calculated_base_fee) = calculate_sttx_base_fee(ledger, &tx) else {
+            continue;
+        };
+        let fee_paid_drops = if tx.is_field_present(fee_field) {
+            tx.get_field_amount(fee_field).xrp().drops()
+        } else {
+            0
+        };
+        let level = evaluate_fee_level_paid(QueueFeeLevelPaidInputs {
+            calculated_base_fee_drops: fee_drops_as_i64(calculated_base_fee),
+            fee_paid_drops,
+            default_base_fee_drops: fee_drops_as_i64(calculate_default_sttx_base_fee(ledger, &tx)),
+        });
+        levels.push(level);
+        if tx.get_txn_type() == TxType::BATCH {
+            batch_fee_levels.insert(tx.get_transaction_id(), level);
+        }
+    }
+    for (parent, inner_count) in parent_batches {
+        if let Some(level) = batch_fee_levels.get(&parent) {
+            levels.extend(std::iter::repeat_n(*level, inner_count));
+        } else {
+            tracing::error!(
+                target: "txq",
+                parent_batch = %parent,
+                "fee metrics: outer batch of an inner transaction not found"
+            );
+        }
+    }
+    (count, levels)
 }
 
 fn canonical_sttx_consequences(sttx: &STTx) -> TxConsequences {
@@ -5687,30 +5976,10 @@ impl ApplicationRoot {
     /// be calculated (`getFeeLevelPaid`). A transaction whose base fee
     /// calculation fails is counted but left out of the median sample.
     fn closed_ledger_fee_sample(&self, ledger: &Ledger) -> (usize, Vec<u64>) {
-        let fee_field = get_field_by_symbol("sfFee");
         let Ok(entries) = ledger.tx_snapshot() else {
             return (0, Vec::new());
         };
-        let count = entries.len();
-        let levels = entries
-            .into_iter()
-            .filter_map(|(tx, _meta)| {
-                let calculated_base_fee = calculate_sttx_base_fee(ledger, &tx).ok()?;
-                let fee_paid_drops = if tx.is_field_present(fee_field) {
-                    tx.get_field_amount(fee_field).xrp().drops()
-                } else {
-                    0
-                };
-                Some(evaluate_fee_level_paid(QueueFeeLevelPaidInputs {
-                    calculated_base_fee_drops: fee_drops_as_i64(calculated_base_fee),
-                    fee_paid_drops,
-                    default_base_fee_drops: fee_drops_as_i64(calculate_default_sttx_base_fee(
-                        ledger, &tx,
-                    )),
-                }))
-            })
-            .collect();
-        (count, levels)
+        closed_ledger_fee_sample_from_entries(ledger, entries)
     }
 
     pub(crate) fn process_closed_ledger_txq(
@@ -5823,7 +6092,7 @@ impl ApplicationRoot {
             },
             Some(|view: &mut AppOpenLedgerView| {
                 let snapshot = AppOpenLedgerTxQAcceptView {
-                    open_ledger_tx_count: view.tx_ids().len(),
+                    open_ledger_tx_count: view.open_tx_count(),
                     parent_hash: view.parent_hash,
                 };
                 let mut runtime = AppOpenLedgerTxQAcceptRuntime {
@@ -5946,6 +6215,7 @@ impl ApplicationRoot {
             record_applied_open_transactions(
                 open_ledger,
                 tx,
+                outcome.result,
                 &outcome.applied_batch_inner_transactions,
             );
         }
@@ -6132,7 +6402,7 @@ impl ApplicationRoot {
             },
             Some(|view: &mut AppOpenLedgerView| {
                 let snapshot = AppOpenLedgerTxQAcceptView {
-                    open_ledger_tx_count: view.tx_ids().len(),
+                    open_ledger_tx_count: view.open_tx_count(),
                     parent_hash: view.parent_hash,
                 };
                 let mut runtime = AppOpenLedgerTxQAcceptRuntime {
@@ -11042,64 +11312,61 @@ impl ApplicationRoot {
 
             let mut attempt_view =
                 ledger::FlowSandbox::new_with_flags(&mut state_view, ApplyFlags::NONE);
-            let SubmitApplyOutcome {
-                result,
-                applied,
-                delivered_amount,
-                prebuilt_outer_metadata,
-                applied_batch_inner_transactions,
-            } = apply_submit_transactor_shell_with_flags_batch_outcome_and_preclaim_and_network_id(
-                &mut attempt_view,
-                st_tx,
-                txn_type,
-                ApplyFlags::NONE,
-                preclaim,
-                self.registry.network_id_service.get_network_id(),
-            );
-            if applied {
+            let mut outcome =
+                apply_submit_transactor_shell_with_flags_batch_outcome_and_preclaim_and_network_id(
+                    &mut attempt_view,
+                    st_tx,
+                    txn_type,
+                    ApplyFlags::NONE,
+                    preclaim,
+                    self.registry.network_id_service.get_network_id(),
+                );
+            if outcome.applied {
                 // Keep replay's metadata boundary identical to consensus:
-                // build from this transaction's FlowSandbox before its delta
-                // is consumed into the ledger accumulator.
-                let mut meta = if let Some(metadata) = prebuilt_outer_metadata {
-                    attempt_view.apply().map_err(|error| {
-                        format!(
-                            "standalone accepted Batch {} state commit failed: {error:?}",
-                            st_tx.get_transaction_id()
-                        )
-                    })?;
-                    metadata
-                } else {
-                    attempt_view
-                        .apply_with_tx_meta(
-                            st_tx.get_transaction_id(),
-                            closed_seq,
-                            delivered_amount,
-                            None,
-                            &rules,
-                        )
-                        .map_err(|error| {
-                            format!(
-                                "standalone accepted transaction {} metadata failed: {error:?}",
-                                st_tx.get_transaction_id()
-                            )
-                        })?
+                // build, serialize and bound the metadata from this
+                // transaction's FlowSandbox before its delta is consumed into
+                // the ledger accumulator (rippled dd67307e55).
+                let committed = commit_closed_transaction_metadata(
+                    attempt_view,
+                    &mut outcome,
+                    st_tx,
+                    txn_type,
+                    ApplyFlags::NONE,
+                    self.registry.network_id_service.get_network_id(),
+                    closed_seq,
+                    accepted_entries.len() as u32,
+                    &rules,
+                )
+                .map_err(|error| {
+                    format!(
+                        "standalone accepted transaction {} metadata failed: {error:?}",
+                        st_tx.get_transaction_id()
+                    )
+                })?;
+                let Some(committed) = committed else {
+                    tracing::debug!(
+                        target: "ledger",
+                        closed_seq,
+                        tx_id = %st_tx.get_transaction_id(),
+                        result = ?outcome.result,
+                        "standalone replay dropped transaction whose metadata is too large"
+                    );
+                    continue;
                 };
-                let delta_meta_nodes =
-                    delta_json.then(|| meta.get_nodes().json(protocol::JsonOptions::NONE));
-                let mut serializer = protocol::Serializer::default();
-                meta.add_raw(&mut serializer, result, accepted_entries.len() as u32);
+                let delta_meta_nodes = delta_json
+                    .then(|| committed.meta.get_nodes().json(protocol::JsonOptions::NONE));
 
                 accepted_entries.push(StandaloneAcceptedTx {
                     transaction_id: st_tx.get_transaction_id(),
                     txn: Arc::new(protocol::Serializer::from_bytes(
                         st_tx.get_serializer().data(),
                     )),
-                    metadata: Arc::new(serializer),
+                    metadata: Arc::new(committed.serialized),
                     delta_meta_nodes,
                 });
                 stage_accepted_batch_inner_transactions(
                     &mut accepted_entries,
-                    applied_batch_inner_transactions,
+                    outcome.applied_batch_inner_transactions,
                     closed_seq,
                     delta_json,
                 );
@@ -11575,13 +11842,7 @@ impl ApplicationRoot {
                 ) = if preclaim_admitted {
                     let mut attempt_view =
                         ledger::FlowSandbox::new_with_flags(&mut *view, retry_flags);
-                    let SubmitApplyOutcome {
-                        result,
-                        applied,
-                        delivered_amount,
-                        prebuilt_outer_metadata,
-                        applied_batch_inner_transactions,
-                    } = apply_submit_transactor_shell_with_flags_batch_outcome_and_preclaim_and_network_id(
+                    let mut outcome = apply_submit_transactor_shell_with_flags_batch_outcome_and_preclaim_and_network_id(
                         &mut attempt_view,
                         &sttx,
                         txn_type,
@@ -11589,48 +11850,44 @@ impl ApplicationRoot {
                         preclaim.expect("preclaim-admitted transaction has a preclaim result"),
                         self.registry.network_id_service.get_network_id(),
                     );
-                    let replayed_threaded_entry = applied
+                    let replayed_threaded_entry = outcome
+                        .applied
                         .then(|| {
                             attempt_view.replayed_threaded_entry(transaction_id, closed_seq, &rules)
                         })
                         .flatten();
-                    let transaction_meta = if replayed_threaded_entry.is_none() && applied {
+                    let transaction_meta = if replayed_threaded_entry.is_none() && outcome.applied {
                         // rippled's ApplyStateTable::apply builds TxMeta from
-                        // this transaction's state-table delta before it
-                        // serializes rawTxInsert and commits the delta. Do
-                        // not rebuild an empty TxMeta after this consuming
-                        // FlowSandbox commit.
-                        let meta = if let Some(metadata) = prebuilt_outer_metadata {
-                            // The Batch outer and each applied inner already
-                            // crossed their own ApplyStateTable threading
-                            // boundary. Only consume the aggregate sandbox;
-                            // threading it with the outer ID here would erase
-                            // the canonical inner transaction chain.
-                            attempt_view.apply().map_err(|error| {
-                                crate::bootstrap::build_ledger::BuildLedgerError::View(format!(
-                                    "failed to commit accepted Batch {transaction_id}: {error:?}"
-                                ))
-                            })?;
-                            metadata
-                        } else {
-                            attempt_view
-                                .apply_with_tx_meta(
-                                    transaction_id,
-                                    closed_seq,
-                                    delivered_amount,
-                                    None,
-                                    &rules,
-                                )
-                                .map_err(|error| {
-                                    crate::bootstrap::build_ledger::BuildLedgerError::View(format!(
-                                        "failed to build accepted transaction metadata {transaction_id}: {error:?}"
-                                    ))
-                                })?
-                        };
-                        Some(meta)
+                        // this transaction's state-table delta, serializes and
+                        // bounds it (rippled dd67307e55), and only then
+                        // commits the delta. The Batch outer and each applied
+                        // inner already crossed their own threading boundary
+                        // inside the shell.
+                        commit_closed_transaction_metadata(
+                            attempt_view,
+                            &mut outcome,
+                            &sttx,
+                            txn_type,
+                            retry_flags,
+                            self.registry.network_id_service.get_network_id(),
+                            closed_seq,
+                            accepted_entries.len() as u32,
+                            &rules,
+                        )
+                        .map_err(|error| {
+                            crate::bootstrap::build_ledger::BuildLedgerError::View(format!(
+                                "failed to build accepted transaction metadata {transaction_id}: {error:?}"
+                            ))
+                        })?
                     } else {
                         None
                     };
+                    let SubmitApplyOutcome {
+                        result,
+                        applied,
+                        applied_batch_inner_transactions,
+                        ..
+                    } = outcome;
                     (
                         result,
                         applied,
@@ -11758,13 +12015,13 @@ impl ApplicationRoot {
                     CandidateDiagnosticDecision::Accepted,
                     Some(index as u32),
                 ));
-                let mut meta = transaction_meta.expect(
+                let committed = transaction_meta.expect(
                     "accepted consensus transaction must retain its pre-commit state delta",
                 );
-                let delta_meta_nodes =
-                    delta_json.then(|| meta.get_nodes().json(protocol::JsonOptions::NONE));
-                let mut serializer = protocol::Serializer::default();
-                meta.add_raw(&mut serializer, result, index as u32);
+                debug_assert_eq!(index, accepted_entries.len());
+                let delta_meta_nodes = delta_json
+                    .then(|| committed.meta.get_nodes().json(protocol::JsonOptions::NONE));
+                let serializer = committed.serialized;
 
                 accepted_entries.push(StandaloneAcceptedTx {
                     transaction_id,

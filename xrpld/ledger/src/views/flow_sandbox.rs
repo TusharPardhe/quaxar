@@ -54,6 +54,20 @@ enum DeferredCreditEvent {
 
 /// A child view that captures writes locally and can be applied or discarded.
 /// Matches reference flow() internal sandbox: only applied on tesSUCCESS via finishFlow.
+/// Outcome of [`FlowSandbox::apply_with_tx_meta_bounded`] (rippled
+/// `ApplyOutcome`).
+pub enum BoundedTxMetaApply<'a, V: ApplyView + ?Sized> {
+    /// The state was written. `serialized` is the metadata serialized with
+    /// the result and index the caller passed.
+    Applied {
+        meta: protocol::TxMeta,
+        serialized: protocol::Serializer,
+    },
+    /// Nothing was written because the serialized metadata is larger than a
+    /// transaction entry can hold (`metaDataTooLarge`).
+    TooLarge(&'a mut V),
+}
+
 pub struct FlowSandbox<'a, V: ApplyView + ?Sized> {
     parent: &'a mut V,
     items: BTreeMap<Uint256, Entry>,
@@ -62,6 +76,9 @@ pub struct FlowSandbox<'a, V: ApplyView + ?Sized> {
     deferred_credits: super::payment_sandbox::DeferredCredits,
     deferred_credit_events: Vec<DeferredCreditEvent>,
     deferred_owner_count_events: Vec<(AccountID, crate::OwnerCounts, crate::OwnerCounts)>,
+    /// rippled 7b22c26670 `erasedRuns_`: this sandbox plays the per-transaction
+    /// ApplyStateTable.
+    erased_runs: super::erased_runs::ErasedRuns,
 }
 
 impl<'a, V: ApplyView + ?Sized> FlowSandbox<'a, V> {
@@ -74,6 +91,7 @@ impl<'a, V: ApplyView + ?Sized> FlowSandbox<'a, V> {
             deferred_credits: super::payment_sandbox::DeferredCredits::default(),
             deferred_credit_events: Vec::new(),
             deferred_owner_count_events: Vec::new(),
+            erased_runs: Default::default(),
         }
     }
 
@@ -89,6 +107,7 @@ impl<'a, V: ApplyView + ?Sized> FlowSandbox<'a, V> {
             deferred_credits: super::payment_sandbox::DeferredCredits::default(),
             deferred_credit_events: Vec::new(),
             deferred_owner_count_events: Vec::new(),
+            erased_runs: Default::default(),
         }
     }
 
@@ -425,6 +444,47 @@ impl<'a, V: ApplyView + ?Sized> FlowSandbox<'a, V> {
         self.apply_tx_meta_plan(plan)
     }
 
+    /// rippled dd67307e55 `ApplyStateTable::apply(OpenView&, ...)`: build the
+    /// metadata, serialize it with `result` and `tx_index`, and write nothing
+    /// when the serialized form is longer than a transaction entry can hold
+    /// (`Serializer::kMaxValueOfLengthFor3ByteHeader`). In that case the
+    /// sandbox is discarded, not even the owner threads built for the
+    /// metadata reach the parent, and the parent is handed back so the caller
+    /// can apply a fee claim instead.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_with_tx_meta_bounded(
+        self,
+        tx_id: Uint256,
+        ledger_seq: u32,
+        delivered_amount: Option<protocol::STAmount>,
+        parent_batch_id: Option<Uint256>,
+        rules: &Rules,
+        result: protocol::Ter,
+        tx_index: u32,
+    ) -> Result<BoundedTxMetaApply<'a, V>, ViewError> {
+        let mut plan = self.build_tx_meta_plan(tx_id, ledger_seq, delivered_amount, rules)?;
+        plan.meta.set_parent_batch_id(parent_batch_id);
+        let mut serialized = protocol::Serializer::default();
+        plan.meta.add_raw(&mut serialized, result, tx_index);
+        if serialized.data().len() > protocol::Serializer::MAX_VALUE_OF_LENGTH_FOR_3_BYTE_HEADER {
+            tracing::debug!(
+                target: "ledger",
+                tx = %tx_id,
+                bytes = serialized.data().len(),
+                "transaction metadata is too large to record"
+            );
+            return Ok(BoundedTxMetaApply::TooLarge(self.parent));
+        }
+        let meta = self.apply_tx_meta_plan(plan)?;
+        Ok(BoundedTxMetaApply::Applied { meta, serialized })
+    }
+
+    /// rippled `ApplyContext::discard`: drop every uncommitted change and
+    /// return the parent view untouched.
+    pub fn discard(self) -> &'a mut V {
+        self.parent
+    }
+
     fn apply_tx_meta_plan(mut self, plan: TxMetaPlan) -> Result<protocol::TxMeta, ViewError> {
         self.validate_parent_commit("FlowSandbox::apply_with_tx_thread")?;
         // `TapDryRun` must not burn the immutable ledger's XRP total.
@@ -733,17 +793,18 @@ impl<'a, V: ApplyView + ?Sized> ReadView for FlowSandbox<'a, V> {
     }
 
     fn succ(&self, key: Uint256, last: Option<Uint256>) -> Result<Option<Uint256>, ViewError> {
-        let mut next = Some(key);
-        loop {
-            next = self.parent.succ(next.unwrap(), last)?;
-            let Some(n) = next else { break };
-            if let Some(entry) = self.items.get(&n)
-                && entry.action == Action::Erase
-            {
-                continue;
-            }
-            break;
-        }
+        // Skip parent keys erased here, using memoized runs of them (rippled
+        // 7b22c26670).
+        let mut next = self.erased_runs.skip_erased_base(
+            key,
+            last,
+            |current, last| self.parent.succ(current, last),
+            |candidate| {
+                self.items
+                    .get(candidate)
+                    .is_some_and(|entry| entry.action == Action::Erase)
+            },
+        )?;
         for (item_key, entry) in self
             .items
             .range((std::ops::Bound::Excluded(key), std::ops::Bound::Unbounded))
@@ -857,6 +918,8 @@ impl<'a, V: ApplyView + ?Sized> RawView for FlowSandbox<'a, V> {
             .get(&key)
             .is_some_and(|existing| existing.action == Action::Erase)
         {
+            // Bringing an erased key back invalidates the memo.
+            self.erased_runs.clear();
             Action::Modify
         } else {
             Action::Insert
@@ -866,6 +929,13 @@ impl<'a, V: ApplyView + ?Sized> RawView for FlowSandbox<'a, V> {
     }
     fn raw_replace(&mut self, sle: Arc<STLedgerEntry>) -> Result<(), ViewError> {
         let key = *sle.key();
+        if self
+            .items
+            .get(&key)
+            .is_some_and(|existing| existing.action == Action::Erase)
+        {
+            self.erased_runs.clear();
+        }
         if let Some(existing) = self.items.get(&key)
             && existing.action == Action::Insert
         {
@@ -1006,6 +1076,144 @@ mod tests {
             protocol::IOUAmount::from_parts(mantissa, exponent).expect("valid amount"),
             protocol::Issue::new(protocol::currency_from_string("USD"), issuer),
         )
+    }
+
+    /// rippled 7b22c26670 SuccMemo_test: succ over a run of erased parent
+    /// keys returns the same key with the memo, and re-inserting an erased
+    /// key is seen (the memo is cleared; debug builds also self-check every
+    /// memo jump against the plain walk).
+    #[test]
+    fn succ_skips_erased_runs_and_sees_reinserted_keys() {
+        let mut parent = Sandbox::new(
+            Arc::new(Ledger::new(LedgerHeader::default(), false)),
+            ApplyFlags::NONE,
+        );
+        let entry = |index: u64| {
+            Arc::new(STLedgerEntry::from_type_and_key(
+                LedgerEntryType::DID,
+                Uint256::from_u64(index),
+            ))
+        };
+        let mut base = FlowSandbox::new(&mut parent);
+        for index in 1..=10 {
+            base.insert(entry(index)).expect("insert");
+        }
+        let mut view = FlowSandbox::new(&mut base);
+        for index in 1..=9 {
+            view.erase(entry(index)).expect("erase");
+        }
+        for _ in 0..3 {
+            assert_eq!(
+                view.succ(Uint256::zero(), None).expect("succ"),
+                Some(Uint256::from_u64(10))
+            );
+        }
+        assert_eq!(
+            view.succ(Uint256::zero(), Some(Uint256::from_u64(10)))
+                .expect("succ"),
+            None
+        );
+        view.insert(entry(5)).expect("re-insert");
+        assert_eq!(
+            view.succ(Uint256::zero(), None).expect("succ"),
+            Some(Uint256::from_u64(5))
+        );
+        assert_eq!(
+            view.succ(Uint256::from_u64(5), None).expect("succ"),
+            Some(Uint256::from_u64(10))
+        );
+    }
+
+    /// rippled dd67307e55: metadata longer than the VL encoder limit is
+    /// reported as too large and nothing reaches the parent; at or under the
+    /// limit the delta is committed and the serialized metadata returned.
+    #[test]
+    fn bounded_metadata_apply_writes_nothing_when_metadata_is_too_large() {
+        let mut parent = Sandbox::new(
+            Arc::new(Ledger::new(LedgerHeader::default(), false)),
+            ApplyFlags::NONE,
+        );
+        let rules = parent.rules();
+        let uri = get_field_by_symbol("sfURI");
+        let did = |index: u64| {
+            let mut sle = STLedgerEntry::from_type_and_key(
+                LedgerEntryType::DID,
+                Uint256::from_u64(index + 1),
+            );
+            sle.set_field_vl(uri, &[0xAB; 1000]);
+            Arc::new(sle)
+        };
+
+        // About 1 KB of metadata per created DID: 1,000 of them overflow.
+        let mut view = FlowSandbox::new(&mut parent);
+        for index in 0..1000 {
+            view.insert(did(index)).expect("insert DID");
+        }
+        let full = view
+            .to_tx_meta(Uint256::from_u64(7), 5, None, &rules)
+            .expect("metadata");
+        let mut serialized = protocol::Serializer::default();
+        full.clone()
+            .add_raw(&mut serialized, protocol::Ter::TES_SUCCESS, 0);
+        assert!(
+            serialized.data().len() > protocol::Serializer::MAX_VALUE_OF_LENGTH_FOR_3_BYTE_HEADER
+        );
+        let parent_back = match view
+            .apply_with_tx_meta_bounded(
+                Uint256::from_u64(7),
+                5,
+                None,
+                None,
+                &rules,
+                protocol::Ter::TES_SUCCESS,
+                0,
+            )
+            .expect("bounded apply")
+        {
+            BoundedTxMetaApply::TooLarge(parent) => parent,
+            BoundedTxMetaApply::Applied { .. } => panic!("oversized metadata must not apply"),
+        };
+        assert!(
+            parent_back
+                .peek(Keylet::new(LedgerEntryType::DID, Uint256::from_u64(1)))
+                .expect("peek")
+                .is_none(),
+            "nothing may be written when the metadata is too large"
+        );
+
+        // A small delta commits and returns the same bytes add_raw writes.
+        let mut view = FlowSandbox::new(&mut parent);
+        for index in 0..10 {
+            view.insert(did(index)).expect("insert DID");
+        }
+        let mut expected = view
+            .to_tx_meta(Uint256::from_u64(8), 5, None, &rules)
+            .expect("metadata");
+        let mut expected_bytes = protocol::Serializer::default();
+        expected.add_raw(&mut expected_bytes, protocol::Ter::TES_SUCCESS, 3);
+        match view
+            .apply_with_tx_meta_bounded(
+                Uint256::from_u64(8),
+                5,
+                None,
+                None,
+                &rules,
+                protocol::Ter::TES_SUCCESS,
+                3,
+            )
+            .expect("bounded apply")
+        {
+            BoundedTxMetaApply::Applied { serialized, .. } => {
+                assert_eq!(serialized.data(), expected_bytes.data());
+            }
+            BoundedTxMetaApply::TooLarge(_) => panic!("small metadata must apply"),
+        }
+        assert!(
+            parent
+                .peek(Keylet::new(LedgerEntryType::DID, Uint256::from_u64(1)))
+                .expect("peek")
+                .is_some()
+        );
     }
 
     /// rippled PaymentSandbox::balanceHookIOU sums the debits of every nested
