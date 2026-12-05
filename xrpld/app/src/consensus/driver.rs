@@ -44,42 +44,64 @@ pub fn process_validation_inline(app: &ApplicationRoot, mut queued: Box<QueuedVa
         tracing::warn!(target: "consensus", peer = ?queued.peer_id, "dropped malformed validation");
         return;
     };
+    let overlay = app.overlay_runtime().map(|overlay_rt| overlay_rt.overlay());
+    let peer = overlay
+        .as_ref()
+        .and_then(|overlay| overlay.find_peer_by_short_id(queued.peer_id));
     if !validation.is_valid() {
-        // Match rippled PeerImp::checkValidation:
-        // charge(Resource::kFeeInvalidSignature, desc)
-        if let Some(overlay_rt) = app.overlay_runtime() {
-            if let Some(peer) = overlay_rt.overlay().find_peer_by_short_id(queued.peer_id) {
-                peer.charge(
-                    (*resource::FEE_INVALID_SIGNATURE).clone(),
-                    "validation invalid signature".to_owned(),
-                );
-            }
+        // rippled 3.5.0 PeerImp::checkValidation (d58e19e42a): the signature
+        // depends only on the bytes, so copies are charged as invalid, like
+        // copies of bytes that do not parse.
+        if let Some(overlay) = overlay.as_ref() {
+            overlay.flag_validation_bad(queued.suppression);
         }
-        tracing::warn!(target: "consensus", peer = ?queued.peer_id, "dropped invalid validation signature");
+        if let Some(peer) = peer.as_ref() {
+            peer.charge(
+                (*resource::FEE_INVALID_SIGNATURE).clone(),
+                "Validation forwarded by peer is invalid".to_owned(),
+            );
+        }
+        tracing::debug!(target: "consensus", peer = ?queued.peer_id, "Validation forwarded by peer is invalid");
         return;
     }
     let report = app.receive_validation_to_network_ops_with_accept(&mut validation, "peer", app);
-    // Matches the reference's relay decision: after processing, relay the
-    // validation to other peers if the report indicates it should be relayed
-    // (trusted validations are always relayed; untrusted only when
-    // relay_untrusted_validations is configured), or if it came from a
-    // cluster peer.
-    if let Some(report) = report {
-        let relay_from_cluster = app.overlay_runtime().is_some_and(|overlay_rt| {
-            overlay_rt
-                .overlay()
-                .find_peer_by_short_id(queued.peer_id)
-                .is_some_and(|peer| peer.cluster())
-        });
-        if report.relay || relay_from_cluster {
-            if let Some(overlay_rt) = app.overlay_runtime() {
-                overlay_rt.overlay().relay_validation(
-                    queued.message.clone(),
-                    queued.suppression,
-                    *validation.get_signer_public(),
-                );
-            }
-        }
+    let Some(overlay) = overlay else {
+        return;
+    };
+    // rippled checkValidation: relay when recvValidation says to
+    // (shouldRelayValidation), or whatever it says when a cluster peer sent
+    // the validation.
+    let from_cluster = peer.as_ref().is_some_and(|peer| peer.cluster());
+    let relay = report.as_ref().is_some_and(|report| report.relay);
+    if relay || from_cluster {
+        overlay.relay_validation(
+            queued.message.clone(),
+            queued.suppression,
+            *validation.get_signer_public(),
+        );
+    }
+    // rippled 3.5.0 handleNewValidation (3d0dfea2bf): a validation from an
+    // unlisted signer that promoted its manifest out of probation, or
+    // released a throttled update, relays that manifest once to every peer.
+    if let Some(serialized) = report.and_then(|report| report.manifest_relay) {
+        relay_manifest_to_all_peers(&overlay, serialized);
+    }
+}
+
+/// Send one manifest to every active peer, as rippled's `handleNewValidation`
+/// does with `Overlay::foreach(send)` after `noteKeyUse`.
+pub fn relay_manifest_to_all_peers(overlay: &overlay::OverlayImpl, serialized: Vec<u8>) {
+    let message = overlay::Message::new(
+        overlay::ProtocolMessage::new(overlay::ProtocolPayload::Manifests(overlay::TmManifests {
+            list: vec![overlay::message::wire::TmManifest {
+                stobject: serialized,
+            }],
+            ..Default::default()
+        })),
+        None,
+    );
+    for peer in overlay.active_peers() {
+        peer.send(message.clone());
     }
 }
 

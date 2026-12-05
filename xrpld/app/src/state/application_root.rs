@@ -5256,7 +5256,7 @@ impl LedgerAcceptor for ConsensusLedgerAcceptor {
         // this node's own validated branch against what its peers report.
         let mut owned = (*validation).clone();
         let serialized = owned.get_serialized();
-        let suppression = protocol::sha512_half(&serialized);
+        let suppression = protocol::validation_unique_id(&serialized);
         if let Some(overlay_rt) = self.root.overlay_runtime() {
             overlay_rt.overlay().suppress_validation(suppression);
         }
@@ -7384,7 +7384,7 @@ impl ApplicationRoot {
             const MAX_MANIFEST_BYTES: usize = 358;
             let mut trusted = Vec::new();
             let mut untrusted = Vec::new();
-            for serialized in manifests.serialized_manifests() {
+            for serialized in manifests.relayable_serialized_manifests() {
                 if serialized.len() > MAX_MANIFEST_BYTES {
                     continue;
                 }
@@ -8528,6 +8528,10 @@ impl ApplicationRoot {
         // Expiry and rotation can change UNL blocking without changing the
         // trusted key set, so synchronize before this early return.
         self.set_unl_blocked(self.validators.unl_blocked());
+        // rippled 3.5.0 fbbad31e7e: broadcast each rotated pending list after
+        // the ValidatorList lock is released, since the broadcast takes the
+        // overlay's lock to enumerate peers.
+        self.broadcast_rotated_validator_lists(&trust_changes.rotated);
         if trust_changes.added.is_empty() && trust_changes.removed.is_empty() {
             return Ok(());
         }
@@ -8627,6 +8631,28 @@ impl ApplicationRoot {
             .add_suppression_peer(hash, peer_id)
     }
 
+    /// rippled `broadcastBlobs` for lists `update_trusted` rotated in to
+    /// current. quaxar's list relay sends the current list to every peer
+    /// that negotiated validator-list propagation, as it does after a site
+    /// or peer list is applied.
+    fn broadcast_rotated_validator_lists(
+        &self,
+        rotated: &[crate::validator::validator_list::RotatedPublisherList],
+    ) {
+        for list in rotated {
+            let Some(hash) = list.hash else {
+                continue;
+            };
+            let stats = PublisherListStats::with_publisher(
+                ListDisposition::Accepted,
+                list.publisher_key,
+                crate::validator::validator_list::PublisherStatus::Available,
+                list.sequence,
+            );
+            self.broadcast_v1_validator_list(&stats, hash);
+        }
+    }
+
     fn broadcast_v1_validator_list(&self, result: &PublisherListStats, hash: Uint256) {
         use overlay::{Overlay, ProtocolFeature};
 
@@ -8694,7 +8720,9 @@ impl ApplicationRoot {
         self.registry.publisher_manifest_cache.save_to_wallet(
             self.registry.wallet_db.as_ref(),
             "PublisherManifests",
-            |public_key| self.validators.trusted_publisher(*public_key),
+            // rippled 3.5.0 2628ee6a76: keyed on isConfiguredPublisher, not
+            // trustedPublisher, so a revoked publisher's revocation is kept.
+            |public_key| self.validators.is_configured_publisher(*public_key),
         )
     }
 

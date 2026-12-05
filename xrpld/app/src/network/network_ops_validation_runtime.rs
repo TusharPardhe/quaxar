@@ -50,6 +50,10 @@ pub struct AppNetworkOpsValidationReceiveReport {
     pub trusted: bool,
     pub full: bool,
     pub current: bool,
+    /// The signer's manifest, when this validation promoted it out of
+    /// probation or released a throttled update. The caller relays it once
+    /// (rippled 3.5.0 `handleNewValidation` -> `noteKeyUse`, 3d0dfea2bf).
+    pub manifest_relay: Option<Vec<u8>>,
 }
 
 pub struct AppNetworkOpsValidationRuntime {
@@ -265,24 +269,32 @@ impl AppNetworkOpsValidationRuntime {
         // and published, but bypass a nested checkAccept.
         let bypass_accept = !self.insert_pending_validation(ledger_hash);
 
-        let (current, check_accept_args) = {
+        let (status, check_accept_args) = {
             let mut validations = self
                 .validations
                 .validations()
                 .lock()
                 .expect("shared app validations mutex must not be poisoned");
-            let (status, check_accept_args) = handle_new_validation_with_store(
+            handle_new_validation_with_store(
                 self.validators.as_ref(),
                 &mut validations,
                 validation,
                 bypass_accept,
                 Some(self.validations.persistence().as_ref()),
                 Some(self.journal.as_ref()),
-            );
-            (
-                status == consensus::ValidationStatus::Current,
-                check_accept_args,
             )
+        };
+        let current = status == Some(consensus::ValidationStatus::Current);
+
+        // An unlisted signer with a verified signature: record liveness in
+        // the manifest cache, outside the validations lock. If this promotes
+        // the key's manifest out of probation or releases a throttled
+        // update, the caller relays it once so peers learn the key.
+        let manifest_relay = if status.is_none() {
+            self.validators
+                .note_key_use(*validation.get_signer_public())
+        } else {
+            None
         };
 
         // Matches the reference: `checkAccept` runs AFTER `validations.add()`
@@ -298,7 +310,16 @@ impl AppNetworkOpsValidationRuntime {
         if !bypass_accept {
             self.remove_pending_validation(&ledger_hash);
         }
-        let relay = self.relay_untrusted_validations() || validation.is_trusted();
+        let relay = should_relay_validation(
+            validation.is_trusted(),
+            self.relay_untrusted_validations_policy(),
+            status,
+            || {
+                self.validators
+                    .get_listed_key(*validation.get_signer_public())
+                    .is_some()
+            },
+        );
 
         AppNetworkOpsValidationReceiveReport {
             ledger_hash,
@@ -309,7 +330,36 @@ impl AppNetworkOpsValidationRuntime {
             trusted: validation.is_trusted(),
             full: validation.is_full(),
             current,
+            manifest_relay,
         }
+    }
+}
+
+/// rippled 3.5.0 `NetworkOPsImp::shouldRelayValidation` (2540c3e65a,
+/// 19000f18d4). A trusted validation is always relayed. Under
+/// `[relay_validations] all`, an untrusted one is relayed when it was stored
+/// as current, when it is `Conflicting` or `Multiple` and its signer is
+/// listed, or when its signer is on no list so it was not stored (`status`
+/// is `None`). `PeerImp::checkValidation` relays a validation from a cluster
+/// peer whatever this returns.
+pub fn should_relay_validation(
+    trusted: bool,
+    policy: RelayUntrustedPolicy,
+    status: Option<consensus::ValidationStatus>,
+    listed: impl FnOnce() -> bool,
+) -> bool {
+    if trusted {
+        return true;
+    }
+    if policy != RelayUntrustedPolicy::All {
+        return false;
+    }
+    match status {
+        None | Some(consensus::ValidationStatus::Current) => true,
+        Some(consensus::ValidationStatus::Conflicting | consensus::ValidationStatus::Multiple) => {
+            listed()
+        }
+        Some(_) => false,
     }
 }
 
@@ -467,4 +517,72 @@ pub fn validation_received_json(
     }
 
     JsonValue::Object(object)
+}
+
+#[cfg(test)]
+mod should_relay_tests {
+    use super::should_relay_validation;
+    use crate::state::app_registry::RelayUntrustedPolicy;
+    use consensus::ValidationStatus;
+
+    // rippled 3.5.0 NetworkOPsImp::shouldRelayValidation (2540c3e65a,
+    // 19000f18d4).
+    #[test]
+    fn relay_decisions_match_rippled() {
+        let listed = || true;
+        let unlisted = || false;
+        // Trusted: always.
+        for policy in [
+            RelayUntrustedPolicy::All,
+            RelayUntrustedPolicy::Trusted,
+            RelayUntrustedPolicy::DropUntrusted,
+        ] {
+            assert!(should_relay_validation(
+                true,
+                policy,
+                Some(ValidationStatus::Stale),
+                unlisted
+            ));
+        }
+        // Untrusted under "trusted" or "drop_untrusted": never.
+        for status in [None, Some(ValidationStatus::Current)] {
+            assert!(!should_relay_validation(
+                false,
+                RelayUntrustedPolicy::Trusted,
+                status,
+                listed
+            ));
+            assert!(!should_relay_validation(
+                false,
+                RelayUntrustedPolicy::DropUntrusted,
+                status,
+                listed
+            ));
+        }
+        let all = RelayUntrustedPolicy::All;
+        // Signer on no list, so not stored: relayed.
+        assert!(should_relay_validation(false, all, None, unlisted));
+        assert!(should_relay_validation(
+            false,
+            all,
+            Some(ValidationStatus::Current),
+            unlisted
+        ));
+        for status in [ValidationStatus::Conflicting, ValidationStatus::Multiple] {
+            assert!(should_relay_validation(false, all, Some(status), listed));
+            assert!(!should_relay_validation(false, all, Some(status), unlisted));
+        }
+        assert!(!should_relay_validation(
+            false,
+            all,
+            Some(ValidationStatus::Stale),
+            listed
+        ));
+        assert!(!should_relay_validation(
+            false,
+            all,
+            Some(ValidationStatus::BadSeq),
+            listed
+        ));
+    }
 }

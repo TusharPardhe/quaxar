@@ -99,7 +99,7 @@ fn amendment_table_voting_emits_got_lost_and_enable_actions() {
     );
     let trusted = derive_public_key(KeyType::Secp256k1, &SecretKey::from_bytes([1; 32]))
         .expect("trusted key");
-    table.set_trusted_validators([trusted]);
+    table.set_trusted_validators([calc_node_id(&trusted)]);
 
     let close_time = NetClockTimePoint::new(2_000_000);
     let parent_ledger = Uint256::from_u64(99);
@@ -147,7 +147,7 @@ fn amendment_table_retains_recent_trusted_votes_across_flag_rounds() {
     );
     let trusted = derive_public_key(KeyType::Secp256k1, &SecretKey::from_bytes([7; 32]))
         .expect("trusted key");
-    table.set_trusted_validators([trusted]);
+    table.set_trusted_validators([calc_node_id(&trusted)]);
 
     let parent_ledger = Uint256::from_u64(101);
     let first_round = table.do_voting(
@@ -267,4 +267,100 @@ fn feature_json_surfaces_supported_enabled_and_majority_fields() {
     assert_eq!(feature.get("supported"), Some(&JsonValue::Bool(true)));
     assert_eq!(feature.get("enabled"), Some(&JsonValue::Bool(true)));
     assert_eq!(feature.get("majority"), Some(&JsonValue::Signed(12_345)));
+}
+
+/// A validation signed by `signing_seed`'s key that carries `node_id`, as
+/// handleNewValidation leaves it for a validator using a manifest.
+fn signed_validation_for_node(
+    signing_seed: u8,
+    node_id: protocol::NodeId,
+    ledger_id: Uint256,
+    seq: u32,
+    amendments: &[Uint256],
+) -> STValidation {
+    let secret = SecretKey::from_bytes([signing_seed; 32]);
+    let public = derive_public_key(KeyType::Secp256k1, &secret).expect("signing key");
+    let mut validation = STValidation::new_signed(1_000, &public, node_id, &secret, |validation| {
+        validation.set_field_h256(get_field_by_symbol("sfLedgerHash"), ledger_id);
+        validation.set_field_u32(get_field_by_symbol("sfLedgerSequence"), seq);
+        validation.set_flag(VF_FULL_VALIDATION);
+        if !amendments.is_empty() {
+            validation.set_field_v256(
+                get_field_by_symbol("sfAmendments"),
+                STVector256::from_values(get_field_by_symbol("sfAmendments"), amendments.to_vec()),
+            );
+        }
+    })
+    .expect("signed validation");
+    validation.set_trusted();
+    validation
+}
+
+// rippled 3.5.0 252bf7bccc (AmendmentTable_test testSigningKeyRotation): a
+// trusted validator that rotates its signing key keeps its amendment vote,
+// because votes are recorded under its master-key NodeID.
+#[test]
+fn amendment_votes_survive_a_signing_key_rotation() {
+    let amendment = Uint256::from_u64(31);
+    let table = AmendmentStatus::with_known_amendments(
+        weeks(2),
+        [KnownAmendment::new(
+            "rotating",
+            amendment,
+            true,
+            AmendmentVote::Up,
+        )],
+    );
+    let master = derive_public_key(KeyType::Ed25519, &SecretKey::from_bytes([0x21; 32]))
+        .expect("master key");
+    let node = calc_node_id(&master);
+    table.set_trusted_validators([node]);
+    let parent_ledger = Uint256::from_u64(301);
+
+    let hour = |hours: u32| NetClockTimePoint::new(1_000_000 + hours * 3_600);
+    table.do_voting(
+        hour(1),
+        &BTreeSet::new(),
+        &BTreeMap::new(),
+        &[signed_validation_for_node(
+            0x31,
+            node,
+            parent_ledger,
+            256,
+            &[amendment],
+        )],
+    );
+    assert_eq!(
+        table
+            .last_vote()
+            .map(|vote| (vote.trusted_validations, vote.votes)),
+        Some((1, BTreeMap::from([(amendment, 1)])))
+    );
+
+    // The recorded vote carries across a rotation.
+    table.do_voting(hour(2), &BTreeSet::new(), &BTreeMap::new(), &[]);
+    assert_eq!(
+        table.last_vote().map(|vote| vote.votes),
+        Some(BTreeMap::from([(amendment, 1)]))
+    );
+
+    // The new key's validation is recorded under the same NodeID.
+    table.do_voting(
+        hour(26),
+        &BTreeSet::new(),
+        &BTreeMap::new(),
+        &[signed_validation_for_node(
+            0x32,
+            node,
+            parent_ledger,
+            256,
+            &[],
+        )],
+    );
+    assert_eq!(
+        table
+            .last_vote()
+            .map(|vote| (vote.trusted_validations, vote.votes)),
+        Some((1, BTreeMap::new()))
+    );
 }

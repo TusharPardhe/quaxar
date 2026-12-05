@@ -25,6 +25,9 @@ pub static FEE_INVALID_SIGNATURE: LazyLock<Charge> =
     LazyLock::new(|| Charge::new(2_000, "invalid signature"));
 pub static FEE_USELESS_DATA: LazyLock<Charge> = LazyLock::new(|| Charge::new(150, "useless data"));
 pub static FEE_INVALID_DATA: LazyLock<Charge> = LazyLock::new(|| Charge::new(400, "invalid data"));
+/// rippled `kFeeMalformedData`: data that no honest peer would send.
+pub static FEE_MALFORMED_DATA: LazyLock<Charge> =
+    LazyLock::new(|| Charge::new(2_000, "malformed data"));
 pub static FEE_MALFORMED_RPC: LazyLock<Charge> =
     LazyLock::new(|| Charge::new(100, "malformed RPC"));
 pub static FEE_REFERENCE_RPC: LazyLock<Charge> = LazyLock::new(|| Charge::new(20, "reference RPC"));

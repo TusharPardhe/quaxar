@@ -26,10 +26,6 @@ use crate::tuning::{
 /// `tuning::kMaxReadBufferBytes`).
 const SESSION_RAW_BUFFER_CAPACITY: usize = MAX_READ_BUFFER_BYTES;
 
-/// rippled `resource::kFeeMalformedData` (2000, "malformed data"): data no
-/// honest peer would send, charged for a frame that cannot be read.
-static FEE_MALFORMED_DATA: std::sync::LazyLock<resource::Charge> =
-    std::sync::LazyLock::new(|| resource::Charge::new(2_000, "malformed data"));
 /// Retry a transport-retained matching reply on rippled's documented
 /// `InboundLedger::kLedgerAcquireTimeout` cadence (3 seconds), rather than
 /// spinning at an invented one-millisecond transport interval. This is a
@@ -614,9 +610,10 @@ fn dispatch_available(
                 "Bad data from peer"
             );
             // A frame that cannot be read leaves no way to find the next one.
-            handler
-                .peer
-                .charge(FEE_MALFORMED_DATA.clone(), "malformed frame".to_owned());
+            handler.peer.charge(
+                resource::FEE_MALFORMED_DATA.clone(),
+                "malformed frame".to_owned(),
+            );
             Err(session_error(e))
         }
     }

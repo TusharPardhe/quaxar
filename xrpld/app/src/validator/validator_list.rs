@@ -162,6 +162,18 @@ pub struct ValidatorListStatusSnapshot {
 pub struct TrustChanges {
     pub added: BTreeSet<AccountID>,
     pub removed: BTreeSet<AccountID>,
+    /// Pending lists that `update_trusted` rotated in to current. rippled
+    /// broadcasts each one after `ValidatorList`'s lock is released
+    /// (fbbad31e7e); the caller does that from here.
+    pub rotated: Vec<RotatedPublisherList>,
+}
+
+/// A publisher's pending list that became current in `update_trusted`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RotatedPublisherList {
+    pub publisher_key: PublicKey,
+    pub sequence: usize,
+    pub hash: Option<basics::base_uint::Uint256>,
 }
 
 pub trait ValidatorListClock: Send + Sync + 'static {
@@ -372,13 +384,38 @@ impl<C: ValidatorListClock> ValidatorList<C> {
             return result;
         }
 
+        // rippled 3.5.0 a41c0679f2: the collection manifest is stored,
+        // relayed, cached and served even when every blob carries its own
+        // manifest, so it is checked up front.
+        if manifest.len() > MAX_MANIFEST_BASE64_BYTES {
+            tracing::warn!(target: "validator_list", "UNL collection manifest exceeds maximum size");
+            return PublisherListStats::new(ListDisposition::Invalid);
+        }
+        let Some(global_manifest) = deserialize_manifest_base64_bounded(manifest) else {
+            tracing::warn!(target: "validator_list", "UNL collection manifest cannot be deserialized");
+            return PublisherListStats::new(ListDisposition::Invalid);
+        };
+        if !global_manifest.verify() {
+            tracing::warn!(target: "validator_list", "UNL collection manifest has an invalid signature");
+            return PublisherListStats::new(ListDisposition::Invalid);
+        }
+
         let mut aggregate = PublisherListStats::default();
         let mut touched_publishers = BTreeSet::new();
         let mut state = self.state.write().expect("validator list write lock");
+        if !state
+            .publisher_lists
+            .contains_key(&global_manifest.master_key)
+        {
+            tracing::warn!(target: "validator_list",
+                "UNL collection manifest is signed with an unrecognized master public key");
+            return PublisherListStats::new(ListDisposition::Untrusted);
+        }
         for blob in blobs {
             let result = self.apply_list_locked(
                 &mut state,
                 manifest,
+                global_manifest.master_key,
                 blob.manifest.as_deref(),
                 &blob.blob,
                 &blob.signature,
@@ -440,18 +477,25 @@ impl<C: ValidatorListClock> ValidatorList<C> {
         let close_time = clamp_stale_lcl_close_time(close_time, self.clock.now_ripple());
         let mut state = self.state.write().expect("validator list write lock");
         let mut all_publishers_available = true;
+        let mut rotated = Vec::new();
         let publisher_keys = state.publisher_lists.keys().copied().collect::<Vec<_>>();
         for publisher_key in publisher_keys {
             let mut collection = state
                 .publisher_lists
                 .remove(&publisher_key)
                 .expect("publisher collection");
-            rotate_pending_collection(
+            if let Some(sequence) = rotate_pending_collection(
                 &self.validator_manifests,
                 &mut collection,
                 close_time,
                 &mut state.key_listings,
-            );
+            ) {
+                rotated.push(RotatedPublisherList {
+                    publisher_key,
+                    sequence,
+                    hash: collection.current.hash,
+                });
+            }
             if collection.status == PublisherStatus::Available
                 && collection.current.valid_until <= close_time
             {
@@ -471,7 +515,10 @@ impl<C: ValidatorListClock> ValidatorList<C> {
             state.unl_blocked = false;
         }
 
-        let mut changes = TrustChanges::default();
+        let mut changes = TrustChanges {
+            rotated,
+            ..TrustChanges::default()
+        };
         let mut trusted_master_keys = state.trusted_master_keys.clone();
         trusted_master_keys.retain(|public_key| {
             let keep = state
@@ -503,16 +550,14 @@ impl<C: ValidatorListClock> ValidatorList<C> {
         }
 
         state.trusted_master_keys = trusted_master_keys;
-        state.trusted_signing_keys.clear();
-        let trusted_master_keys = state
+        // rippled 3.5.0 252bf7bccc: quorum and laggard counting use the
+        // trusted validators' NodeIDs, which derive from the master key and
+        // so survive a signing-key rotation.
+        state.trusted_node_ids = state
             .trusted_master_keys
             .iter()
-            .copied()
-            .collect::<Vec<_>>();
-        for public_key in trusted_master_keys {
-            let signing_key = self.validator_manifests.get_signing_key(&public_key);
-            state.trusted_signing_keys.insert(signing_key);
-        }
+            .map(protocol::calc_node_id)
+            .collect();
 
         let unl_size = state.trusted_master_keys.len();
         let mut effective_unl_size = unl_size;
@@ -667,6 +712,14 @@ impl<C: ValidatorListClock> ValidatorList<C> {
         self.validator_manifests.get_master_key(&identity)
     }
 
+    /// Record a signature-valid validation from an unlisted signing key in
+    /// the validator manifest cache (rippled 3.5.0 `noteKeyUse`). Returns the
+    /// manifest to relay if this promoted the key or released a throttled
+    /// update.
+    pub fn note_key_use(&self, signing_key: PublicKey) -> Option<Vec<u8>> {
+        self.validator_manifests.note_key_use(&signing_key)
+    }
+
     pub fn get_listed_key(&self, identity: PublicKey) -> Option<PublicKey> {
         let state = self.state.read().expect("validator list read lock");
         let public_key = self.validator_manifests.get_master_key(&identity);
@@ -674,6 +727,18 @@ impl<C: ValidatorListClock> ValidatorList<C> {
             .key_listings
             .contains_key(&public_key)
             .then_some(public_key)
+    }
+
+    /// Whether `identity` is a configured publisher key, whatever its status
+    /// (rippled 3.5.0 `isConfiguredPublisher`, 2628ee6a76). Publisher
+    /// manifests are persisted for these keys, so an accepted revocation
+    /// survives a restart.
+    pub fn is_configured_publisher(&self, identity: PublicKey) -> bool {
+        self.state
+            .read()
+            .expect("validator list read lock")
+            .publisher_lists
+            .contains_key(&identity)
     }
 
     pub fn trusted_publisher(&self, identity: PublicKey) -> bool {
@@ -753,9 +818,12 @@ impl<C: ValidatorListClock> ValidatorList<C> {
             .clone()
     }
 
-    pub fn get_quorum_keys(&self) -> (usize, HashSet<PublicKey>) {
+    /// The quorum and the NodeIDs of all trusted validators (rippled 3.5.0
+    /// `getQuorumKeys`, 252bf7bccc). A NodeID derives from the master key, so
+    /// a validator keeps it across signing key rotations.
+    pub fn get_quorum_keys(&self) -> (usize, HashSet<protocol::NodeId>) {
         let state = self.state.read().expect("validator list read lock");
-        (state.quorum, state.trusted_signing_keys.clone())
+        (state.quorum, state.trusted_node_ids.clone())
     }
 
     pub fn get_list_threshold(&self) -> usize {
@@ -920,6 +988,7 @@ impl<C: ValidatorListClock> ValidatorList<C> {
         &self,
         state: &mut ValidatorListState,
         global_manifest: &str,
+        global_master_key: PublicKey,
         local_manifest: Option<&str>,
         blob: &str,
         signature: &str,
@@ -931,6 +1000,11 @@ impl<C: ValidatorListClock> ValidatorList<C> {
         let Some(manifest) = deserialize_manifest_base64_bounded(manifest) else {
             return PublisherListStats::new(ListDisposition::Invalid);
         };
+        if manifest.master_key != global_master_key {
+            tracing::warn!(target: "validator_list",
+                "UNL manifest master key does not match the collection manifest");
+            return PublisherListStats::new(ListDisposition::Invalid);
+        }
         let (result, publisher_key, list_json) =
             self.verify_locked(state, manifest, blob, signature);
         let Some(publisher_key) = publisher_key else {
@@ -1094,6 +1168,18 @@ impl<C: ValidatorListClock> ValidatorList<C> {
             collection.remaining.clear();
         }
 
+        // rippled 3.5.0 2628ee6a76: a publisher whose master key is revoked
+        // stays untrusted, whatever manifest the list carries. Without this,
+        // a stale manifest leaves `get_signing_key` returning the revoked
+        // master key, which would then verify a blob it signed.
+        if self.publisher_manifests.revoked(&master_public_key) {
+            return (
+                ListDisposition::Untrusted,
+                Some(master_public_key),
+                serde_json::Value::Null,
+            );
+        }
+
         let signing_key = self.publisher_manifests.get_signing_key(&master_public_key);
         if revoked || manifest_result == ManifestDisposition::Invalid {
             return (
@@ -1233,7 +1319,7 @@ struct ValidatorListState {
     key_listings: HashMap<PublicKey, usize>,
     trusted_master_keys: HashSet<PublicKey>,
     list_threshold: usize,
-    trusted_signing_keys: HashSet<PublicKey>,
+    trusted_node_ids: HashSet<protocol::NodeId>,
     local_pub_key: Option<PublicKey>,
     local_publisher_list: PublisherList,
     negative_unl: HashSet<PublicKey>,
@@ -1447,16 +1533,14 @@ fn rotate_pending_collection(
     collection: &mut PublisherListCollection,
     close_time: u32,
     key_listings: &mut HashMap<PublicKey, usize>,
-) {
+) -> Option<usize> {
     let ready_sequences = collection
         .remaining
         .iter()
         .take_while(|(_, pending)| pending.valid_from <= close_time)
         .map(|(sequence, _)| *sequence)
         .collect::<Vec<_>>();
-    let Some(sequence) = ready_sequences.last().copied() else {
-        return;
-    };
+    let sequence = ready_sequences.last().copied()?;
 
     let old_list = collection.current.list.clone();
     collection.current = collection
@@ -1480,6 +1564,7 @@ fn rotate_pending_collection(
     {
         collection.remaining.remove(&skipped);
     }
+    Some(sequence)
 }
 
 fn remove_current_list(
@@ -1862,6 +1947,12 @@ mod tests {
         );
         assert!(list.trusted(validator_master));
         assert_eq!(list.quorum(), 1);
+        // rippled 3.5.0 252bf7bccc: the quorum set holds master-key NodeIDs,
+        // not signing keys, so it survives a signing-key rotation.
+        assert_eq!(
+            list.get_quorum_keys().1,
+            HashSet::from([protocol::calc_node_id(&validator_master)])
+        );
     }
 
     #[test]

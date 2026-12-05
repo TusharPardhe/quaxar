@@ -433,6 +433,7 @@ pub use st_tx::{
 };
 pub use st_validation::{
     STValidation, StValidationError, VF_FULL_VALIDATION, VF_FULLY_CANONICAL_SIG,
+    validation_unique_id,
 };
 pub use st_var::{STVAR_MAX_NESTING_DEPTH, STVar};
 pub use st_vector256::STVector256;

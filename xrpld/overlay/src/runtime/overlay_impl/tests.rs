@@ -24,11 +24,11 @@ use tokio::sync::watch;
 use tokio::time::timeout;
 
 use super::{
-    ManifestAdmission, OverlayAcceptor, OverlayHandoff, OverlayImpl, OverlayInboundRouter,
-    PEERFINDER_LIVE_CACHE_TTL, PEERFINDER_MAX_ACCEPTED_ENDPOINTS, PEERFINDER_MAX_HOPS,
-    PEERFINDER_REDIRECT_ENDPOINT_COUNT, PeerReservation, PeerReservationSource,
-    PeerReservationTable, RelayKind, is_valid_peer_endpoint, read_http_request,
-    validated_ledger_is_recent_for_peer_tracking,
+    MIN_VALIDATION_BYTES, ManifestAdmission, OverlayAcceptor, OverlayHandoff, OverlayImpl,
+    OverlayInboundRouter, PEERFINDER_LIVE_CACHE_TTL, PEERFINDER_MAX_ACCEPTED_ENDPOINTS,
+    PEERFINDER_MAX_HOPS, PEERFINDER_REDIRECT_ENDPOINT_COUNT, PeerReservation,
+    PeerReservationSource, PeerReservationTable, RelayKind, ValidationSourceAdmission,
+    is_valid_peer_endpoint, read_http_request, validated_ledger_is_recent_for_peer_tracking,
 };
 use crate::message::{
     Message, ProtocolMessage, ProtocolPayload, TmEndpoints, TmGetLedger, TmGetObjectByHash,
@@ -2132,7 +2132,7 @@ async fn inbound_session_queues_remaining_heavy_families() {
     timeout(Duration::from_secs(1), async {
         loop {
             let snapshot = overlay.queued_inbound_snapshot();
-            if snapshot.manifests.len() == 1
+            if overlay.queued_inbound().manifest_intake().len() == 1
                 && snapshot.endpoints.len() == 1
                 && snapshot.transactions.len() == 3
                 && snapshot.get_ledgers.len() == 1
@@ -2157,7 +2157,10 @@ async fn inbound_session_queues_remaining_heavy_families() {
     .expect("wait for heavy families");
 
     let snapshot = overlay.queued_inbound_snapshot();
-    assert_eq!(snapshot.manifests[0].peer_id, peer.id());
+    assert_eq!(
+        overlay.queued_inbound().manifest_intake().take_all()[0].0,
+        peer.id()
+    );
     assert_eq!(snapshot.endpoints[0].malformed, 1);
     assert_eq!(
         snapshot.endpoints[0].endpoints[0].endpoint,
@@ -2201,7 +2204,7 @@ fn manifest_prepolicy_admission_bounds_retention_and_defers_bounded_delivery() {
         }],
         ..Default::default()
     });
-    assert!(overlay.queued_inbound_snapshot().manifests.is_empty());
+    assert!(overlay.queued_inbound().manifest_intake().is_empty());
 
     overlay.set_max_manifests_message_size(crate::message::MAXIMUM_MANIFESTS_MESSAGE_SIZE);
     let _ = router.on_manifests(&TmManifests {
@@ -2213,7 +2216,7 @@ fn manifest_prepolicy_admission_bounds_retention_and_defers_bounded_delivery() {
         ..Default::default()
     });
     assert!(
-        overlay.queued_inbound_snapshot().manifests.is_empty(),
+        overlay.queued_inbound().manifest_intake().is_empty(),
         "an over-budget startup batch must not retain a full clone"
     );
 
@@ -2230,7 +2233,13 @@ fn manifest_prepolicy_admission_bounds_retention_and_defers_bounded_delivery() {
         ..Default::default()
     });
     overlay.set_manifest_admission_policy(1, |_| ManifestAdmission::Trusted);
-    let deferred = overlay.queued_inbound().take_manifests();
+    let deferred = overlay
+        .queued_inbound()
+        .manifest_intake()
+        .take_all()
+        .into_iter()
+        .map(|(peer_id, message)| crate::inbound::PeerMessage { peer_id, message })
+        .collect::<Vec<_>>();
     assert_eq!(deferred.len(), 1);
     assert_eq!(deferred[0].peer_id, peer.id());
     assert_eq!(
@@ -2252,19 +2261,30 @@ fn manifest_prepolicy_admission_bounds_retention_and_defers_bounded_delivery() {
         .into_bytes()
     );
 
-    let charges = peer.charges();
+    // Each rejected startup batch is charged once. A message with more than
+    // 100 entries is also charged a moderate burden ("oversize"), as
+    // PeerImp::onMessage(TMManifests) does, even when it is processed.
     assert_eq!(
-        charges.len(),
-        2,
-        "each rejected startup batch is charged once"
+        peer.charges(),
+        vec![
+            (
+                (*resource::FEE_MALFORMED_REQUEST).clone(),
+                "oversized manifest batch".to_owned()
+            ),
+            (
+                (*resource::FEE_MODERATE_BURDEN_PEER).clone(),
+                "oversize".to_owned()
+            ),
+            (
+                (*resource::FEE_MALFORMED_REQUEST).clone(),
+                "too many untrusted manifests".to_owned()
+            ),
+            (
+                (*resource::FEE_MODERATE_BURDEN_PEER).clone(),
+                "oversize".to_owned()
+            ),
+        ]
     );
-    assert!(
-        charges
-            .iter()
-            .all(|(charge, _)| charge == &*resource::FEE_MALFORMED_REQUEST)
-    );
-    assert_eq!(charges[0].1, "oversized manifest batch");
-    assert_eq!(charges[1].1, "too many untrusted manifests");
 }
 #[test]
 fn manifest_prequeue_admission_keeps_trusted_after_untrusted_and_charges_once() {
@@ -2299,12 +2319,12 @@ fn manifest_prequeue_admission_keeps_trusted_after_untrusted_and_charges_once() 
         ..Default::default()
     });
 
-    let snapshot = overlay.queued_inbound_snapshot();
-    assert_eq!(snapshot.manifests.len(), 1);
-    assert_eq!(snapshot.manifests[0].peer_id, peer.id());
+    let queued = overlay.queued_inbound().manifest_intake().take_all();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].0, peer.id());
     assert_eq!(
-        snapshot.manifests[0]
-            .message
+        queued[0]
+            .1
             .list
             .iter()
             .map(|manifest| manifest.stobject.as_slice())
@@ -2615,7 +2635,7 @@ fn redirect_response_uses_filtered_discovered_endpoints_peerfinder() {
 #[test]
 fn queued_inbound_snapshot_can_be_cleared() {
     let overlay = OverlayImpl::new(test_setup(), Arc::new(TestHandoff)).expect("overlay");
-    assert!(overlay.queued_inbound_snapshot().manifests.is_empty());
+    assert!(overlay.queued_inbound().manifest_intake().is_empty());
     overlay.clear_queued_inbound();
     assert!(overlay.queued_inbound_snapshot().transactions.is_empty());
 }
@@ -3173,4 +3193,49 @@ fn a_cluster_load_source_cost_is_clamped_to_the_int_range() {
         i64::from(i32::MAX)
     );
     assert_eq!(super::load_source_balance(u32::MAX), i64::from(i32::MAX));
+}
+
+// rippled 3.5.0 d58e19e42a: validations are admitted by the key of their raw
+// bytes before parsing. A copy of bytes flagged bad is reported so the
+// sender can be charged, and a copy of a relayed validation reaches the
+// squelch slots under the signer recorded at relay time.
+#[test]
+fn validation_bytes_are_admitted_before_parsing_and_bad_copies_are_reported() {
+    let overlay = OverlayImpl::new(test_setup(), Arc::new(TestHandoff)).expect("overlay");
+    let first = peer(1, 41);
+    let second = peer(2, 42);
+    overlay.activate(first.clone());
+    overlay.activate(second.clone());
+
+    let bad = Uint256::from_u64(201);
+    assert_eq!(
+        overlay.admit_validation_bytes(bad, first.id()),
+        ValidationSourceAdmission::New
+    );
+    overlay.flag_validation_bad(bad);
+    assert_eq!(
+        overlay.admit_validation_bytes(bad, second.id()),
+        ValidationSourceAdmission::DuplicateOfBad
+    );
+
+    let good = Uint256::from_u64(202);
+    let signer = validator(110);
+    assert_eq!(
+        overlay.admit_validation_bytes(good, first.id()),
+        ValidationSourceAdmission::New
+    );
+    assert_eq!(
+        overlay.admit_validation_bytes(good, first.id()),
+        ValidationSourceAdmission::Duplicate
+    );
+    overlay.relay_validation(TmValidation::default(), good, signer);
+    assert_eq!(
+        overlay.admit_validation_bytes(good, second.id()),
+        ValidationSourceAdmission::Duplicate
+    );
+}
+
+#[test]
+fn min_validation_bytes_matches_rippled() {
+    assert_eq!(MIN_VALIDATION_BYTES, 50);
 }

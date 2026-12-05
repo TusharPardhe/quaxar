@@ -2,6 +2,7 @@ pub mod compression;
 pub mod connect_attempt;
 pub mod handshake;
 pub mod inbound;
+pub mod manifest_intake;
 pub mod message;
 pub mod message_limits;
 pub mod port_limit;

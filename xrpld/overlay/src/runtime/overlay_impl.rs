@@ -17,7 +17,7 @@ use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
 use prost::Message as ProstMessage;
 use protocol::{
     JsonValue, KeyType, PublicKey, STTx, SecretKey, SerialIter, Serializer, derive_public_key,
-    sha512_half as protocol_sha512_half, sign_digest,
+    sign_digest,
 };
 use rand::seq::SliceRandom;
 use resource::{Consumer, Disposition, NullCollector, NullJournal, ResourceManager, make_manager};
@@ -470,6 +470,10 @@ impl PeerReservationSource for CorePeerReservationTable<PublicKey> {
     }
 }
 
+/// rippled 3.5.0 `tuning::kMinValidationBytes`: a validation's required
+/// fields alone take more bytes, so no valid validation is this short.
+pub const MIN_VALIDATION_BYTES: usize = 50;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum RelayKind {
     Proposal,
@@ -491,6 +495,26 @@ struct RelayHistoryEntry {
     peers: BTreeSet<PeerId>,
     relayed_at: Option<Instant>,
     last_touched: Option<Instant>,
+    /// rippled `HashRouterFlags::BAD`: the bytes failed to parse or carry a
+    /// bad signature, so a copy is charged without being parsed again
+    /// (rippled 3.5.0 d58e19e42a).
+    bad: bool,
+    /// The validator that signed the message, recorded when it is relayed so
+    /// that a duplicate, which is not parsed, can still reach the squelch
+    /// slots (rippled 3.5.0 `Slots::recordSigner`).
+    signer: Option<PublicKey>,
+}
+
+/// How a received validation's raw bytes were admitted, before parsing
+/// (rippled 3.5.0 `PeerImp::onMessage(TMValidation)`, d58e19e42a).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValidationSourceAdmission {
+    /// First sight of these bytes: parse and process them.
+    New,
+    /// A copy of bytes already seen.
+    Duplicate,
+    /// A copy of bytes already flagged bad: charge the sender.
+    DuplicateOfBad,
 }
 
 impl RelayHistoryEntry {
@@ -745,10 +769,6 @@ fn oversized_get_object_by_hash_query_fee() -> resource::Charge {
     )
 }
 
-fn sha512_half(bytes: &[u8]) -> Uint256 {
-    protocol_sha512_half(bytes)
-}
-
 fn proposal_unique_id(
     current_tx_hash: Uint256,
     previous_ledger: Uint256,
@@ -855,6 +875,14 @@ impl MessageRouter for OverlayInboundRouter<'_> {
                 "empty manifests".to_owned(),
             );
             return crate::router::RouteAction::Continue;
+        }
+        // rippled PeerImp::onMessage(TMManifests): more than 100 entries is
+        // charged as a moderate burden, and the message is still processed.
+        if message.list.len() > 100 {
+            self.peer.charge(
+                (*resource::FEE_MODERATE_BURDEN_PEER).clone(),
+                "oversize".to_owned(),
+            );
         }
         tracing::debug!(
             target: "overlay",
@@ -1432,15 +1460,17 @@ impl MessageRouter for OverlayInboundRouter<'_> {
             len = message.validation.len(),
             "on_validation: received TMValidation from peer"
         );
-        if message.validation.len() < 50 {
-            tracing::trace!(
+        if message.validation.len() < MIN_VALIDATION_BYTES {
+            tracing::warn!(
                 target: "overlay",
                 peer_id = %self.peer.id(),
-                "Validation too short, ignoring"
+                "Validation: Too small"
             );
-            return self.reject_malformed("validation too short");
+            return self.reject_malformed("too small");
         }
-        let suppression = sha512_half(&message.validation);
+        // rippled 3.5.0 d58e19e42a: the key hashes the raw bytes after
+        // HashPrefix::Validation, so duplicates are checked before any parse.
+        let suppression = protocol::validation_unique_id(&message.validation);
         self.overlay.inbound_handler.on_validation(
             self.peer,
             QueuedValidation {
@@ -3010,6 +3040,9 @@ impl OverlayImpl {
     }
 
     pub fn on_peer_deactivate(&self, id: PeerId) {
+        // rippled 3.5.0 onPeerDeactivate: reset the peer's manifest intake
+        // count. Its queued messages are skipped at drain time.
+        self.inbound_handler.on_peer_deactivate(id);
         let peer = {
             // Keep the public-key gate before the peer map here as in
             // activation. Remove an identity entry only when it still names
@@ -3311,6 +3344,61 @@ impl OverlayImpl {
         added
     }
 
+    /// Admit a validation by the key of its raw bytes before it is parsed
+    /// (rippled 3.5.0 d58e19e42a). A copy goes to the squelch slots under the
+    /// signer recorded when the original was relayed.
+    pub fn admit_validation_bytes(
+        &self,
+        uid: Uint256,
+        peer_id: PeerId,
+    ) -> ValidationSourceAdmission {
+        if self.register_relay_source(RelayKind::Validation, uid, peer_id) {
+            return ValidationSourceAdmission::New;
+        }
+        let (bad, signer) = self
+            .relay_history
+            .lock()
+            .expect("relay history lock")
+            .get(&RelayKey {
+                kind: RelayKind::Validation,
+                uid,
+            })
+            .map_or((false, None), |entry| (entry.bad, entry.signer));
+        if bad {
+            return ValidationSourceAdmission::DuplicateOfBad;
+        }
+        if let Some(signer) = signer {
+            self.update_slot_for_recent_duplicate(
+                RelayKind::Validation,
+                uid,
+                signer,
+                peer_id,
+                ProtocolMessageType::MtValidation,
+            );
+        }
+        ValidationSourceAdmission::Duplicate
+    }
+
+    /// Flag a validation's bytes as bad (`HashRouterFlags::BAD`), so copies
+    /// are charged without a second parse or signature check.
+    pub fn flag_validation_bad(&self, uid: Uint256) {
+        let now = Instant::now();
+        let mut history = self.relay_history.lock().expect("relay history lock");
+        let mut last_expiry = self
+            .relay_history_last_expiry
+            .lock()
+            .expect("relay expiry lock");
+        let key = RelayKey {
+            kind: RelayKind::Validation,
+            uid,
+        };
+        let (entry, inserted) = relay_history_entry(&mut history, &mut last_expiry, key, now);
+        if inserted {
+            entry.last_touched = Some(now);
+        }
+        entry.bad = true;
+    }
+
     pub fn admit_validation_source(
         &self,
         uid: Uint256,
@@ -3575,6 +3663,7 @@ impl OverlayImpl {
         let (entry, _) = relay_history_entry(&mut history, &mut last_expiry, relay_key, now);
         drop(last_expiry);
         entry.last_touched = Some(now);
+        entry.signer = Some(validator);
         let relay_due = entry
             .relayed_at
             .is_none_or(|relayed_at| now.duration_since(relayed_at) >= RELAY_HISTORY_RELAY_TIME);

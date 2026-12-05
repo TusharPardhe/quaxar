@@ -1840,25 +1840,62 @@ fn run_start_mode_consensus_loop(
     // PeerImp::checkValidation -> NetworkOPsImp::recvValidation path.
     {
         if let Some(overlay_rt) = runtime.root().overlay_runtime() {
+            install_manifest_drain_job(runtime.root(), overlay_rt.overlay());
             let validation_root = runtime.root().clone();
             let validation_overlay = overlay_rt.overlay();
             overlay_rt
                 .overlay()
                 .queued_inbound()
                 .set_validation_router(Box::new(move |mut queued| {
-                    // Match PeerImp::onMessage(TMValidation): parse only far
-                    // enough to establish time and trust, then apply the
-                    // drop_untrusted policy before source retention or crypto.
+                    // rippled 3.5.0 PeerImp::onMessage(TMValidation)
+                    // (d58e19e42a): the key hashes the raw bytes, so a copy
+                    // is found before any parse. A copy of bytes flagged bad
+                    // is charged; a parse failure flags the bytes and is
+                    // charged.
+                    let charge = |fee: &resource::Charge, context: &str| {
+                        if let Some(peer) = validation_overlay.find_peer_by_short_id(queued.peer_id) {
+                            peer.charge(fee.clone(), context.to_owned());
+                        }
+                    };
+                    match validation_overlay.admit_validation_bytes(queued.suppression, queued.peer_id) {
+                        overlay::ValidationSourceAdmission::New => {}
+                        overlay::ValidationSourceAdmission::Duplicate => return,
+                        overlay::ValidationSourceAdmission::DuplicateOfBad => {
+                            tracing::debug!(target: "overlay", peer = queued.peer_id,
+                                "Validation: copy of an invalid validation");
+                            charge(&resource::FEE_INVALID_DATA, "copy of an invalid validation");
+                            return;
+                        }
+                    }
+                    let now = validation_root.shared_time_keeper().close_time();
+                    // The signer's master key if it is trusted (rippled
+                    // 16b144b423): one lookup decides trust and the NodeID.
+                    let mut trusted_master = None;
+                    let validators = validation_root.validators();
                     let mut serial = protocol::SerialIter::new(&queued.message.validation);
                     let mut validation = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        protocol::STValidation::from_serial_iter_default_node_id(&mut serial, false)
+                        protocol::STValidation::from_serial_iter(
+                            &mut serial,
+                            |signer| {
+                                trusted_master = validators.get_trusted_key(*signer);
+                                crate::consensus::rcl_validations::signer_node_id(
+                                    signer,
+                                    trusted_master,
+                                    |key| validators.master_key(*key),
+                                )
+                            },
+                            false,
+                        )
                     }))
                     .ok()
                     .and_then(Result::ok);
                     let Some(ref mut parsed_validation) = validation else {
+                        validation_overlay.flag_validation_bad(queued.suppression);
+                        tracing::warn!(target: "overlay", peer = queued.peer_id,
+                            "Validation: Exception, malformed validation");
+                        charge(&resource::FEE_INVALID_DATA, "malformed validation");
                         return;
                     };
-                    let now = validation_root.shared_time_keeper().close_time();
                     parsed_validation.set_seen(now.as_seconds());
                     let current = {
                         let validations = validation_root
@@ -1873,23 +1910,23 @@ fn run_start_mode_consensus_loop(
                             NetClockTimePoint::from(parsed_validation.get_seen_time()),
                         )
                     };
+                    // Not flagged bad: whether a validation is current
+                    // depends on the time, not on its bytes.
                     if !current {
+                        tracing::trace!(target: "overlay", peer = queued.peer_id,
+                            "Validation: Not current");
+                        charge(&resource::FEE_USELESS_DATA, "not current");
                         return;
                     }
-                    let signer = *parsed_validation.get_signer_public();
-                    let trusted = validation_root.validators().trusted(signer);
+                    let trusted = trusted_master.is_some();
+                    // PeerImp::queueValidation: an operator who drops
+                    // untrusted validations stops them here, before the
+                    // signature check.
                     if !trusted
                         && validation_root
                             .relay_untrusted_validations_policy()
                             .should_drop()
                     {
-                        return;
-                    }
-                    if !validation_overlay.admit_validation_source(
-                        queued.suppression,
-                        signer,
-                        queued.peer_id,
-                    ) {
                         return;
                     }
                     if !trusted
@@ -2566,7 +2603,12 @@ fn run_start_mode_consensus_loop(
             .overlay()
             .queued_inbound()
             .set_proposal_router(Box::new(move |proposal| {
-                let trusted = proposal_root.validators().trusted(proposal.public_key);
+                // rippled 3.5.0 16b144b423: one getTrustedKey lookup decides
+                // trust (the signer's master key if trusted).
+                let trusted = proposal_root
+                    .validators()
+                    .get_trusted_key(proposal.public_key)
+                    .is_some();
                 let policy = proposal_root.relay_untrusted_proposals_policy();
                 // Drop policy precedes HashRouter source admission and the
                 // later signature check, exactly as in PeerImp::onMessage.
@@ -2603,6 +2645,18 @@ fn run_start_mode_consensus_loop(
                         // signature check. Untrusted traffic never enters the
                         // consensus strand; it may still relay under `all`.
                         if !cluster && !proposal.check_sign() {
+                            // rippled PeerImp::checkPropose charges a bad
+                            // signature.
+                            tracing::warn!(target: "consensus", peer = proposal.peer_id,
+                                "Proposal fails sig check");
+                            if let Some(peer) = job_root.overlay_runtime().and_then(|overlay_rt| {
+                                overlay_rt.overlay().find_peer_by_short_id(proposal.peer_id)
+                            }) {
+                                peer.charge(
+                                    (*resource::FEE_INVALID_SIGNATURE).clone(),
+                                    "Proposal fails sig check".to_owned(),
+                                );
+                            }
                             return;
                         }
                         if trusted {
@@ -3175,102 +3229,24 @@ fn run_start_mode_consensus_loop(
                         // lifecycle in this global housekeeping loop.
                     }
 
-                    let (manifests, validator_lists, validator_list_collections) =
+                    // Manifests are drained by the single JtManifest job
+                    // (rippled 3.5.0 1d952bdc29), not by this loop.
+                    let (validator_lists, validator_list_collections) =
                         take_validator_list_inbound(&overlay_rt.overlay());
-
-                    // Drain accepted manifest updates, install them in the shared
-                    // validator ManifestCache, and relay only newly accepted blobs.
-                    // This is OverlayImpl::onManifests parity; do not echo a
-                    // peer's accepted manifests back to that peer.
-                    for inbound in manifests {
-                        let mut relay_list = Vec::new();
-                        let mut trusted_manifest_accepted = false;
-                        // Bound untrusted work to the configured per-message cap,
-                        // but never drop a trusted validator manifest merely
-                        // because it follows untrusted gossip.
-                        let max_untrusted_count = root.manifest_limits().max_untrusted_count;
-                        let mut untrusted_processed = 0usize;
-                        let mut skipped_untrusted = false;
-
-                        for wire_manifest in inbound.message.list {
-                            if wire_manifest.stobject.len() > MAX_MANIFEST_BYTES {
-                                continue;
-                            }
-                            let Some(manifest) = crate::state::manifest::deserialize_manifest(
-                                &wire_manifest.stobject,
-                            ) else {
-                                tracing::debug!(
-                                    target: "overlay",
-                                    peer_id = inbound.peer_id,
-                                    "discarding malformed manifest"
-                                );
-                                continue;
-                            };
-
-                            let master_key = manifest.master_key;
-                            let is_trusted = root.validators().listed(master_key);
-                            let Some(policy) = manifest_rate_limit_policy(
-                                is_trusted,
-                                &mut untrusted_processed,
-                                max_untrusted_count,
-                            ) else {
-                                skipped_untrusted = true;
-                                continue;
-                            };
-
-                            let disposition = root
-                                .manifest_cache()
-                                .apply_manifest_with_policy(manifest, policy);
-                            if relay_accepted_manifest(disposition) {
-                                if is_trusted {
-                                    root.manifest_cache().promote_to_trusted(&master_key);
-                                    trusted_manifest_accepted = true;
-                                }
-                                // Relay every newly accepted manifest. Stale cache
-                                // entries and rejected admissions are not relayed.
-                                relay_list.push(wire_manifest);
-                            }
-                        }
-
-                        if skipped_untrusted
-                            && let Some(peer) = overlay_rt.overlay().find_peer_by_short_id(inbound.peer_id)
-                        {
-                            peer.charge(
-                                (*resource::FEE_MALFORMED_REQUEST).clone(),
-                                "too many untrusted manifests".to_owned(),
-                            );
-                        }
-
-                        if trusted_manifest_accepted
-                            && let Err(error) = root.persist_manifest_caches()
-                        {
-                            tracing::error!(target: "manifest", %error,
-                                "failed to persist newly accepted trusted manifest");
-                        }
-
-                        if !relay_list.is_empty() {
-                            let message = overlay::Message::new(
-                                overlay::ProtocolMessage::new(overlay::ProtocolPayload::Manifests(
-                                    overlay::TmManifests {
-                                        list: relay_list,
-                                        ..Default::default()
-                                    },
-                                )),
-                                None,
-                            );
-                            for peer in overlay_rt.overlay().active_peers() {
-                                if peer.id() != inbound.peer_id {
-                                    peer.send(message.clone());
-                                }
-                            }
-                        }
-                    }
 
                     // Drain validator list messages and apply them to the local UNL
                     let messages = validator_lists;
                     if !messages.is_empty() {
                         for msg in messages {
                             let tm = &msg.message;
+                            if validator_list_manifest_oversized(&tm.manifest, std::iter::empty()) {
+                                charge_oversized_validator_list_manifest(
+                                    root,
+                                    msg.peer_id,
+                                    "ValidatorList",
+                                );
+                                continue;
+                            }
                             let manifest_b64 = basics::base64::base64_encode(&tm.manifest);
                             let blob_info = crate::validator::validator_list::ValidatorBlobInfo {
                                 blob: basics::base64::base64_encode(&tm.blob),
@@ -3444,7 +3420,7 @@ fn install_trusted_first_manifest_provider(root: &crate::ApplicationRoot) {
         .overlay()
         .set_manifests_message_provider(move || {
             let entries = manifests
-                .serialized_manifests()
+                .relayable_serialized_manifests()
                 .into_iter()
                 .filter_map(|serialized| {
                     if serialized.len() > crate::validator::validator_list::MAX_MANIFEST_BYTES {
@@ -3693,6 +3669,18 @@ fn apply_validator_list_collection_from_peer(
     peer_id: overlay::PeerId,
     collection: &overlay::TmValidatorListCollection,
 ) {
+    // rippled 3.5.0 a41c0679f2: reject oversized manifests before hashing or
+    // applying the message, and charge kFeeMalformedData.
+    if validator_list_manifest_oversized(
+        &collection.manifest,
+        collection
+            .blobs
+            .iter()
+            .filter_map(|blob| blob.manifest.as_deref()),
+    ) {
+        charge_oversized_validator_list_manifest(root, peer_id, "ValidatorListCollection");
+        return;
+    }
     let Some((manifest, version, blobs)) = validator_list_collection_blobs(collection) else {
         return;
     };
@@ -3711,16 +3699,196 @@ fn apply_validator_list_collection_from_peer(
     broadcast_validator_list_collection(root, &stats, hash);
 }
 
+/// Whether a validator-list message carries a collection or blob manifest
+/// over `kMaxManifestBase64` (rippled 3.5.0 a41c0679f2). rippled puts the
+/// site's base64 text on the wire; this bound is never exceeded by an honest
+/// peer under that encoding or under quaxar's decoded-bytes reading, so the
+/// charge cannot hit one. A manifest between the raw and base64 bounds is
+/// still refused, uncharged, by `validator_list_collection_blobs`.
+fn validator_list_manifest_oversized<'a>(
+    manifest: &[u8],
+    mut blob_manifests: impl Iterator<Item = &'a [u8]>,
+) -> bool {
+    let max = crate::validator::validator_list::MAX_MANIFEST_BASE64_BYTES;
+    manifest.len() > max || blob_manifests.any(|blob_manifest| blob_manifest.len() > max)
+}
+
+fn charge_oversized_validator_list_manifest(
+    root: &crate::ApplicationRoot,
+    peer_id: overlay::PeerId,
+    message_type: &str,
+) {
+    tracing::warn!(target: "overlay", peer_id, "Ignored {message_type} with oversized manifest");
+    if let Some(peer) = root
+        .overlay_runtime()
+        .and_then(|overlay_rt| overlay_rt.overlay().find_peer_by_short_id(peer_id))
+    {
+        peer.charge(
+            (*resource::FEE_MALFORMED_DATA).clone(),
+            "oversized manifest".to_owned(),
+        );
+    }
+}
+
 /// Atomically consume only bootstrap-owned validator queues, leaving every
 /// unrelated inbound family to its designated consumer.
 fn take_validator_list_inbound(
     overlay: &Arc<overlay::OverlayImpl>,
 ) -> (
-    Vec<overlay::PeerMessage<overlay::TmManifests>>,
     Vec<overlay::PeerMessage<overlay::TmValidatorList>>,
     Vec<overlay::PeerMessage<overlay::TmValidatorListCollection>>,
 ) {
     overlay.queued_inbound().take_validator_messages()
+}
+
+/// Install the manifest intake drain job (rippled 3.5.0
+/// `OverlayImpl::armManifestDrainJob`, 1d952bdc29). The intake queue posts
+/// the job when the first message arrives and no job is pending; a pass that
+/// stops at its batch or time bound posts the follow-up.
+fn install_manifest_drain_job(root: &crate::ApplicationRoot, overlay: Arc<overlay::OverlayImpl>) {
+    let starter_root = root.clone();
+    let starter_overlay = Arc::clone(&overlay);
+    overlay
+        .queued_inbound()
+        .manifest_intake()
+        .set_drain_starter(Box::new(move || {
+            arm_manifest_drain_job(starter_root.clone(), Arc::clone(&starter_overlay))
+        }));
+}
+
+fn arm_manifest_drain_job(
+    root: crate::ApplicationRoot,
+    overlay: Arc<overlay::OverlayImpl>,
+) -> bool {
+    let job_root = root.clone();
+    root.job_queue().add_job(
+        crate::job::job_types::JobType::JtManifest,
+        "RcvManifests",
+        move || {
+            let intake = overlay.queued_inbound().manifest_intake();
+            let rearm = intake.drain_pass(
+                &|| job_root.job_queue().is_stopping(),
+                &|peer_id| overlay.find_peer_by_short_id(peer_id).is_some(),
+                &mut |peer_id, message| {
+                    process_manifests_message(&job_root, &overlay, peer_id, message);
+                },
+            );
+            if rearm {
+                intake.arm();
+            }
+        },
+    )
+}
+
+/// rippled 3.5.0 `OverlayImpl::onManifests`: apply one TMManifests message to
+/// the validator manifest cache and relay the newly accepted entries.
+///
+/// Every trusted manifest is processed; untrusted ones stop once the
+/// configured count has been handled. An invalid manifest charges the sender
+/// `kFeeInvalidSignature` and ends the message. A manifest held in probation
+/// or with its relay throttled is stored but not relayed.
+fn process_manifests_message(
+    root: &crate::ApplicationRoot,
+    overlay: &Arc<overlay::OverlayImpl>,
+    peer_id: overlay::PeerId,
+    message: overlay::TmManifests,
+) {
+    use crate::state::manifest::ManifestDisposition;
+
+    let total = message.list.len();
+    let mut relay_list = Vec::new();
+    let mut trusted_manifest_accepted = false;
+    let max_untrusted_count = root.manifest_limits().max_untrusted_count;
+    let mut untrusted_processed = 0usize;
+    let mut skipped_untrusted = false;
+    let mut throttled = 0usize;
+
+    for (index, wire_manifest) in message.list.into_iter().enumerate() {
+        if wire_manifest.stobject.len() > MAX_MANIFEST_BYTES {
+            continue;
+        }
+        let Some(manifest) = crate::state::manifest::deserialize_manifest(&wire_manifest.stobject)
+        else {
+            tracing::debug!(target: "overlay", peer_id, "Malformed manifest #{}", index + 1);
+            continue;
+        };
+
+        // Resolve trust before taking the manifest-cache lock.
+        let master_key = manifest.master_key;
+        let is_trusted = root.validators().listed(master_key);
+        let Some(policy) =
+            manifest_rate_limit_policy(is_trusted, &mut untrusted_processed, max_untrusted_count)
+        else {
+            skipped_untrusted = true;
+            continue;
+        };
+
+        let disposition = root
+            .manifest_cache()
+            .apply_manifest_with_policy(manifest, policy);
+        if disposition == ManifestDisposition::Invalid {
+            // Every node verifies a manifest before relaying it, so a
+            // well-behaved peer never sends one that fails here. One message
+            // costs at most one failed check.
+            if let Some(peer) = overlay.find_peer_by_short_id(peer_id) {
+                peer.charge(
+                    (*resource::FEE_INVALID_SIGNATURE).clone(),
+                    "invalid manifest".to_owned(),
+                );
+            }
+            tracing::debug!(target: "overlay", peer_id,
+                "Manifests: stopped at #{} of {total}: invalid", index + 1);
+            break;
+        }
+        if disposition == ManifestDisposition::UntrustedThrottled {
+            throttled += 1;
+        }
+        if relay_accepted_manifest(disposition) {
+            if is_trusted {
+                root.manifest_cache().promote_to_trusted(&master_key);
+                trusted_manifest_accepted = true;
+            }
+            relay_list.push(wire_manifest);
+        }
+    }
+
+    if skipped_untrusted {
+        if let Some(peer) = overlay.find_peer_by_short_id(peer_id) {
+            peer.charge(
+                (*resource::FEE_MALFORMED_REQUEST).clone(),
+                "too many untrusted manifests".to_owned(),
+            );
+        }
+        tracing::warn!(target: "overlay", peer_id,
+            "Manifests: message had {total} entries; processed all trusted plus the first {max_untrusted_count} untrusted");
+    }
+    if throttled > 0 {
+        tracing::debug!(target: "overlay", peer_id,
+            "Manifests: {throttled} of {total} untrusted updates stored with relay deferred");
+    }
+
+    if trusted_manifest_accepted && let Err(error) = root.persist_manifest_caches() {
+        tracing::error!(target: "manifest", %error,
+            "failed to persist newly accepted trusted manifest");
+    }
+
+    if !relay_list.is_empty() {
+        let message = overlay::Message::new(
+            overlay::ProtocolMessage::new(overlay::ProtocolPayload::Manifests(
+                overlay::TmManifests {
+                    list: relay_list,
+                    ..Default::default()
+                },
+            )),
+            None,
+        );
+        // quaxar does not echo a peer's accepted manifests back to it.
+        for peer in overlay.active_peers() {
+            if peer.id() != peer_id {
+                peer.send(message.clone());
+            }
+        }
+    }
 }
 
 /// Apply rippled's trust-first `TMManifests` admission rule. Trusted entries
@@ -8136,6 +8304,27 @@ mod tests {
         assert!(validator_list_collection_blobs(&oversized).is_none());
     }
 
+    // rippled 3.5.0 a41c0679f2: a collection or blob manifest over
+    // kMaxManifestBase64 is charged kFeeMalformedData before hashing.
+    #[test]
+    fn oversized_validator_list_manifests_are_detected_before_hashing() {
+        let max = crate::validator::validator_list::MAX_MANIFEST_BASE64_BYTES;
+        assert_eq!(max, 480);
+        let ok = vec![0u8; max];
+        let big = vec![0u8; max + 1];
+        use super::validator_list_manifest_oversized;
+        assert!(!validator_list_manifest_oversized(&ok, std::iter::empty()));
+        assert!(validator_list_manifest_oversized(&big, std::iter::empty()));
+        assert!(!validator_list_manifest_oversized(
+            &ok,
+            [ok.as_slice()].into_iter()
+        ));
+        assert!(validator_list_manifest_oversized(
+            &ok,
+            [ok.as_slice(), big.as_slice()].into_iter()
+        ));
+    }
+
     #[test]
     fn ledger_data_sequence_admission_matches_peerimp_rules() {
         assert!(ledger_data_sequence_is_admissible(
@@ -8478,6 +8667,14 @@ mod tests {
         );
         assert!(!relay_accepted_manifest(
             ManifestDisposition::UntrustedCapacity,
+        ));
+        // rippled 3.5.0 (3d0dfea2bf): probation entries are held locally and
+        // a throttled update is relayed later by the cache.
+        assert!(!relay_accepted_manifest(
+            ManifestDisposition::AcceptedProbation,
+        ));
+        assert!(!relay_accepted_manifest(
+            ManifestDisposition::UntrustedThrottled,
         ));
     }
 
