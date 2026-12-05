@@ -21,6 +21,33 @@ JSON object or array. The repository `quaxar.cfg` serves HTTP on
 `127.0.0.1:5005` and WebSocket on `127.0.0.1:6006`. Use WebSocket for
 `subscribe` and `unsubscribe`.
 
+### Batches and request limits
+
+A request body or WebSocket message may be at most 1,000,000 bytes. A larger
+HTTP body gets HTTP 400. A larger WebSocket message closes the connection with
+code 1009 and no reply. A WebSocket message that is not a JSON object gets
+`{"type":"error","error":"jsonInvalid","value":...}`, where `value` holds at
+most the first 256 bytes of the message.
+
+`POST /` with `"method": "batch"` runs each entry of `params` as a request,
+as rippled does. Each entry carries its own `method` and fields:
+
+```json
+{"method":"batch","params":[{"method":"ping"},{"method":"server_info"}]}
+```
+
+quaxar also accepts `POST /v2/batch` with a JSON array of ordinary JSON-RPC
+requests. Either form holds at most 100 entries, for admin clients too; a
+larger batch gets HTTP 400 `Batch has too many entries`. A batch stops at the
+first entry the client is too loaded to serve, so the reply can hold fewer
+entries than the request.
+
+A request rejected before it runs is charged to the client's resource
+balance: a body that does not parse, a malformed or oversized batch, a batch
+entry that is not an object, and an invalid `api_version`. A client that
+keeps sending them is refused (HTTP 503) or disconnected (WebSocket close
+code 1008). Admin clients are not charged.
+
 ## Access roles
 
 Each request gets the user or admin role from its port's `admin`,
