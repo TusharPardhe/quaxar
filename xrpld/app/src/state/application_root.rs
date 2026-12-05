@@ -71,7 +71,7 @@ use basics::tagged_cache::MonotonicClock;
 use ledger::OrderBookDB;
 use ledger::{
     ApplyView, CanonicalTXSet, Ledger, LedgerMasterCaughtUp, LedgerNodeObjectType,
-    NullOrderBookDBJournal, NullOrderBookDBRuntime, OpenView, ReadView, Sandbox, TxsRawView,
+    NullOrderBookDBJournal, OpenView, ReadView, Sandbox, TxsRawView,
 };
 use overlay::Cluster;
 use overlay::{Overlay, OverlayHandoff, OverlayImpl, PeerReservationSource};
@@ -604,6 +604,44 @@ pub(crate) struct LedgerAdvanceWorker {
 /// Older ledgers `rpc_ledger_with_node_fetcher` keeps.
 const FETCHER_ATTACHED_LEDGERS: usize = 4;
 
+/// The runtime `OrderBookDB::setup` uses on a published ledger (rippled
+/// `OrderBookDBImpl` reads these from the Application): the rebuild runs as
+/// a `JtUpdatePf` job, and its completion is `LedgerMaster::newOrderBookDB`.
+struct AppOrderBookDBRuntime(ApplicationRoot);
+
+impl ledger::OrderBookDBRuntime for AppOrderBookDBRuntime {
+    fn is_need_network_ledger(&self) -> bool {
+        self.0.need_network_ledger()
+    }
+
+    fn is_stopping(&self) -> bool {
+        self.0.job_queue.is_stopping()
+    }
+
+    fn enqueue_update(&self, job_name: String, job: ledger::OrderBookUpdateJob) {
+        let _ = self
+            .0
+            .job_queue
+            .add_job(crate::job::job_types::JobType::JtUpdatePf, job_name, job);
+    }
+
+    fn notify_new_order_book_db(&self) {
+        let _ = self.0.new_order_book_db();
+    }
+}
+
+pub(crate) fn app_order_book_db_runtime(
+    root: &ApplicationRoot,
+) -> Arc<dyn ledger::OrderBookDBRuntime> {
+    Arc::new(AppOrderBookDBRuntime(root.clone()))
+}
+
+/// A path search over one ledger, for `ApplicationRoot::update_paths`
+/// (rippled `PathRequestManager::updateAll` searches the ledger its
+/// `AssetCache` holds). A plain function, so it holds no `ApplicationRoot`.
+pub type PathUpdateSourceFactory =
+    for<'a> fn(&'a ApplicationRoot, Arc<Ledger>) -> Box<dyn crate::paths::PathFinderSource + 'a>;
+
 #[derive(Clone)]
 pub struct ApplicationRoot {
     registry: ApplicationRegistryOwners,
@@ -660,6 +698,10 @@ pub struct ApplicationRoot {
     /// (rippled pubAccountTransaction, pubProposedAccountTransaction,
     /// pubBookTransaction and pubMPTTransaction).
     routed_transaction_sink: SharedRoutedTransactionSink,
+    /// Builds the path search for a given ledger, installed by the server
+    /// crate (which owns the path engine). `update_paths` needs it to push
+    /// `path_find` updates.
+    path_update_source: Arc<std::sync::RwLock<Option<PathUpdateSourceFactory>>>,
     network_ops_state: Arc<SharedNetworkOpsState>,
     network_ops_runtime: Option<Arc<AppNetworkOpsRuntime>>,
     network_ops_validation_runtime: Option<Arc<AppNetworkOpsValidationRuntime>>,
@@ -3420,6 +3462,78 @@ pub(crate) fn apply_submit_fee_claim_reset<V: ledger::ApplyView>(
     )
 }
 
+/// rippled dd67307e55 in a dry run (`simulate`): the `metaDataTooLarge`
+/// branch of `Transactor::operator()` also runs under `TapDryRun`, because
+/// `ApplyStateTable::apply` builds the metadata there too.
+///
+/// `metadata` is the simulated transaction's metadata, built over `parent`
+/// without changing it. When its serialized form, with `result`, is larger
+/// than `Serializer::MAX_VALUE_OF_LENGTH_FOR_3_BYTE_HEADER`, the transaction
+/// is re-run over `parent` as a tecOVERSIZE fee claim and that claim's
+/// metadata is returned. If the claim fails, its result stands with no
+/// metadata. If its metadata is still too large, the result is tefTOO_BIG
+/// with no metadata, as rippled rejects it without applying anything.
+pub(crate) fn bound_dry_run_metadata<P: ledger::ApplyView>(
+    parent: &mut P,
+    metadata: Option<protocol::TxMeta>,
+    result: &mut ApplyResult,
+    tx: &STTx,
+    node_network_id: u32,
+    ledger_seq: u32,
+    rules: &protocol::Rules,
+) -> Option<protocol::TxMeta> {
+    let too_large = |metadata: &mut protocol::TxMeta, ter: Ter| {
+        let mut serialized = Serializer::default();
+        metadata.add_raw(&mut serialized, ter, 0);
+        serialized.data().len() > Serializer::MAX_VALUE_OF_LENGTH_FOR_3_BYTE_HEADER
+    };
+    let mut metadata = metadata?;
+    if !too_large(&mut metadata, result.ter) {
+        return Some(metadata);
+    }
+    tracing::debug!(target: "Transactor", tx = %tx.get_transaction_id(),
+        "simulated transaction metadata is too large to record");
+
+    let mut retry = ledger::FlowSandbox::new_with_flags(parent, ApplyFlags::DRY_RUN);
+    let claim = apply_submit_fee_claim_reset(
+        &mut retry,
+        tx,
+        tx.get_txn_type(),
+        ApplyFlags::DRY_RUN,
+        node_network_id,
+        Ter::TEC_OVERSIZE,
+    );
+    // A dry run never applies (rippled returns `applied: false` for
+    // TapDryRun), so only the claim's result is checked.
+    if claim.result != Ter::TEC_OVERSIZE {
+        result.ter = claim.result;
+        result.applied = false;
+        result.metadata_present = false;
+        return None;
+    }
+    let claim_metadata = retry
+        .to_tx_meta(tx.get_transaction_id(), ledger_seq, None, rules)
+        .ok()
+        .filter(|claim_metadata| {
+            let mut claim_metadata = claim_metadata.clone();
+            !too_large(&mut claim_metadata, Ter::TEC_OVERSIZE)
+        });
+    match claim_metadata {
+        Some(claim_metadata) => {
+            result.ter = Ter::TEC_OVERSIZE;
+            Some(claim_metadata)
+        }
+        None => {
+            // Fee claims also consume the Ticket. If even that metadata
+            // cannot fit, reject without charging or applying anything.
+            result.ter = Ter::TEF_TOO_BIG;
+            result.applied = false;
+            result.metadata_present = false;
+            None
+        }
+    }
+}
+
 /// Closed-ledger result of [`commit_closed_transaction_metadata`].
 pub(crate) struct ClosedTransactionMetadata {
     pub(crate) meta: protocol::TxMeta,
@@ -5606,6 +5720,7 @@ impl ApplicationRoot {
             transaction_publisher: None,
             shared_subscription_manager,
             routed_transaction_sink: Arc::new(std::sync::RwLock::new(None)),
+            path_update_source: Arc::new(std::sync::RwLock::new(None)),
             network_ops_state,
             network_ops_runtime: None,
             network_ops_validation_runtime: None,
@@ -6032,16 +6147,22 @@ impl ApplicationRoot {
                         &simulation_rules,
                     )
                     .ok()
-                    .map(|mut metadata| {
-                        let mut serialized = Serializer::default();
-                        metadata.add_raw(&mut serialized, result.0.ter, 0);
-                        metadata
-                    })
             })
             .flatten();
+        drop(simulation_view);
+        let mut apply_result = result.0;
+        let metadata = bound_dry_run_metadata(
+            &mut apply_view,
+            metadata,
+            &mut apply_result,
+            tx.as_ref(),
+            self.registry.network_id_service.get_network_id(),
+            ledger_seq,
+            &simulation_rules,
+        );
 
         SimulationOutcome {
-            result: result.0,
+            result: apply_result,
             ledger_seq,
             close_time,
             metadata,
@@ -7752,6 +7873,144 @@ impl ApplicationRoot {
         }
     }
 
+    /// rippled `Application::getPathRequestManager`.
+    pub fn path_request_manager(&self) -> Arc<crate::paths::PathRequestManager> {
+        Arc::clone(&self.registry.path_request_manager)
+    }
+
+    /// Install the per-ledger path search `update_paths` runs. Called by the
+    /// server crate, which owns the path engine.
+    pub fn set_path_update_source(&self, factory: PathUpdateSourceFactory) {
+        if let Ok(mut guard) = self.path_update_source.write() {
+            *guard = Some(factory);
+        }
+    }
+
+    /// rippled `LedgerMaster::newPathRequest`: a `path_find create` was
+    /// registered, so schedule a `JtUpdatePf` job to send its first full
+    /// reply. Returns whether path finding work is scheduled.
+    pub fn new_path_request(&self) -> bool {
+        let Some(lm_rt) = self.ledger_master_runtime() else {
+            return false;
+        };
+        lm_rt.ledger_master().new_path_request(
+            self.registry.path_request_manager.requests_pending(),
+            self.is_stopping(),
+            || self.post_update_paths("PthFindNewReq"),
+        )
+    }
+
+    /// rippled `LedgerMaster::newOrderBookDB`: the books were rebuilt, so
+    /// every request is recomputed (`forceUpdateAll`), the path ledger is
+    /// forgotten and an update job is scheduled.
+    pub fn new_order_book_db(&self) -> bool {
+        self.registry.path_request_manager.force_update_all();
+        let Some(lm_rt) = self.ledger_master_runtime() else {
+            return false;
+        };
+        lm_rt.ledger_master().new_order_book_db(
+            self.registry.path_request_manager.requests_pending(),
+            self.is_stopping(),
+            || self.post_update_paths("PthFindOBDB"),
+        )
+    }
+
+    /// rippled `LedgerMaster::newPFWork`.
+    pub fn new_path_find_work(&self, name: &'static str) -> bool {
+        let Some(lm_rt) = self.ledger_master_runtime() else {
+            return false;
+        };
+        lm_rt.ledger_master().new_path_find_work(
+            self.registry.path_request_manager.requests_pending(),
+            self.is_stopping(),
+            || self.post_update_paths(name),
+        )
+    }
+
+    fn post_update_paths(&self, name: &'static str) -> bool {
+        let root = self.clone();
+        self.job_queue.add_job(
+            crate::job::job_types::JobType::JtUpdatePf,
+            name,
+            move || root.update_paths(),
+        )
+    }
+
+    /// rippled `LedgerMaster::updatePaths`, the `JtUpdatePf` job body. Each
+    /// pass services the newest validated ledger once, or the latest closed
+    /// ledger when only a new request is waiting, and ends when there is
+    /// nothing new, the ledger is over a minute old outside standalone, or no
+    /// request is left. Every exit releases the job's path-find slot.
+    ///
+    /// quaxar's path search reads closed ledgers only, where rippled searches
+    /// the open view for a new request with no new validated ledger. Both
+    /// pass the searched view's `open()` as `is_open_view`, so here it is
+    /// always false.
+    pub fn update_paths(&self) {
+        let Some(lm_rt) = self.ledger_master_runtime() else {
+            return;
+        };
+        let lm = lm_rt.ledger_master();
+        let manager = Arc::clone(&self.registry.path_request_manager);
+        if self.need_network_ledger() {
+            tracing::debug!(target: "LedgerMaster", "Need network ledger for updating paths");
+            lm.complete_path_find_job();
+            return;
+        }
+        while !self.job_queue.is_stopping() {
+            let validated = self.validated_ledger();
+            let path_seq = lm.path_ledger().map(|ledger| ledger.header().seq);
+            let ledger = match validated {
+                Some(valid) if path_seq != Some(valid.header().seq) => {
+                    lm.set_path_ledger(Some(Arc::clone(&valid)));
+                    valid
+                }
+                _ => match (lm.has_new_path_request(), self.closed_ledger()) {
+                    (true, Some(closed)) => closed,
+                    _ => {
+                        tracing::debug!(target: "LedgerMaster",
+                            "Nothing to do for updating paths");
+                        lm.complete_path_find_job();
+                        return;
+                    }
+                },
+            };
+            if !self.standalone() {
+                let now = self.time_keeper.close_time().as_seconds();
+                if now.saturating_sub(ledger.header().close_time) > 60 {
+                    tracing::debug!(target: "LedgerMaster",
+                        "Published ledger too old for updating paths");
+                    lm.complete_path_find_job();
+                    return;
+                }
+            }
+            let factory = self.path_update_source.read().ok().and_then(|guard| *guard);
+            let (true, Some(factory)) = (manager.requests_pending(), factory) else {
+                tracing::debug!(target: "LedgerMaster",
+                    "No path requests found. Nothing to do for updating paths");
+                lm.complete_path_find_job();
+                return;
+            };
+            let source = factory(self, Arc::clone(&ledger));
+            let is_new_path_request = || lm.is_new_path_request();
+            let is_stopping = || self.job_queue.is_stopping();
+            let sent = manager.update_all(
+                source.as_ref(),
+                ledger.header().seq,
+                ledger.open(),
+                &is_new_path_request,
+                &is_stopping,
+            );
+            tracing::debug!(target: "LedgerMaster", seq = ledger.header().seq,
+                updates = sent.len(), "Updated paths");
+            if !manager.requests_pending() {
+                lm.complete_path_find_job();
+                return;
+            }
+        }
+        lm.complete_path_find_job();
+    }
+
     /// Install the sink for account, book and MPT subscriptions. Called by
     /// the server crate together with `set_subscription_publisher`.
     pub fn set_routed_transaction_sink(
@@ -8732,8 +8991,12 @@ impl ApplicationRoot {
             .validators
             .apply_lists(manifest, version, blobs, site_uri, Some(hash));
 
-        if result.best_disposition() <= ListDisposition::KnownSequence {
-            self.broadcast_v1_validator_list(&result, hash);
+        // rippled applyListsAndBroadcast: relay a new, expired, pending or
+        // already-known list while its publisher is available or expired.
+        if result.best_disposition() <= ListDisposition::KnownSequence
+            && result.status <= crate::validator::validator_list::PublisherStatus::Expired
+        {
+            self.broadcast_validator_lists(&result, hash);
         }
         if result.publisher_key.is_some()
             && let Err(error) = self.persist_manifest_caches()
@@ -8747,49 +9010,84 @@ impl ApplicationRoot {
         result
     }
 
-    /// Apply a v1 list received from a peer. The source peer is installed in
-    /// HashRouter before rebroadcast selection, preventing an accepted list
-    /// from being echoed straight back to its sender.
-    pub fn apply_validator_lists_from_peer(
+    /// rippled `PeerImp::onValidatorListMessage`: admit, hash, deduplicate,
+    /// apply and relay a validator list received from a peer, then record the
+    /// peer's publisher sequence and charge it for the worst disposition.
+    /// `intake` carries the message's text fields unchanged.
+    pub fn on_peer_validator_list(
         &self,
         peer_id: overlay::PeerId,
-        manifest: &str,
-        version: u32,
-        blobs: &[ValidatorBlobInfo],
-        site_uri: String,
-        hash: Uint256,
-    ) -> PublisherListStats {
-        self.registry
+        message_type: &str,
+        intake: crate::validator::list_relay::PeerListIntake,
+    ) -> Option<PublisherListStats> {
+        use crate::validator::list_relay::{PeerListIntake, disposition_charge};
+        use overlay::Overlay;
+
+        let peer = self
+            .overlay_runtime()
+            .and_then(|overlay_rt| overlay_rt.overlay().find_peer_by_short_id(peer_id));
+        let charge = |fee: &resource::Charge, reason: &str| {
+            if let Some(peer) = &peer {
+                peer.charge(fee.clone(), reason.to_owned());
+            }
+        };
+        let (manifest, version, blobs) = match intake {
+            PeerListIntake::NoBlobs => {
+                tracing::warn!(target: "overlay", peer_id, "Ignored malformed {message_type}");
+                charge(&resource::FEE_HEAVY_BURDEN_PEER, "no blobs");
+                return None;
+            }
+            PeerListIntake::OversizedManifest => {
+                tracing::warn!(target: "overlay", peer_id,
+                    "Ignored {message_type} with oversized manifest");
+                charge(&resource::FEE_MALFORMED_DATA, "oversized manifest");
+                return None;
+            }
+            PeerListIntake::Ready {
+                manifest,
+                version,
+                blobs,
+            } => (manifest, version, blobs),
+        };
+        let hash = crate::validator::validator_list::validator_list_collection_hash(
+            &manifest, version, &blobs,
+        );
+        if !self
+            .registry
             .hash_router
-            .add_suppression_peer(hash, peer_id);
-        self.apply_validator_lists(manifest, version, blobs, site_uri, hash)
+            .add_suppression_peer(hash, peer_id)
+        {
+            tracing::debug!(target: "overlay", peer_id,
+                "{message_type}: received duplicate {message_type}");
+            charge(&resource::FEE_USELESS_DATA, "duplicate");
+            return None;
+        }
+        let site_uri = peer
+            .as_ref()
+            .map(|peer| peer.remote_address().to_string())
+            .unwrap_or_default();
+        let result = self.apply_validator_lists(&manifest, version, &blobs, site_uri, hash);
+        if matches!(
+            result.best_disposition(),
+            ListDisposition::Accepted | ListDisposition::Expired | ListDisposition::Pending
+        ) && let (Some(peer), Some(publisher)) = (&peer, result.publisher_key)
+        {
+            peer.set_publisher_list_sequence(publisher, result.sequence);
+        }
+        if let Some((fee, reason)) = disposition_charge(result.worst_disposition()) {
+            charge(fee, reason);
+        }
+        tracing::debug!(target: "overlay", peer_id, version,
+            best = ?result.best_disposition(), "Processed {message_type}");
+        Some(result)
     }
 
     pub(crate) fn shared_hash_router(&self) -> Arc<xrpl_core::HashRouter> {
         Arc::clone(&self.registry.hash_router)
     }
 
-    pub(crate) fn validator_list_relay_skip(
-        &self,
-        hash: Uint256,
-    ) -> Option<std::collections::BTreeSet<overlay::PeerId>> {
-        self.registry.hash_router.should_relay(hash)
-    }
-
-    pub(crate) fn add_validator_list_suppression_peer(
-        &self,
-        hash: Uint256,
-        peer_id: overlay::PeerId,
-    ) -> bool {
-        self.registry
-            .hash_router
-            .add_suppression_peer(hash, peer_id)
-    }
-
     /// rippled `broadcastBlobs` for lists `update_trusted` rotated in to
-    /// current. quaxar's list relay sends the current list to every peer
-    /// that negotiated validator-list propagation, as it does after a site
-    /// or peer list is applied.
+    /// current, sent the same way as after a site or peer list is applied.
     fn broadcast_rotated_validator_lists(
         &self,
         rotated: &[crate::validator::validator_list::RotatedPublisherList],
@@ -8804,62 +9102,32 @@ impl ApplicationRoot {
                 crate::validator::validator_list::PublisherStatus::Available,
                 list.sequence,
             );
-            self.broadcast_v1_validator_list(&stats, hash);
+            self.broadcast_validator_lists(&stats, hash);
         }
     }
 
-    fn broadcast_v1_validator_list(&self, result: &PublisherListStats, hash: Uint256) {
-        use overlay::{Overlay, ProtocolFeature};
+    /// rippled `ValidatorList::broadcastBlobs`: one relay decision for the
+    /// list hash, then v2 collections to peers on protocol 2.2 and later and
+    /// the v1 current list to peers on 2.1. Fields are the site's text.
+    fn broadcast_validator_lists(&self, result: &PublisherListStats, hash: Uint256) {
+        use overlay::Overlay;
 
         let Some(publisher) = result.publisher_key else {
             return;
         };
-        let Some(to_skip) = self.registry.hash_router.should_relay(hash) else {
+        let Some(collection) = self.validators.collection_for_broadcast(publisher) else {
             return;
         };
-        let Some(serde_json::Value::Object(body)) =
-            self.validators.get_available(&publisher.to_hex(), Some(1))
-        else {
-            return;
-        };
-        let Some(manifest) = body.get("manifest").and_then(serde_json::Value::as_str) else {
-            return;
-        };
-        let Some(blob) = body.get("blob").and_then(serde_json::Value::as_str) else {
-            return;
-        };
-        let Some(signature) = body.get("signature").and_then(serde_json::Value::as_str) else {
-            return;
-        };
-        let Some(signature) = basics::string_utilities::str_unhex(signature) else {
-            return;
-        };
-        let protocol = overlay::ProtocolMessage::new(overlay::ProtocolPayload::ValidatorList(
-            overlay::TmValidatorList {
-                manifest: basics::base64::base64_decode(manifest),
-                blob: basics::base64::base64_decode(blob),
-                signature,
-                version: 1,
-            },
-        ));
         let Some(overlay_rt) = self.overlay_runtime() else {
             return;
         };
-        for peer in overlay_rt.overlay().active_peers() {
-            if to_skip.contains(&peer.id())
-                || !peer.supports_feature(ProtocolFeature::ValidatorListPropagation)
-                || peer.publisher_list_sequence(publisher).unwrap_or_default() >= result.sequence
-            {
-                continue;
-            }
-            peer.set_publisher_list_sequence(publisher, result.sequence);
-            peer.send(overlay::Message::new(protocol.clone(), None));
-            // Match v1 sendValidatorList: each successful outbound message is
-            // recorded as a suppression peer before future rebroadcasts.
-            self.registry
-                .hash_router
-                .add_suppression_peer(hash, peer.id());
-        }
+        let peers = overlay_rt.overlay().active_peers();
+        crate::validator::list_relay::broadcast_blobs(
+            &peers,
+            &collection,
+            hash,
+            &self.registry.hash_router,
+        );
     }
 
     pub fn validator_sites(&self) -> Arc<ValidatorSite> {
@@ -10005,7 +10273,7 @@ impl ApplicationRoot {
         self.on_published_ledger(Arc::clone(&full));
         let _ = self.order_book_db().setup(
             Arc::clone(&full),
-            Arc::new(NullOrderBookDBRuntime),
+            Arc::new(AppOrderBookDBRuntime(self.clone())),
             Arc::new(NullOrderBookDBJournal),
         );
         Ok(Some(full))
@@ -10269,6 +10537,11 @@ impl ApplicationRoot {
                     }
                 }
             }
+        }
+        // rippled doAdvance: after publishing, `newPFWork("PthFindNewLed")`
+        // services path_find subscriptions on the new validated ledger.
+        if !report.published.is_empty() {
+            let _ = self.new_path_find_work("PthFindNewLed");
         }
 
         // Preserve a later event that raced this serialized pass: only the

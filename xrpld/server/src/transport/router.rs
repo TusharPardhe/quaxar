@@ -1374,8 +1374,12 @@ where
                     metadata.unlimited =
                         matches!(metadata.role, RpcRole::Admin | RpcRole::Identified);
                     let api_version = metadata.api_version;
-                    let is_subscription =
-                        envelope.method == "subscribe" || envelope.method == "unsubscribe";
+                    // path_find keeps its request on the session (rippled
+                    // `InfoSub::setRequest`) and pushes updates to it, so it
+                    // needs the session like subscribe does.
+                    let is_subscription = envelope.method == "subscribe"
+                        || envelope.method == "unsubscribe"
+                        || envelope.method == "path_find";
 
                     let (reply, params, load_type) = if metadata.role == RpcRole::Forbid {
                         // rippled `processSession`: `loadType =

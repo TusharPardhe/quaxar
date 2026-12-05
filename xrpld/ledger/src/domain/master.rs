@@ -988,13 +988,30 @@ where
         LedgerMasterCaughtUp::Yes
     }
 
-    pub fn new_path_request(&self, requests_pending: bool, is_stopping: bool) -> bool {
-        let scheduled = self.new_pf_work(requests_pending, is_stopping);
+    /// rippled `LedgerMaster::newPathRequest`. `enqueue` posts the
+    /// `JtUpdatePf` job that runs `updatePaths` and returns whether the job
+    /// queue took it.
+    pub fn new_path_request(
+        &self,
+        requests_pending: bool,
+        is_stopping: bool,
+        enqueue: impl FnOnce() -> bool,
+    ) -> bool {
+        let scheduled = self.new_pf_work(requests_pending, is_stopping, enqueue);
         self.path_state
             .lock()
             .expect("path-state mutex must not be poisoned")
             .new_request = scheduled;
         scheduled
+    }
+
+    /// rippled `updatePaths` reads `pathFindNewRequest_` without clearing
+    /// it to choose the open ledger when no new validated ledger is waiting.
+    pub fn has_new_path_request(&self) -> bool {
+        self.path_state
+            .lock()
+            .expect("path-state mutex must not be poisoned")
+            .new_request
     }
 
     pub fn is_new_path_request(&self) -> bool {
@@ -1007,14 +1024,32 @@ where
         ret
     }
 
-    pub fn new_order_book_db(&self, requests_pending: bool, is_stopping: bool) -> bool {
+    /// rippled `LedgerMaster::newOrderBookDB`, after the caller has run
+    /// `PathRequestManager::forceUpdateAll`.
+    pub fn new_order_book_db(
+        &self,
+        requests_pending: bool,
+        is_stopping: bool,
+        enqueue: impl FnOnce() -> bool,
+    ) -> bool {
         let mut state = self
             .path_state
             .lock()
             .expect("path-state mutex must not be poisoned");
         state.path_ledger = None;
         drop(state);
-        self.new_pf_work(requests_pending, is_stopping)
+        self.new_pf_work(requests_pending, is_stopping, enqueue)
+    }
+
+    /// rippled `LedgerMaster::newPFWork`, for callers such as `doAdvance`
+    /// ("PthFindNewLed") that schedule path finding directly.
+    pub fn new_path_find_work(
+        &self,
+        requests_pending: bool,
+        is_stopping: bool,
+        enqueue: impl FnOnce() -> bool,
+    ) -> bool {
+        self.new_pf_work(requests_pending, is_stopping, enqueue)
     }
 
     pub fn path_ledger(&self) -> Option<Arc<Ledger>> {
@@ -1222,14 +1257,22 @@ where
         sweep_ledger_master_like(&self.ledger_history, self.fetch_packs.as_ref());
     }
 
-    fn new_pf_work(&self, requests_pending: bool, is_stopping: bool) -> bool {
+    fn new_pf_work(
+        &self,
+        requests_pending: bool,
+        is_stopping: bool,
+        enqueue: impl FnOnce() -> bool,
+    ) -> bool {
         let mut state = self
             .path_state
             .lock()
             .expect("path-state mutex must not be poisoned");
+        // The job queue never runs a job inline, so posting under the
+        // path-state lock cannot re-enter it.
         if !is_stopping
             && state.path_find_threads < self.config.path_find_job_limit
             && requests_pending
+            && enqueue()
         {
             state.path_find_threads += 1;
         }
@@ -1751,12 +1794,29 @@ mod tests {
     fn master_path_request_and_fetch_pack_dispatch_are_single_flight() {
         let master = LedgerMaster::new(MonotonicClock::default(), LedgerMasterConfig::default());
 
-        assert!(master.new_path_request(true, false));
+        let posted = std::cell::Cell::new(0);
+        let post = || {
+            posted.set(posted.get() + 1);
+            true
+        };
+        assert!(master.new_path_request(true, false, post));
         assert!(master.is_new_path_request());
         assert!(!master.is_new_path_request());
         assert_eq!(master.path_find_thread_count(), 1);
+        assert_eq!(posted.get(), 1);
+        // A second job is allowed, a third is not (rippled pathFindThread_ < 2).
+        assert!(master.new_path_find_work(true, false, post));
+        assert!(master.new_path_find_work(true, false, post));
+        assert_eq!(posted.get(), 2);
+        assert_eq!(master.path_find_thread_count(), 2);
+        master.complete_path_find_job();
         master.complete_path_find_job();
         assert_eq!(master.path_find_thread_count(), 0);
+        // A job the queue refused is not counted and reports no work.
+        assert!(!master.new_path_request(true, false, || false));
+        assert_eq!(master.path_find_thread_count(), 0);
+        // No requests pending: no job.
+        assert!(!master.new_order_book_db(false, false, || panic!("no job")));
 
         assert!(master.got_fetch_pack(false, 10));
         assert!(!master.got_fetch_pack(false, 10));

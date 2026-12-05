@@ -56,6 +56,9 @@ pub struct BuiltinDispatcher<S> {
     pub subscriptions: SubscriptionManager,
     pub path_requests: Option<Arc<rpc::PathRequestManager>>,
     pub path_source: Option<Arc<dyn rpc::PathFinderSource + Send + Sync>>,
+    /// rippled `LedgerMaster::newPathRequest`, run after `path_find create`
+    /// registers a request so an update job sends its full replies.
+    pub new_path_request: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// The `public_url` admin RPC; `None` answers notReady.
     pub public_url: Option<tunnel::PublicUrlHandle>,
 }
@@ -67,6 +70,7 @@ impl<S> BuiltinDispatcher<S> {
             subscriptions,
             path_requests: None,
             path_source: None,
+            new_path_request: None,
             public_url: None,
         }
     }
@@ -78,6 +82,11 @@ impl<S> BuiltinDispatcher<S> {
     ) -> Self {
         self.path_requests = Some(path_requests);
         self.path_source = Some(path_source);
+        self
+    }
+
+    pub fn with_new_path_request(mut self, hook: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
+        self.new_path_request = Some(hook);
         self
     }
 }
@@ -242,7 +251,10 @@ where
         .map(|ledger| ledger.seq)
         .unwrap_or_default();
 
-    RpcReply::result(rpc::do_path_find(
+    let previous_request = request
+        .session
+        .and_then(|session| session.path_request_id());
+    let reply = rpc::do_path_find(
         request.params,
         request.metadata.api_version,
         &dispatcher.source,
@@ -250,7 +262,20 @@ where
         path_requests.as_ref(),
         path_source.as_ref(),
         closed_ledger_index,
-    ))
+    );
+    // rippled makePathRequest: a registered request is followed by
+    // `LedgerMaster::newPathRequest`.
+    let registered = request
+        .session
+        .and_then(|session| session.path_request_id())
+        .is_some_and(|current| Some(current) != previous_request);
+    if subcommand == "create"
+        && registered
+        && let Some(new_path_request) = dispatcher.new_path_request.as_ref()
+    {
+        let _ = new_path_request();
+    }
+    RpcReply::result(reply)
 }
 
 fn handle_ripple_path_find<S>(

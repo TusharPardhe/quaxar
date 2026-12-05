@@ -28,16 +28,41 @@ fn fetch_pack_cache_returns_matching_blob_and_erases_entry() {
     assert_eq!(cache.get_fetch_pack(hash), None);
 }
 
+// Hardening beyond rippled 3.5.0: data that does not hash to the hash it is
+// offered under is never cached (rippled stores it and drops it only in
+// getFetchPack).
 #[test]
-fn fetch_pack_cache_discards_invalid_blob_after_retrieval() {
+fn fetch_pack_cache_refuses_data_under_the_wrong_hash() {
     let clock = ManualClock::new(0);
     let cache = FetchPackCache::new(8, Duration::seconds(60), clock);
     let blob = vec![9u8, 8, 7, 6];
 
-    cache.add_fetch_pack(Uint256::from_array([0x55; 32]), blob);
+    assert!(!cache.add_fetch_pack(Uint256::from_array([0x55; 32]), blob));
 
-    assert_eq!(cache.get_fetch_pack(Uint256::from_array([0x55; 32])), None);
     assert_eq!(cache.get_cache_size(), 0);
+    assert_eq!(cache.get_cache_bytes(), 0);
+    assert_eq!(cache.get_fetch_pack(Uint256::from_array([0x55; 32])), None);
+}
+
+// A peer cannot fill the shared byte budget with junk: mismatched nodes are
+// refused before any bytes are reserved, so a real node still fits after a
+// full budget's worth of junk.
+#[test]
+fn junk_under_claimed_hashes_cannot_fill_the_fetch_pack_budget() {
+    use ledger::fetch_pack::{FETCH_PACK_CACHE_BYTES, FETCH_PACK_MAX_NODE_BYTES};
+
+    let cache = FetchPackCache::new(1024, Duration::seconds(60), ManualClock::new(0));
+    for n in 0..(FETCH_PACK_CACHE_BYTES / FETCH_PACK_MAX_NODE_BYTES) {
+        let junk = vec![n as u8; FETCH_PACK_MAX_NODE_BYTES];
+        assert!(!cache.add_fetch_pack(Uint256::from_array([n as u8; 32]), junk));
+    }
+    assert_eq!(cache.get_cache_bytes(), 0);
+    assert_eq!(cache.get_cache_size(), 0);
+
+    let node = vec![7u8; FETCH_PACK_MAX_NODE_BYTES];
+    let hash = sha512_half(&node);
+    assert!(cache.add_fetch_pack(hash, node.clone()));
+    assert_eq!(cache.get_fetch_pack(hash), Some(node));
 }
 
 #[test]

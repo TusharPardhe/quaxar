@@ -33,6 +33,7 @@ pub(crate) use app_server_info_fee::json_ratio;
 
 // Re-export commonly used types
 pub use app_server_info::ApplicationServerInfo;
+pub use ripple_path_find_engine::{LedgerPathFinderSource, ledger_path_finder_source};
 pub use app_server_info_source::{AppServerInfoView, OwnedApplicationServerInfo};
 pub use app_server_info_warnings::{
     WARN_RPC_AMENDMENT_BLOCKED, WARN_RPC_EXPIRED_VALIDATOR_LIST, WARN_RPC_UNSUPPORTED_MAJORITY,

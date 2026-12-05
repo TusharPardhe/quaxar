@@ -57,8 +57,9 @@ pub use validation::*;
 
 // Re-export from external modules
 pub use app::paths::{
-    PathFindSession, PathFindTuning, PathFinderRequest, PathFinderResult, PathFinderSource,
-    PathRequest, PathRequestManager, make_path_find_status, parse_path_finder_request,
+    PathFindSession, PathFindSink, PathFindTuning, PathFinderRequest, PathFinderResult,
+    PathFinderSource, PathRequest, PathRequestManager, make_path_find_status,
+    parse_path_finder_request,
 };
 pub use protocol::TxSearched;
 /// The resource crate, so the server charges RPC clients with the same types.
