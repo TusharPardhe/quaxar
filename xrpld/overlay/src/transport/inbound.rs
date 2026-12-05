@@ -282,6 +282,8 @@ pub struct OverlayInboundSnapshot {
 
 pub trait OverlayInboundHandler: Send + Sync {
     fn on_manifests(&self, _peer: &Arc<PeerImp>, _message: TmManifests) {}
+    /// A peer left the active set.
+    fn on_peer_deactivate(&self, _peer_id: PeerId) {}
     fn on_endpoints(&self, _peer: &Arc<PeerImp>, _message: QueuedEndpoints) {}
     fn on_transaction(&self, _peer: &Arc<PeerImp>, _message: QueuedTransaction) {}
     fn on_get_ledger(&self, _peer: &Arc<PeerImp>, _message: TmGetLedger) {}
@@ -312,6 +314,10 @@ pub trait OverlayInboundHandler: Send + Sync {
 #[derive()]
 pub struct QueuedOverlayInboundHandler {
     inner: Mutex<OverlayInboundSnapshot>,
+    /// rippled 3.5.0 bounded manifest intake queue (1d952bdc29). Manifests
+    /// go here, not to `inner.manifests`, and a single `JtManifest` job
+    /// drains them.
+    manifest_intake: crate::manifest_intake::ManifestIntakeQueue,
     /// Optional channel for immediate ledger_data delivery, bypassing the
     /// snapshot queue. reference processes TmLedgerData immediately via
     /// InboundLedgers::gotLedgerData on the network thread. This channel
@@ -429,6 +435,7 @@ impl Default for QueuedOverlayInboundHandler {
     fn default() -> Self {
         Self {
             inner: Mutex::new(OverlayInboundSnapshot::default()),
+            manifest_intake: crate::manifest_intake::ManifestIntakeQueue::default(),
             ledger_data_tx: Mutex::new(None),
             ledger_data_router: Mutex::new(None),
             ledger_data_deferred: Mutex::new(BTreeMap::new()),
@@ -1006,6 +1013,11 @@ impl QueuedOverlayInboundHandler {
         std::mem::take(&mut self.inner.lock().expect("overlay inbound lock").manifests)
     }
 
+    /// The bounded manifest intake queue drained by the `JtManifest` job.
+    pub fn manifest_intake(&self) -> &crate::manifest_intake::ManifestIntakeQueue {
+        &self.manifest_intake
+    }
+
     /// Drain only get_ledger requests from the queue, leaving all other messages.
     pub fn take_get_ledgers(&self) -> Vec<PeerMessage<TmGetLedger>> {
         std::mem::take(&mut self.inner.lock().expect("overlay inbound lock").get_ledgers)
@@ -1020,13 +1032,11 @@ impl QueuedOverlayInboundHandler {
     pub fn take_validator_messages(
         &self,
     ) -> (
-        Vec<PeerMessage<TmManifests>>,
         Vec<PeerMessage<TmValidatorList>>,
         Vec<PeerMessage<TmValidatorListCollection>>,
     ) {
         let mut inbound = self.inner.lock().expect("overlay inbound lock");
         (
-            std::mem::take(&mut inbound.manifests),
             std::mem::take(&mut inbound.validator_lists),
             std::mem::take(&mut inbound.validator_list_collections),
         )
@@ -1073,20 +1083,22 @@ impl QueuedOverlayInboundHandler {
 
 impl OverlayInboundHandler for QueuedOverlayInboundHandler {
     fn on_manifests(&self, peer: &Arc<PeerImp>, message: TmManifests) {
-        let mut inner = self.inner.lock().expect("overlay inbound lock");
-        let queued = PeerMessage {
-            peer_id: peer.id(),
-            message,
-        };
-        let retained_bytes = fallback_snapshot_bytes(&inner);
-        let queued_bytes = peer_message_bytes(&queued);
-        push_bounded(
-            &mut inner.manifests,
-            queued,
-            retained_bytes,
-            queued_bytes,
-            "manifests",
-        );
+        // rippled 3.5.0 PeerImp::onMessage(TMManifests) -> enqueueManifests.
+        // The in-memory size is computed here, off the queue lock.
+        let bytes = crate::manifest_intake::manifests_space_used(&message);
+        if self.manifest_intake.enqueue(message, peer.id(), bytes)
+            == crate::manifest_intake::ManifestEnqueue::PerPeerCapExceeded
+        {
+            // Only the flooder pays: one flat charge per refused message.
+            peer.charge(
+                (*resource::FEE_HEAVY_BURDEN_PEER).clone(),
+                "manifest intake per-peer cap".to_owned(),
+            );
+        }
+    }
+
+    fn on_peer_deactivate(&self, peer_id: PeerId) {
+        self.manifest_intake.on_peer_deactivate(peer_id);
     }
 
     fn on_endpoints(&self, _peer: &Arc<PeerImp>, message: QueuedEndpoints) {
@@ -1901,14 +1913,7 @@ mod tests {
             });
         }
 
-        let (manifests, lists, collections) = handler.take_validator_messages();
-        assert_eq!(
-            manifests
-                .iter()
-                .map(|message| message.peer_id)
-                .collect::<Vec<_>>(),
-            vec![1]
-        );
+        let (lists, collections) = handler.take_validator_messages();
         assert_eq!(
             lists
                 .iter()
@@ -1933,7 +1938,7 @@ mod tests {
                 peer_id: 4,
                 message: TmValidatorListCollection::default(),
             });
-        let (_, lists, collections) = handler.take_validator_messages();
+        let (lists, collections) = handler.take_validator_messages();
         assert!(lists.is_empty());
         assert_eq!(
             collections

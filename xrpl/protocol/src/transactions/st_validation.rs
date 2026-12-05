@@ -16,6 +16,14 @@ use crate::{
 pub const VF_FULL_VALIDATION: u32 = 0x0000_0001;
 pub const VF_FULLY_CANONICAL_SIG: u32 = 0x8000_0000;
 
+/// rippled 3.5.0 `validationUniqueId` (d58e19e42a): the key that identifies a
+/// serialized validation, such as in the HashRouter. The bytes are hashed
+/// after `HashPrefix::Validation`, so a peer cannot choose bytes whose key
+/// equals a transaction ID, which is hashed after its own prefix.
+pub fn validation_unique_id(serialized: &[u8]) -> Uint256 {
+    crate::sha512_half_slices(&[&HashPrefix::Validation.as_u32().to_be_bytes(), serialized])
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StValidationError {
     InvalidPublicKey,
@@ -24,6 +32,10 @@ pub enum StValidationError {
     KeyTypeMismatch,
     SignFailed(SignError),
     MissingRequiredField(&'static str),
+    /// The serialized object did not parse.
+    Malformed,
+    /// The fields are not in canonical order (rippled 3.5.0 d58e19e42a).
+    NonCanonicalFieldOrder,
 }
 
 impl From<SignError> for StValidationError {
@@ -81,8 +93,7 @@ impl STValidation {
     where
         LookupNodeId: FnOnce(&PublicKey) -> NodeId,
     {
-        let mut object = STObject::from_serial_iter(sit, get_field_by_symbol("sfValidation"), 0);
-        object.apply_template(validation_format());
+        let object = Self::deserialize_in_canonical_order(sit)?;
 
         let signing_pub_key = parse_validation_signing_pub_key(&object)?;
         let node_id = lookup_node_id(&signing_pub_key);
@@ -104,6 +115,31 @@ impl STValidation {
         }
 
         Ok(validation)
+    }
+
+    /// rippled 3.5.0 `STValidation::deserializeInCanonicalOrder`
+    /// (d58e19e42a): xrpld always serializes a validation in canonical field
+    /// order, so any other order comes from a faulty or malicious peer.
+    /// Rejecting it also keeps a validation's raw bytes, and so its
+    /// suppression key, unique.
+    fn deserialize_in_canonical_order(
+        sit: &mut SerialIter<'_>,
+    ) -> Result<STObject, StValidationError> {
+        let mut object = STObject::new(get_field_by_symbol("sfValidation"));
+        object.reserve(validation_format().size());
+        if !object.set_from_serial_iter(sit, 0) {
+            return Err(StValidationError::Malformed);
+        }
+        let mut previous_code = None;
+        for field in object.iter() {
+            let code = field.fname().code();
+            if previous_code.is_some_and(|previous| code <= previous) {
+                return Err(StValidationError::NonCanonicalFieldOrder);
+            }
+            previous_code = Some(code);
+        }
+        object.apply_template(validation_format());
+        Ok(object)
     }
 
     pub fn from_serial_iter_default_node_id(
@@ -191,6 +227,17 @@ impl STValidation {
 
     pub fn get_node_id(&self) -> NodeId {
         self.node_id
+    }
+
+    /// Set the NodeID the validation is stored under once its trust is
+    /// decided (rippled 3.5.0 `setNodeID`, 252bf7bccc). A manifest applied
+    /// since deserialization can change the master key a signer maps to.
+    pub fn set_node_id(&mut self, node_id: NodeId) {
+        debug_assert!(
+            !node_id.is_zero(),
+            "STValidation::set_node_id: nonzero node"
+        );
+        self.node_id = node_id;
     }
 
     pub fn is_valid(&self) -> bool {

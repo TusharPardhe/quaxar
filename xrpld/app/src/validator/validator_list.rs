@@ -372,13 +372,38 @@ impl<C: ValidatorListClock> ValidatorList<C> {
             return result;
         }
 
+        // rippled 3.5.0 a41c0679f2: the collection manifest is stored,
+        // relayed, cached and served even when every blob carries its own
+        // manifest, so it is checked up front.
+        if manifest.len() > MAX_MANIFEST_BASE64_BYTES {
+            tracing::warn!(target: "validator_list", "UNL collection manifest exceeds maximum size");
+            return PublisherListStats::new(ListDisposition::Invalid);
+        }
+        let Some(global_manifest) = deserialize_manifest_base64_bounded(manifest) else {
+            tracing::warn!(target: "validator_list", "UNL collection manifest cannot be deserialized");
+            return PublisherListStats::new(ListDisposition::Invalid);
+        };
+        if !global_manifest.verify() {
+            tracing::warn!(target: "validator_list", "UNL collection manifest has an invalid signature");
+            return PublisherListStats::new(ListDisposition::Invalid);
+        }
+
         let mut aggregate = PublisherListStats::default();
         let mut touched_publishers = BTreeSet::new();
         let mut state = self.state.write().expect("validator list write lock");
+        if !state
+            .publisher_lists
+            .contains_key(&global_manifest.master_key)
+        {
+            tracing::warn!(target: "validator_list",
+                "UNL collection manifest is signed with an unrecognized master public key");
+            return PublisherListStats::new(ListDisposition::Untrusted);
+        }
         for blob in blobs {
             let result = self.apply_list_locked(
                 &mut state,
                 manifest,
+                global_manifest.master_key,
                 blob.manifest.as_deref(),
                 &blob.blob,
                 &blob.signature,
@@ -667,6 +692,14 @@ impl<C: ValidatorListClock> ValidatorList<C> {
         self.validator_manifests.get_master_key(&identity)
     }
 
+    /// Record a signature-valid validation from an unlisted signing key in
+    /// the validator manifest cache (rippled 3.5.0 `noteKeyUse`). Returns the
+    /// manifest to relay if this promoted the key or released a throttled
+    /// update.
+    pub fn note_key_use(&self, signing_key: PublicKey) -> Option<Vec<u8>> {
+        self.validator_manifests.note_key_use(&signing_key)
+    }
+
     pub fn get_listed_key(&self, identity: PublicKey) -> Option<PublicKey> {
         let state = self.state.read().expect("validator list read lock");
         let public_key = self.validator_manifests.get_master_key(&identity);
@@ -674,6 +707,18 @@ impl<C: ValidatorListClock> ValidatorList<C> {
             .key_listings
             .contains_key(&public_key)
             .then_some(public_key)
+    }
+
+    /// Whether `identity` is a configured publisher key, whatever its status
+    /// (rippled 3.5.0 `isConfiguredPublisher`, 2628ee6a76). Publisher
+    /// manifests are persisted for these keys, so an accepted revocation
+    /// survives a restart.
+    pub fn is_configured_publisher(&self, identity: PublicKey) -> bool {
+        self.state
+            .read()
+            .expect("validator list read lock")
+            .publisher_lists
+            .contains_key(&identity)
     }
 
     pub fn trusted_publisher(&self, identity: PublicKey) -> bool {
@@ -920,6 +965,7 @@ impl<C: ValidatorListClock> ValidatorList<C> {
         &self,
         state: &mut ValidatorListState,
         global_manifest: &str,
+        global_master_key: PublicKey,
         local_manifest: Option<&str>,
         blob: &str,
         signature: &str,
@@ -931,6 +977,11 @@ impl<C: ValidatorListClock> ValidatorList<C> {
         let Some(manifest) = deserialize_manifest_base64_bounded(manifest) else {
             return PublisherListStats::new(ListDisposition::Invalid);
         };
+        if manifest.master_key != global_master_key {
+            tracing::warn!(target: "validator_list",
+                "UNL manifest master key does not match the collection manifest");
+            return PublisherListStats::new(ListDisposition::Invalid);
+        }
         let (result, publisher_key, list_json) =
             self.verify_locked(state, manifest, blob, signature);
         let Some(publisher_key) = publisher_key else {
@@ -1092,6 +1143,18 @@ impl<C: ValidatorListClock> ValidatorList<C> {
                 PublisherStatus::Revoked,
             );
             collection.remaining.clear();
+        }
+
+        // rippled 3.5.0 2628ee6a76: a publisher whose master key is revoked
+        // stays untrusted, whatever manifest the list carries. Without this,
+        // a stale manifest leaves `get_signing_key` returning the revoked
+        // master key, which would then verify a blob it signed.
+        if self.publisher_manifests.revoked(&master_public_key) {
+            return (
+                ListDisposition::Untrusted,
+                Some(master_public_key),
+                serde_json::Value::Null,
+            );
         }
 
         let signing_key = self.publisher_manifests.get_signing_key(&master_public_key);

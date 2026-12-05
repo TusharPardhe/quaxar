@@ -227,14 +227,16 @@ fn listing_a_capped_manifest_releases_its_untrusted_capacity_slot() {
 
     let mut promoted = None;
     let mut promoted_manifest = None;
-    // Fill rippled's untrusted cap (kMaxUntrustedCount = 300).
+    // rippled 3.5.0 (3d0dfea2bf): new unlisted keys wait in a probation tier
+    // of 4 x max_untrusted_count. Fill it at the smallest configurable count.
+    validator_manifests.set_max_untrusted_count(50);
     let distinct = |tag: u8, index: usize| {
         let mut bytes = [0x01u8; 32];
         bytes[0] = tag;
         bytes[1..3].copy_from_slice(&u16::try_from(index).expect("index fits").to_be_bytes());
         bytes
     };
-    for fill in 1..=app::MAX_UNTRUSTED_MANIFESTS {
+    for fill in 1..=200 {
         let master_secret = SecretKey::from_bytes(distinct(0x10, fill));
         let signing_secret = SecretKey::from_bytes(distinct(0x20, fill));
         let (encoded, master, _) = manifest_blob(
@@ -249,7 +251,7 @@ fn listing_a_capped_manifest_releases_its_untrusted_capacity_slot() {
         assert_eq!(
             validator_manifests
                 .apply_manifest_with_policy(manifest, ManifestRateLimitCapPolicy::Capped,),
-            ManifestDisposition::Accepted
+            ManifestDisposition::AcceptedProbation
         );
         if fill == 1 {
             promoted = Some(master);
@@ -301,8 +303,8 @@ fn listing_a_capped_manifest_releases_its_untrusted_capacity_slot() {
     assert_eq!(
         validator_manifests
             .apply_manifest_with_policy(overflow, ManifestRateLimitCapPolicy::Capped),
-        ManifestDisposition::Accepted,
-        "a listed master key must no longer consume an untrusted capacity slot"
+        ManifestDisposition::AcceptedProbation,
+        "a listed master key must no longer consume a probation slot"
     );
 }
 
@@ -722,4 +724,329 @@ fn parse_blobs_rejects_oversized_v2_collection() {
     });
     assert!(ValidatorList::<FixedClock>::parse_blobs(2, &invalid).is_empty());
     assert_eq!(ManifestDisposition::Accepted as u8, 0);
+}
+
+fn revocation_blob(master_secret: &SecretKey, master_type: KeyType) -> (String, PublicKey) {
+    let master_public = derive_public_key(master_type, master_secret).expect("master key");
+    let mut object = STObject::new(protocol::sf_generic());
+    object.set_field_u32(get_field_by_symbol("sfSequence"), u32::MAX);
+    object.set_field_vl(get_field_by_symbol("sfPublicKey"), master_public.as_bytes());
+    set_manifest_signature(
+        &mut object,
+        &master_public,
+        master_secret,
+        get_field_by_symbol("sfMasterSignature"),
+    );
+    let mut serializer = Serializer::default();
+    object.add(&mut serializer);
+    (base64_encode(serializer.data()), master_public)
+}
+
+struct Publisher {
+    master_secret: SecretKey,
+    signing_secret: SecretKey,
+    manifest: String,
+    master: PublicKey,
+    signing: PublicKey,
+}
+
+fn publisher(master_fill: u8, signing_fill: u8) -> Publisher {
+    let master_secret = SecretKey::from_bytes([master_fill; 32]);
+    let signing_secret = SecretKey::from_bytes([signing_fill; 32]);
+    let (manifest, master, signing) = manifest_blob(
+        &master_secret,
+        KeyType::Ed25519,
+        &signing_secret,
+        KeyType::Secp256k1,
+        1,
+    );
+    Publisher {
+        master_secret,
+        signing_secret,
+        manifest,
+        master,
+        signing,
+    }
+}
+
+fn signed_blob(
+    publisher: &Publisher,
+    sequence: u64,
+    expiration: u64,
+    signing: (&PublicKey, &SecretKey),
+) -> ValidatorBlobInfo {
+    let validator_secret = SecretKey::from_bytes([0x77; 32]);
+    let validator_signing = SecretKey::from_bytes([0x78; 32]);
+    let (validator_manifest, validator_master, _) = manifest_blob(
+        &validator_secret,
+        KeyType::Ed25519,
+        &validator_signing,
+        KeyType::Secp256k1,
+        1,
+    );
+    let _ = publisher;
+    let blob =
+        build_validator_list_blob(sequence, expiration, validator_master, &validator_manifest);
+    let signature = sign_list(&blob, signing.0, signing.1);
+    ValidatorBlobInfo {
+        blob,
+        signature,
+        manifest: None,
+    }
+}
+
+fn list_with_publishers(
+    name: &str,
+    clock: FixedClock,
+    publishers: &[&Publisher],
+) -> ValidatorList<FixedClock> {
+    let list = ValidatorList::new(
+        ManifestCache::new(),
+        ManifestCache::new(),
+        clock,
+        temp_data_path(name),
+        None,
+    );
+    let keys = publishers
+        .iter()
+        .map(|publisher| publisher.master.to_hex())
+        .collect::<Vec<_>>();
+    assert!(list.load(None, &[], &keys, None));
+    list
+}
+
+// rippled 3.5.0 a41c0679f2 (ValidatorList_test "do not use list from
+// untrusted publisher"): a collection manifest whose master signature does
+// not verify is Invalid, checked before any blob.
+#[test]
+fn collection_manifest_with_a_bad_signature_is_invalid() {
+    let clock = FixedClock { now_ripple: 60_000 };
+    let good = publisher(161, 162);
+    let list = list_with_publishers("bad-global-sig", clock, &[&good]);
+
+    // The publisher's signing key, but a master key the secret does not match.
+    let other_master = derive_public_key(KeyType::Ed25519, &SecretKey::from_bytes([163u8; 32]))
+        .expect("master key");
+    let mut object = STObject::new(protocol::sf_generic());
+    object.set_field_u32(get_field_by_symbol("sfSequence"), 1);
+    object.set_field_vl(get_field_by_symbol("sfPublicKey"), other_master.as_bytes());
+    object.set_field_vl(
+        get_field_by_symbol("sfSigningPubKey"),
+        good.signing.as_bytes(),
+    );
+    set_manifest_signature(
+        &mut object,
+        &good.signing,
+        &good.signing_secret,
+        get_field_by_symbol("sfSignature"),
+    );
+    set_manifest_signature(
+        &mut object,
+        &good.master,
+        &good.master_secret,
+        get_field_by_symbol("sfMasterSignature"),
+    );
+    let mut serializer = Serializer::default();
+    object.add(&mut serializer);
+    let forged = base64_encode(serializer.data());
+
+    let blob = signed_blob(
+        &good,
+        1,
+        u64::from(clock.now_ripple) + 3600,
+        (&good.signing, &good.signing_secret),
+    );
+    let result = list.apply_lists(&forged, 1, &[blob], String::new(), None);
+    assert_eq!(result.best_disposition(), ListDisposition::Invalid);
+    assert_eq!(result.worst_disposition(), ListDisposition::Invalid);
+}
+
+#[test]
+fn oversized_or_unparsable_collection_manifest_is_invalid() {
+    let clock = FixedClock { now_ripple: 60_000 };
+    let good = publisher(164, 165);
+    let list = list_with_publishers("oversized-global", clock, &[&good]);
+    let blob = signed_blob(
+        &good,
+        1,
+        u64::from(clock.now_ripple) + 3600,
+        (&good.signing, &good.signing_secret),
+    );
+
+    let oversized = "A".repeat(app::MAX_MANIFEST_BASE64_BYTES + 1);
+    assert_eq!(
+        list.apply_lists(
+            &oversized,
+            1,
+            std::slice::from_ref(&blob),
+            String::new(),
+            None
+        )
+        .best_disposition(),
+        ListDisposition::Invalid
+    );
+    assert_eq!(
+        list.apply_lists(
+            &base64_encode(b"not a manifest"),
+            1,
+            std::slice::from_ref(&blob),
+            String::new(),
+            None
+        )
+        .best_disposition(),
+        ListDisposition::Invalid
+    );
+    // The well-formed manifest is accepted.
+    assert_eq!(
+        list.apply_lists(&good.manifest, 1, &[blob], String::new(), None)
+            .best_disposition(),
+        ListDisposition::Accepted
+    );
+}
+
+#[test]
+fn collection_manifest_from_an_unconfigured_publisher_is_untrusted() {
+    let clock = FixedClock { now_ripple: 60_000 };
+    let configured = publisher(166, 167);
+    let stranger = publisher(168, 169);
+    let list = list_with_publishers("unconfigured-global", clock, &[&configured]);
+    let blob = signed_blob(
+        &stranger,
+        1,
+        u64::from(clock.now_ripple) + 3600,
+        (&stranger.signing, &stranger.signing_secret),
+    );
+    let result = list.apply_lists(&stranger.manifest, 2, &[blob], String::new(), None);
+    assert_eq!(result.best_disposition(), ListDisposition::Untrusted);
+    assert_eq!(result.publisher_key, None);
+}
+
+// a41c0679f2: a blob manifest must name the collection manifest's master key,
+// even when the blob's own publisher is configured.
+#[test]
+fn blob_manifest_with_a_different_master_key_is_invalid() {
+    let clock = FixedClock { now_ripple: 60_000 };
+    let first = publisher(170, 171);
+    let second = publisher(172, 173);
+    let list = list_with_publishers("mismatched-blob-master", clock, &[&first, &second]);
+
+    let mut blob = signed_blob(
+        &second,
+        1,
+        u64::from(clock.now_ripple) + 3600,
+        (&second.signing, &second.signing_secret),
+    );
+    blob.manifest = Some(second.manifest.clone());
+    let result = list.apply_lists(&first.manifest, 2, &[blob.clone()], String::new(), None);
+    assert_eq!(result.best_disposition(), ListDisposition::Invalid);
+    assert!(list.get_available(&second.master.to_hex(), None).is_none());
+
+    // The same blob under its own publisher's collection manifest applies.
+    let result = list.apply_lists(&second.manifest, 2, &[blob], String::new(), None);
+    assert_eq!(result.best_disposition(), ListDisposition::Accepted);
+}
+
+// rippled 3.5.0 2628ee6a76: once a publisher's master key is revoked, a list
+// signed directly by that master key under a stale manifest stays untrusted.
+#[test]
+fn a_revoked_publisher_stays_untrusted() {
+    let clock = FixedClock { now_ripple: 60_000 };
+    let revoked = publisher(174, 175);
+    let list = list_with_publishers("revoked-publisher", clock, &[&revoked]);
+    let (revocation, _) = revocation_blob(&revoked.master_secret, KeyType::Ed25519);
+
+    let blob = signed_blob(
+        &revoked,
+        1,
+        u64::from(clock.now_ripple) + 3600,
+        (&revoked.signing, &revoked.signing_secret),
+    );
+    let result = list.apply_lists(&revocation, 1, &[blob], String::new(), None);
+    assert_eq!(result.best_disposition(), ListDisposition::Untrusted);
+    assert!(!list.trusted_publisher(revoked.master));
+    // Still a configured publisher, so its revocation is persisted.
+    assert!(list.is_configured_publisher(revoked.master));
+
+    // A blob signed with the revoked master key itself, carried under the
+    // older manifest.
+    let blob = signed_blob(
+        &revoked,
+        2,
+        u64::from(clock.now_ripple) + 3600,
+        (&revoked.master, &revoked.master_secret),
+    );
+    let result = list.apply_lists(&revoked.manifest, 1, &[blob], String::new(), None);
+    assert_eq!(result.best_disposition(), ListDisposition::Untrusted);
+    assert!(list.get_available(&revoked.master.to_hex(), None).is_none());
+}
+
+// rippled 3.5.0 2628ee6a76: an accepted publisher revocation is saved for
+// every configured publisher (isConfiguredPublisher, not trustedPublisher),
+// so lists from that publisher stay rejected after a restart.
+#[test]
+fn a_publisher_revocation_survives_a_restart() {
+    let clock = FixedClock { now_ripple: 60_000 };
+    let revoked = publisher(176, 177);
+    let dir = tempfile::TempDir::new().expect("wallet tempdir");
+    let wallet = quaxar_core::DatabaseCon::new_at_path(
+        dir.path(),
+        quaxar_core::WALLET_DB_NAME,
+        &[],
+        quaxar_core::WALLET_DB_INIT,
+    )
+    .expect("wallet database");
+
+    let publisher_manifests = Arc::new(ManifestCache::new());
+    let list = ValidatorList::new_with_shared_caches(
+        Arc::new(ManifestCache::new()),
+        Arc::clone(&publisher_manifests),
+        clock,
+        temp_data_path("revocation-restart-1"),
+        None,
+    );
+    assert!(list.load(None, &[], &[revoked.master.to_hex()], None));
+    let (revocation, _) = revocation_blob(&revoked.master_secret, KeyType::Ed25519);
+    let blob = signed_blob(
+        &revoked,
+        1,
+        u64::from(clock.now_ripple) + 3600,
+        (&revoked.signing, &revoked.signing_secret),
+    );
+    assert_eq!(
+        list.apply_lists(&revocation, 1, &[blob], String::new(), None)
+            .best_disposition(),
+        ListDisposition::Untrusted
+    );
+    publisher_manifests
+        .save_to_wallet(&wallet, "PublisherManifests", |key| {
+            list.is_configured_publisher(*key)
+        })
+        .expect("save publisher manifests");
+
+    // Restart: restore the publisher manifests, then load the configuration.
+    let restored = Arc::new(ManifestCache::new());
+    restored
+        .load_from_wallet(&wallet, "PublisherManifests")
+        .expect("load publisher manifests");
+    assert!(restored.revoked(&revoked.master));
+    let list = ValidatorList::new_with_shared_caches(
+        Arc::new(ManifestCache::new()),
+        restored,
+        clock,
+        temp_data_path("revocation-restart-2"),
+        None,
+    );
+    assert!(list.load(None, &[], &[revoked.master.to_hex()], None));
+    assert!(!list.trusted_publisher(revoked.master));
+    let blob = signed_blob(
+        &revoked,
+        2,
+        u64::from(clock.now_ripple) + 3600,
+        (&revoked.signing, &revoked.signing_secret),
+    );
+    assert_eq!(
+        list.apply_lists(&revoked.manifest, 1, &[blob], String::new(), None)
+            .best_disposition(),
+        ListDisposition::Untrusted
+    );
 }

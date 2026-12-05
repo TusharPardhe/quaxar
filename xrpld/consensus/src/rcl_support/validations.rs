@@ -142,13 +142,22 @@ impl<Seq: Copy + Default + PartialOrd> Default for SeqEnforcer<Seq> {
 }
 
 impl<Seq: Copy + Default + PartialOrd> SeqEnforcer<Seq> {
+    /// Whether the largest observed sequence was last advanced before
+    /// `cutoff`, the current time less the expiry window. Matches rippled
+    /// 3.5.0 `SeqEnforcer::expired` (2540c3e65a); an enforcer that was never
+    /// advanced holds sequence zero and counts as expired.
+    pub fn expired(&self, cutoff: Instant) -> bool {
+        self.when.is_none_or(|when| when < cutoff)
+    }
+
     /// Try advancing the largest observed validation sequence. Returns
     /// `false` if `s` violates the invariant that a validation must be
     /// larger than all unexpired validation sequence numbers. Matches
     /// `SeqEnforcer::operator()`.
     pub fn try_advance(&mut self, now: Instant, s: Seq, p: &ValidationParms) -> bool {
-        if let Some(when) = self.when
-            && now > when + p.validation_set_expires
+        if now
+            .checked_sub(p.validation_set_expires)
+            .is_some_and(|cutoff| self.expired(cutoff))
         {
             self.seq = Seq::default();
         }
@@ -949,6 +958,16 @@ impl<A: ValidationsAdaptor> Validations<A> {
                 inner
                     .by_sequence
                     .expire(now, self.parms.validation_set_expires, None);
+            }
+
+            // rippled 3.5.0 2540c3e65a: an expired entry would reset on its
+            // next use in add(), so erasing it leaves every result of add()
+            // unchanged. Without this, one entry per signer ever seen is kept
+            // forever.
+            if let Some(cutoff) = now.checked_sub(self.parms.validation_set_expires) {
+                inner
+                    .seq_enforcers
+                    .retain(|_, enforcer| !enforcer.expired(cutoff));
             }
         }
         tracing::debug!(elapsed = ?start.elapsed(), "Validations sets sweep lock duration");
@@ -2225,6 +2244,50 @@ mod tests {
                 .acquiring
                 .contains_key(&(trusted_current.seq(), trusted_current.id()))
         );
+    }
+
+    // rippled 3.5.0 2540c3e65a: SeqEnforcer::expired and the seqEnforcers_
+    // sweep in Validations::expire.
+    #[test]
+    fn seq_enforcer_expired_compares_the_last_advance_with_the_cutoff() {
+        let parms = ValidationParms::default();
+        let mut enforcer = SeqEnforcer::<u32>::default();
+        let start = Instant::now();
+        assert!(enforcer.expired(start));
+        assert!(enforcer.try_advance(start, 5, &parms));
+        assert!(!enforcer.expired(start));
+        assert!(enforcer.expired(start + Duration::from_secs(1)));
+        // An expired enforcer resets before comparing.
+        let later = start + parms.validation_set_expires + Duration::from_secs(1);
+        assert!(enforcer.try_advance(later, 1, &parms));
+        assert_eq!(enforcer.largest(), 1);
+    }
+
+    #[test]
+    fn expire_erases_expired_seq_enforcers() {
+        let adaptor = MockAdaptor::new(1000);
+        let first = ledger_at(1, 10);
+        let validations = Validations::new(ValidationParms::default(), adaptor);
+        assert_eq!(
+            validations.add(1, val(first.id(), first.seq(), 1000, 1, 100)),
+            ValStatus::Current
+        );
+        assert_eq!(
+            validations.add(2, val(first.id(), first.seq(), 1000, 2, 100)),
+            ValStatus::Current
+        );
+        assert_eq!(validations.size_of_seq_enforcers_cache(), 2);
+        {
+            let mut inner = validations.inner.lock();
+            inner.seq_enforcers.get_mut(&1).unwrap().when = Some(
+                Instant::now()
+                    - validations.parms().validation_set_expires
+                    - Duration::from_secs(1),
+            );
+        }
+        validations.expire();
+        assert_eq!(validations.size_of_seq_enforcers_cache(), 1);
+        assert!(validations.inner.lock().seq_enforcers.contains_key(&2));
     }
 
     #[test]

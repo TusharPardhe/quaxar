@@ -2583,8 +2583,48 @@ impl<V: AppServerInfoView> crate::handlers::get_counts::GetCountsSource
 }
 
 impl<V: AppServerInfoView> crate::handlers::print::PrintSource for ApplicationServerInfo<V> {
-    fn print_json(&self, _path: Option<&str>) -> JsonValue {
-        JsonValue::Object(BTreeMap::new())
+    fn print_json(&self, path: Option<&str>) -> JsonValue {
+        // rippled writes the Application property tree ("app"), with the
+        // overlay as its "peers" child. quaxar reports the peers section's
+        // manifest intake counters (rippled 3.5.0 1d952bdc29); the rest of
+        // the tree is not ported.
+        let Some(metrics) = self.view.app().and_then(|app| {
+            app.overlay_runtime().map(|overlay_rt| {
+                overlay_rt
+                    .overlay()
+                    .queued_inbound()
+                    .manifest_intake()
+                    .metrics()
+            })
+        }) else {
+            return JsonValue::Object(BTreeMap::new());
+        };
+        let peers = JsonValue::Object(BTreeMap::from([
+            (
+                "manifest_queue_peak_size".to_owned(),
+                JsonValue::Unsigned(metrics.queue_peak_size as u64),
+            ),
+            (
+                "manifest_overflow_drops".to_owned(),
+                JsonValue::Unsigned(metrics.overflow_drops),
+            ),
+            (
+                "manifest_dead_peer_drops".to_owned(),
+                JsonValue::Unsigned(metrics.dead_peer_drops),
+            ),
+            (
+                "manifest_per_peer_cap_hits".to_owned(),
+                JsonValue::Unsigned(metrics.per_peer_cap_hits),
+            ),
+        ]));
+        match path {
+            None => JsonValue::Object(BTreeMap::from([(
+                "app".to_owned(),
+                JsonValue::Object(BTreeMap::from([("peers".to_owned(), peers)])),
+            )])),
+            Some("peers") => JsonValue::Object(BTreeMap::from([("peers".to_owned(), peers)])),
+            Some(_) => JsonValue::Object(BTreeMap::new()),
+        }
     }
 }
 

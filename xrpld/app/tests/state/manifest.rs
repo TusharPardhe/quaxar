@@ -3,8 +3,8 @@ mod manifest;
 
 use basics::base64::base64_encode;
 use manifest::{
-    MAX_UNTRUSTED_MANIFESTS, Manifest, ManifestCache, ManifestDisposition,
-    ManifestRateLimitCapPolicy, deserialize_manifest, load_validator_token,
+    MIN_MANIFEST_COUNT, Manifest, ManifestCache, ManifestDisposition, ManifestRateLimitCapPolicy,
+    PROBATION_MULTIPLIER, deserialize_manifest, load_validator_token,
 };
 use protocol::{
     HashPrefix, KeyType, PublicKey, SField, STObject, SecretKey, Serializer, derive_public_key,
@@ -299,7 +299,10 @@ fn manifest_cache_save_include_may_reread_cache_while_a_writer_waits() {
     let first = build_manifest(KeyType::Ed25519, 73, KeyType::Secp256k1, 83, 1, None);
     let second = build_manifest(KeyType::Secp256k1, 74, KeyType::Ed25519, 84, 1, None);
     let cache = Arc::new(ManifestCache::new());
-    assert_eq!(cache.apply_manifest(first.clone()), ManifestDisposition::Accepted);
+    assert_eq!(
+        cache.apply_manifest(first.clone()),
+        ManifestDisposition::Accepted
+    );
 
     let (done_tx, done_rx) = mpsc::channel();
     let saver_cache = Arc::clone(&cache);
@@ -498,7 +501,7 @@ fn manifest_cache_known_master_snapshot_excludes_a_key_first_admitted_in_message
 
     assert_eq!(
         cache.apply_manifest_with_policy(first_seen.clone(), ManifestRateLimitCapPolicy::Capped),
-        ManifestDisposition::Accepted
+        ManifestDisposition::AcceptedProbation
     );
     assert!(
         !before_message.contains(&first_seen.master_key),
@@ -507,22 +510,27 @@ fn manifest_cache_known_master_snapshot_excludes_a_key_first_admitted_in_message
 }
 
 #[test]
-fn capped_manifest_gossip_limits_new_untrusted_keys_and_releases_promoted_slots() {
+fn capped_manifest_gossip_fills_probation_and_listing_frees_a_slot() {
+    // rippled 3.5.0 (3d0dfea2bf): new unlisted keys wait in a probation tier
+    // of 4 x max_untrusted_count. Once it is full, a key that has not
+    // validated is refused before its signature is checked.
     let cache = ManifestCache::new();
+    cache.set_max_untrusted_count(MIN_MANIFEST_COUNT);
+    let probation = MIN_MANIFEST_COUNT * PROBATION_MULTIPLIER;
     let mut first_master = None;
 
-    for index in 1..=MAX_UNTRUSTED_MANIFESTS {
+    for index in 1..=probation {
         let manifest = build_indexed_manifest(index as u32);
         if index == 1 {
             first_master = Some(manifest.master_key);
         }
         assert_eq!(
             cache.apply_manifest_with_policy(manifest, ManifestRateLimitCapPolicy::Capped),
-            ManifestDisposition::Accepted
+            ManifestDisposition::AcceptedProbation
         );
     }
 
-    let overflow = build_indexed_manifest(MAX_UNTRUSTED_MANIFESTS as u32 + 1);
+    let overflow = build_indexed_manifest(probation as u32 + 1);
     assert_eq!(
         cache.apply_manifest_with_policy(overflow.clone(), ManifestRateLimitCapPolicy::Capped),
         ManifestDisposition::UntrustedCapacity
@@ -531,11 +539,11 @@ fn capped_manifest_gossip_limits_new_untrusted_keys_and_releases_promoted_slots(
     cache.promote_to_trusted(&first_master.expect("first manifest master key"));
     assert_eq!(
         cache.apply_manifest_with_policy(overflow, ManifestRateLimitCapPolicy::Capped),
-        ManifestDisposition::Accepted
+        ManifestDisposition::AcceptedProbation
     );
 
     // Configured, wallet, and listed manifests are deliberately uncapped.
-    let uncapped = build_indexed_manifest(MAX_UNTRUSTED_MANIFESTS as u32 + 2);
+    let uncapped = build_indexed_manifest(probation as u32 + 2);
     assert_eq!(
         cache.apply_manifest_with_policy(uncapped, ManifestRateLimitCapPolicy::Uncapped),
         ManifestDisposition::Accepted
@@ -599,5 +607,11 @@ fn create_token_json_wrapped_format_round_trips_through_loader() {
     assert_eq!(loaded.manifest, manifest_b64);
     let manifest = deserialize_manifest(&basics::base64::base64_decode(&loaded.manifest))
         .expect("decoded manifest should deserialize");
-    assert!(manifest.verify(), "round-tripped manifest signatures must verify");
+    assert!(
+        manifest.verify(),
+        "round-tripped manifest signatures must verify"
+    );
 }
+
+#[path = "manifest_tiers.rs"]
+mod manifest_tiers;

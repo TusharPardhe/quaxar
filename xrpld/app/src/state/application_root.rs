@@ -5256,7 +5256,7 @@ impl LedgerAcceptor for ConsensusLedgerAcceptor {
         // this node's own validated branch against what its peers report.
         let mut owned = (*validation).clone();
         let serialized = owned.get_serialized();
-        let suppression = protocol::sha512_half(&serialized);
+        let suppression = protocol::validation_unique_id(&serialized);
         if let Some(overlay_rt) = self.root.overlay_runtime() {
             overlay_rt.overlay().suppress_validation(suppression);
         }
@@ -7384,7 +7384,7 @@ impl ApplicationRoot {
             const MAX_MANIFEST_BYTES: usize = 358;
             let mut trusted = Vec::new();
             let mut untrusted = Vec::new();
-            for serialized in manifests.serialized_manifests() {
+            for serialized in manifests.relayable_serialized_manifests() {
                 if serialized.len() > MAX_MANIFEST_BYTES {
                     continue;
                 }
@@ -8694,7 +8694,9 @@ impl ApplicationRoot {
         self.registry.publisher_manifest_cache.save_to_wallet(
             self.registry.wallet_db.as_ref(),
             "PublisherManifests",
-            |public_key| self.validators.trusted_publisher(*public_key),
+            // rippled 3.5.0 2628ee6a76: keyed on isConfiguredPublisher, not
+            // trustedPublisher, so a revoked publisher's revocation is kept.
+            |public_key| self.validators.is_configured_publisher(*public_key),
         )
     }
 
