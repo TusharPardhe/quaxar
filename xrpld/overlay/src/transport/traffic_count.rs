@@ -331,6 +331,15 @@ impl TrafficCount {
         }
     }
 
+    /// rippled `TrafficCount::addInboundBytes`: add received bytes to a
+    /// category without counting another message, for the rest of a message
+    /// already counted that arrived after it was handled.
+    pub fn add_inbound_bytes(&self, category: TrafficCategory, bytes: u64) {
+        if let Some(stats) = self.counts.get(&category) {
+            stats.bytes_in.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
     pub fn counts(&self) -> &BTreeMap<TrafficCategory, TrafficStats> {
         &self.counts
     }
