@@ -2349,11 +2349,8 @@ fn loan_set_counterparty_preflight_ter(tx: &STTx, rules: &Rules) -> Ter {
         &adapted,
         rules.enabled(&protocol::feature_batch()),
         |signature| {
-            let signing_pub_key = signature.get_field_vl(get_field_by_symbol("sfSigningPubKey"));
-            tx::run_preflight_check_signing_key(tx::TransactorPreflightSigningKeyFacts {
-                signing_pub_key_is_empty: signing_pub_key.is_empty(),
-                signing_pub_key_type_known: PublicKey::from_slice(&signing_pub_key).is_ok(),
-            })
+            // rippled ae2c8c62c4 / c2b95e777c preflightCheckSigningKeys.
+            tx::preflight_check_signing_keys(signature, rules, !tx.is_flag(tfInnerBatchTxn))
         },
     ) {
         Ok(_) => Ter::TES_SUCCESS,
@@ -2593,7 +2590,7 @@ fn transaction_preflight_ter_with_parent_batch_id_inner(
         }
     }
     if tx.get_txn_type() == TxType::BATCH {
-        return tx::validate_sttx_batch_preflight_sig_validated(tx);
+        return tx::validate_sttx_batch_preflight_sig_validated(tx, rules);
     }
     Ter::TES_SUCCESS
 }

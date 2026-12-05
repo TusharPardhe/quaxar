@@ -349,7 +349,9 @@ pub use protocol::{
     VAULT_MAXIMUM_IOU_SCALE, VAULT_STRATEGY_FIRST_COME_FIRST_SERVE, bips_of_value, is_flag_ledger,
     is_voting_ledger, lending, percentage_to_bips, percentage_to_tenth_bips, tenth_bips_of_value,
 };
-pub use public_key::{PUBLIC_KEY_LENGTH, PublicKey, PublicKeyError};
+pub use public_key::{
+    ED25519_SMALL_ORDER_POINTS, PUBLIC_KEY_LENGTH, PublicKey, PublicKeyError, is_weak_ed25519_key,
+};
 pub use quality::{
     Amounts, QUALITY_ONE, Quality, QualityFunction, QualityFunctionAmmTag,
     QualityFunctionClobLikeTag, amount_from_quality, composed_quality, div_round, div_round_strict,

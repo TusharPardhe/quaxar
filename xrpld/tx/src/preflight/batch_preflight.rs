@@ -236,6 +236,37 @@ where
     Signer: BatchSignerEntry<Account = InnerTx::Account>,
     CheckBatchSign: FnOnce() -> bool,
 {
+    validate_batch_preflight_sig_validated_with_signing_keys(
+        outer_account,
+        inner_transactions,
+        batch_signers,
+        |_| Ter::TES_SUCCESS,
+        check_batch_sign,
+    )
+}
+
+/// `Batch::preflightSigValidated` with rippled ae2c8c62c4's per-signer
+/// `preflightCheckSigningKeys(signer, rules, j, true)`, run after the
+/// ordering checks and before the required-signer match.
+pub fn validate_batch_preflight_sig_validated_with_signing_keys<
+    InnerTx,
+    Signer,
+    CheckSigningKeys,
+    CheckBatchSign,
+>(
+    outer_account: InnerTx::Account,
+    inner_transactions: impl IntoIterator<Item = InnerTx>,
+    batch_signers: Option<impl IntoIterator<Item = Signer>>,
+    mut check_signing_keys: CheckSigningKeys,
+    check_batch_sign: CheckBatchSign,
+) -> NotTec
+where
+    InnerTx: BatchInnerTransaction,
+    InnerTx::Account: Ord,
+    Signer: BatchSignerEntry<Account = InnerTx::Account>,
+    CheckSigningKeys: FnMut(&Signer) -> NotTec,
+    CheckBatchSign: FnOnce() -> bool,
+{
     let mut required_signers = Vec::new();
 
     for inner_transaction in inner_transactions {
@@ -280,6 +311,11 @@ where
                 return Ter::TEM_BAD_SIGNER;
             }
             last_batch_signer = Some(signer_account.clone());
+
+            let signing_keys = check_signing_keys(&signer);
+            if signing_keys != Ter::TES_SUCCESS {
+                return signing_keys;
+            }
 
             if required_signers.get(matched_required_signers) != Some(&signer_account) {
                 return Ter::TEM_BAD_SIGNER;
@@ -330,17 +366,18 @@ pub fn validate_sttx_batch_preflight_with_rules_and_network_id(
 
 /// The exact `Batch::preflightSigValidated` tail. This must run only after
 /// preflight2/checkValidity has accepted the outer signature.
-pub fn validate_sttx_batch_preflight_sig_validated(tx: &STTx) -> NotTec {
+pub fn validate_sttx_batch_preflight_sig_validated(tx: &STTx, rules: &Rules) -> NotTec {
     let inner_transactions = match canonical_batch_inner_transactions(tx) {
         Ok(inner_transactions) => inner_transactions,
         Err(error) => return error,
     };
     let batch_signers = get_field_by_symbol("sfBatchSigners");
     if tx.is_field_present(batch_signers) {
-        validate_batch_preflight_sig_validated(
+        validate_batch_preflight_sig_validated_with_signing_keys(
             tx.get_account_id(get_field_by_symbol("sfAccount")),
             inner_transactions.iter(),
             Some(tx.get_field_array(batch_signers).iter()),
+            |signer: &&STObject| crate::preflight_check_signing_keys(signer, rules, true),
             || true,
         )
     } else {

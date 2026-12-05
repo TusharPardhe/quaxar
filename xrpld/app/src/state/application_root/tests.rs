@@ -6364,6 +6364,50 @@ fn loan_set_counterparty_preflight_requires_signature_and_known_signing_key() {
         loan_set_counterparty_preflight_ter(&unknown_key, &rules),
         Ter::TEM_BAD_SIGNATURE
     );
+
+    // rippled ae2c8c62c4 / c2b95e777c: the counterparty signature's keys go
+    // through preflightCheckSigningKeys as an inner signature object.
+    let cleanup = Rules::new([protocol::fix_cleanup_3_5_0()]);
+    let with_signature = |signature: STObject| {
+        let mut tx = STTx::new(TxType::LOAN_SET, |tx| {
+            tx.set_account_id(get_field_by_symbol("sfAccount"), account);
+        });
+        tx.set_field_object(get_field_by_symbol("sfCounterpartySignature"), signature);
+        tx
+    };
+    let mut weak = STObject::make_inner_object(get_field_by_symbol("sfCounterpartySignature"));
+    weak.set_field_vl(
+        get_field_by_symbol("sfSigningPubKey"),
+        &protocol::ED25519_SMALL_ORDER_POINTS[4],
+    );
+    assert_eq!(
+        loan_set_counterparty_preflight_ter(&with_signature(weak.clone()), &cleanup),
+        Ter::TEM_BAD_SIGNATURE
+    );
+    assert_eq!(
+        loan_set_counterparty_preflight_ter(&with_signature(weak), &rules),
+        Ter::TES_SUCCESS
+    );
+    let mut signer = STObject::make_inner_object(get_field_by_symbol("sfSigner"));
+    signer.set_account_id(
+        get_field_by_symbol("sfAccount"),
+        AccountID::from_array([7; 20]),
+    );
+    signer.set_field_vl(get_field_by_symbol("sfSigningPubKey"), &[0x02; 33]);
+    let mut signers = STArray::new(get_field_by_symbol("sfSigners"));
+    signers.push_back(signer);
+    let mut empty_multisig =
+        STObject::make_inner_object(get_field_by_symbol("sfCounterpartySignature"));
+    empty_multisig.set_field_vl(get_field_by_symbol("sfSigningPubKey"), &[]);
+    empty_multisig.set_field_array(get_field_by_symbol("sfSigners"), signers);
+    assert_eq!(
+        loan_set_counterparty_preflight_ter(&with_signature(empty_multisig.clone()), &cleanup),
+        Ter::TEM_BAD_SIGNATURE
+    );
+    assert_eq!(
+        loan_set_counterparty_preflight_ter(&with_signature(empty_multisig), &rules),
+        Ter::TES_SUCCESS
+    );
 }
 
 #[test]

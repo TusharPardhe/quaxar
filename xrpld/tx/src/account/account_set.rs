@@ -92,6 +92,9 @@ pub struct AccountSetPreflightFacts {
     pub max_tick_size: u8,
     pub message_key_present: bool,
     pub message_key_is_valid: bool,
+    /// rippled ae2c8c62c4: a non-empty MessageKey that is a weak Ed25519
+    /// encoding while fixCleanup3_5_0 is enabled.
+    pub message_key_is_weak: bool,
     pub domain_len: Option<usize>,
     pub max_domain_length: usize,
     pub nftoken_minter_present: bool,
@@ -110,6 +113,7 @@ impl Default for AccountSetPreflightFacts {
             max_tick_size: 16,
             message_key_present: false,
             message_key_is_valid: true,
+            message_key_is_weak: false,
             domain_len: None,
             max_domain_length: 256,
             nftoken_minter_present: false,
@@ -372,6 +376,10 @@ pub fn run_account_set_preflight(facts: AccountSetPreflightFacts) -> NotTec {
 
     if facts.message_key_present && !facts.message_key_is_valid {
         return Ter::TEL_BAD_PUBLIC_KEY;
+    }
+
+    if facts.message_key_present && facts.message_key_is_weak {
+        return Ter::TEM_MALFORMED;
     }
 
     if let Some(domain_len) = facts.domain_len
