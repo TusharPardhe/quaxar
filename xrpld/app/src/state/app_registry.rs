@@ -295,6 +295,10 @@ pub struct AppOpenLedgerView {
     pub parent_close_time: u32,
     pub close_time_resolution: u8,
     txs: Vec<AppOpenLedgerTxRecord>,
+    /// rippled e6d4aaa14a `OpenView::innerTxCount_`: the inner transactions
+    /// of the tesSUCCESS Batches applied to this open ledger. They are not
+    /// inserted in the open ledger but count toward `txCount()`.
+    inner_tx_count: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -336,6 +340,7 @@ impl AppOpenLedgerView {
             parent_close_time,
             close_time_resolution,
             txs: Vec::new(),
+            inner_tx_count: 0,
         }
     }
 
@@ -352,11 +357,34 @@ impl AppOpenLedgerView {
             parent_close_time: 0,
             close_time_resolution: 0,
             txs,
+            inner_tx_count: 0,
         }
     }
 
     pub fn push_transaction(&mut self, tx: std::sync::Arc<protocol::STTx>) {
         self.txs.push(AppOpenLedgerTxRecord::new(tx));
+    }
+
+    /// rippled e6d4aaa14a `ApplyStateTable::apply` on the open ledger: a
+    /// tesSUCCESS Batch adds its inner transaction count
+    /// (`OpenView::addInnerTxCount`).
+    pub fn push_applied_transaction(
+        &mut self,
+        tx: std::sync::Arc<protocol::STTx>,
+        result: protocol::Ter,
+    ) {
+        if protocol::is_tes_success(result) && tx.get_txn_type() == protocol::TxType::BATCH {
+            self.inner_tx_count += tx
+                .get_field_array(protocol::get_field_by_symbol("sfRawTransactions"))
+                .len();
+        }
+        self.push_transaction(tx);
+    }
+
+    /// rippled `OpenView::txCount()` for the open ledger: inserted
+    /// transactions plus the inner transactions of applied Batches.
+    pub fn open_tx_count(&self) -> usize {
+        self.txs.len() + self.inner_tx_count
     }
 
     pub fn tx_ids(&self) -> Vec<Uint256> {
@@ -388,7 +416,7 @@ impl OpenLedgerView<AppOpenLedgerTxRecord> for AppOpenLedgerView {
 
 impl tx::QueueAcceptLedgerViewSource for AppOpenLedgerView {
     fn open_ledger_tx_count(&self) -> usize {
-        self.txs.len()
+        self.open_tx_count()
     }
 
     fn parent_hash(&self) -> Uint256 {
@@ -469,7 +497,7 @@ impl QueueTxQRpcView for AppOpenLedgerView {
     }
 
     fn open_ledger_tx_count(&self) -> usize {
-        self.txs.len()
+        self.open_tx_count()
     }
 
     fn base_fee_drops(&self) -> u64 {
@@ -594,7 +622,7 @@ where
     }
 
     fn open_ledger_tx_count(&self) -> usize {
-        self.open_ledger.tx_count()
+        self.open_ledger.open_tx_count()
     }
 
     fn open_ledger_seq(&self) -> u32 {

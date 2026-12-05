@@ -1838,6 +1838,7 @@ where
             record_applied_open_transactions(
                 self.view,
                 Arc::clone(&self.tx),
+                outcome.result,
                 &outcome.applied_batch_inner_transactions,
             );
             tracing::debug!(
@@ -2024,7 +2025,11 @@ where
             if !result.applied {
                 return result;
             }
-            applied_predecessors.push((Arc::clone(&queued.tx), applied_batch_inner_transactions));
+            applied_predecessors.push((
+                Arc::clone(&queued.tx),
+                result.ter,
+                applied_batch_inner_transactions,
+            ));
         }
 
         let (current, delivered, current_batch_inner_transactions) = Self::clear_ahead_apply(
@@ -2042,8 +2047,13 @@ where
             return ApplyResult::new(Ter::TEF_INTERNAL, false, false);
         }
 
-        for (queued, inner_transactions) in &applied_predecessors {
-            record_applied_open_transactions(self.view, Arc::clone(queued), inner_transactions);
+        for (queued, result, inner_transactions) in &applied_predecessors {
+            record_applied_open_transactions(
+                self.view,
+                Arc::clone(queued),
+                *result,
+                inner_transactions,
+            );
             self.record_clear_ahead_open_ledger_tx(queued);
             for inner in inner_transactions {
                 self.record_clear_ahead_open_ledger_tx(&Arc::new(inner.transaction.clone()));
@@ -2052,6 +2062,7 @@ where
         record_applied_open_transactions(
             self.view,
             Arc::clone(&self.tx),
+            current.ter,
             &current_batch_inner_transactions,
         );
         self.record_clear_ahead_open_ledger_tx(&self.tx);
@@ -2096,9 +2107,10 @@ pub(crate) struct AppliedBatchInnerTransaction {
 fn record_applied_open_transactions(
     open_ledger: &mut AppOpenLedgerView,
     outer: Arc<STTx>,
+    result: Ter,
     inner_transactions: &[AppliedBatchInnerTransaction],
 ) {
-    open_ledger.push_transaction(outer);
+    open_ledger.push_applied_transaction(outer, result);
     // `xrpl::apply` (the TxQ/OpenLedger boundary) never runs Batch's inner
     // phase. Inner transactions are inserted only by closed-ledger
     // `applyTransaction`, so this slice must be empty for every open-ledger
@@ -4780,6 +4792,61 @@ fn stage_accepted_batch_inner_transactions(
     }
 }
 
+/// rippled `TxQ::FeeMetrics::update`: the closed ledger's transaction
+/// count, and the fee level paid by each transaction whose base fee can be
+/// calculated (`getFeeLevelPaid`). A transaction whose base fee calculation
+/// fails is counted but left out of the median sample.
+pub(crate) fn closed_ledger_fee_sample_from_entries<V: ReadView>(
+    ledger: &V,
+    entries: Vec<ledger::LedgerTxRead>,
+) -> (usize, Vec<u64>) {
+    let fee_field = get_field_by_symbol("sfFee");
+    let count = entries.len();
+    let mut levels = Vec::with_capacity(count);
+    // rippled e6d4aaa14a: each applied inner transaction is sampled at
+    // its parent Batch's fee level. Ledger order is by ID, so inners are
+    // resolved after the loop.
+    let mut batch_fee_levels = std::collections::HashMap::new();
+    let mut parent_batches = std::collections::BTreeMap::<Uint256, usize>::new();
+    for (tx, meta) in entries {
+        if tx.is_flag(tfInnerBatchTxn) {
+            if let Some(parent) = meta.get_parent_batch_id() {
+                *parent_batches.entry(parent).or_default() += 1;
+            }
+            continue;
+        }
+        let Ok(calculated_base_fee) = calculate_sttx_base_fee(ledger, &tx) else {
+            continue;
+        };
+        let fee_paid_drops = if tx.is_field_present(fee_field) {
+            tx.get_field_amount(fee_field).xrp().drops()
+        } else {
+            0
+        };
+        let level = evaluate_fee_level_paid(QueueFeeLevelPaidInputs {
+            calculated_base_fee_drops: fee_drops_as_i64(calculated_base_fee),
+            fee_paid_drops,
+            default_base_fee_drops: fee_drops_as_i64(calculate_default_sttx_base_fee(ledger, &tx)),
+        });
+        levels.push(level);
+        if tx.get_txn_type() == TxType::BATCH {
+            batch_fee_levels.insert(tx.get_transaction_id(), level);
+        }
+    }
+    for (parent, inner_count) in parent_batches {
+        if let Some(level) = batch_fee_levels.get(&parent) {
+            levels.extend(std::iter::repeat_n(*level, inner_count));
+        } else {
+            tracing::error!(
+                target: "txq",
+                parent_batch = %parent,
+                "fee metrics: outer batch of an inner transaction not found"
+            );
+        }
+    }
+    (count, levels)
+}
+
 fn canonical_sttx_consequences(sttx: &STTx) -> TxConsequences {
     let fee = sttx
         .is_field_present(get_field_by_symbol("sfFee"))
@@ -5909,30 +5976,10 @@ impl ApplicationRoot {
     /// be calculated (`getFeeLevelPaid`). A transaction whose base fee
     /// calculation fails is counted but left out of the median sample.
     fn closed_ledger_fee_sample(&self, ledger: &Ledger) -> (usize, Vec<u64>) {
-        let fee_field = get_field_by_symbol("sfFee");
         let Ok(entries) = ledger.tx_snapshot() else {
             return (0, Vec::new());
         };
-        let count = entries.len();
-        let levels = entries
-            .into_iter()
-            .filter_map(|(tx, _meta)| {
-                let calculated_base_fee = calculate_sttx_base_fee(ledger, &tx).ok()?;
-                let fee_paid_drops = if tx.is_field_present(fee_field) {
-                    tx.get_field_amount(fee_field).xrp().drops()
-                } else {
-                    0
-                };
-                Some(evaluate_fee_level_paid(QueueFeeLevelPaidInputs {
-                    calculated_base_fee_drops: fee_drops_as_i64(calculated_base_fee),
-                    fee_paid_drops,
-                    default_base_fee_drops: fee_drops_as_i64(calculate_default_sttx_base_fee(
-                        ledger, &tx,
-                    )),
-                }))
-            })
-            .collect();
-        (count, levels)
+        closed_ledger_fee_sample_from_entries(ledger, entries)
     }
 
     pub(crate) fn process_closed_ledger_txq(
@@ -6045,7 +6092,7 @@ impl ApplicationRoot {
             },
             Some(|view: &mut AppOpenLedgerView| {
                 let snapshot = AppOpenLedgerTxQAcceptView {
-                    open_ledger_tx_count: view.tx_ids().len(),
+                    open_ledger_tx_count: view.open_tx_count(),
                     parent_hash: view.parent_hash,
                 };
                 let mut runtime = AppOpenLedgerTxQAcceptRuntime {
@@ -6168,6 +6215,7 @@ impl ApplicationRoot {
             record_applied_open_transactions(
                 open_ledger,
                 tx,
+                outcome.result,
                 &outcome.applied_batch_inner_transactions,
             );
         }
@@ -6354,7 +6402,7 @@ impl ApplicationRoot {
             },
             Some(|view: &mut AppOpenLedgerView| {
                 let snapshot = AppOpenLedgerTxQAcceptView {
-                    open_ledger_tx_count: view.tx_ids().len(),
+                    open_ledger_tx_count: view.open_tx_count(),
                     parent_hash: view.parent_hash,
                 };
                 let mut runtime = AppOpenLedgerTxQAcceptRuntime {

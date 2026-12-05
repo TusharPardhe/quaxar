@@ -5995,6 +5995,7 @@ fn open_batch_applies_only_the_outer_transaction() {
     record_applied_open_transactions(
         &mut inventory,
         Arc::clone(&batch),
+        outcome.result,
         &outcome.applied_batch_inner_transactions,
     );
     assert_eq!(
@@ -6970,4 +6971,90 @@ fn batch_check_seq_proxy_rejects_consumed_inner_sequence_or_ticket() {
     let closed = OpenView::new_closed(Arc::clone(&ledger));
     assert!(!closed.open());
     assert_eq!(batch_check_seq_proxy(&closed, &past), Ter::TES_SUCCESS);
+}
+
+/// rippled e6d4aaa14a: a tesSUCCESS Batch in the open ledger counts its
+/// declared inner transactions in `txCount()` (they are not inserted there).
+#[test]
+fn open_ledger_tx_count_includes_inner_batch_transactions() {
+    let alice = AccountID::from_array([0x6A; 20]);
+    let bob = AccountID::from_array([0x6B; 20]);
+    let batch = Arc::new(batch_policy_batch(
+        alice,
+        &[batch_policy_inner(alice, 2), batch_policy_inner(bob, 1)],
+    ));
+    let mut view = AppOpenLedgerView::new(5, 10);
+    view.push_applied_transaction(Arc::clone(&batch), Ter::TES_SUCCESS);
+    assert_eq!(view.open_tx_count(), 3);
+    assert_eq!(
+        view.tx_ids().len(),
+        1,
+        "inner transactions are not inserted"
+    );
+    // A Batch that only claimed its fee adds nothing, nor does a non-Batch.
+    view.push_applied_transaction(Arc::clone(&batch), Ter::TEC_INSUFFICIENT_RESERVE);
+    view.push_applied_transaction(Arc::new(batch_policy_inner(bob, 2)), Ter::TES_SUCCESS);
+    assert_eq!(view.open_tx_count(), 5);
+}
+
+/// rippled e6d4aaa14a TxQ::FeeMetrics::update: each applied inner
+/// transaction is sampled at its parent Batch's fee level instead of its own.
+#[test]
+fn closed_ledger_fee_sample_uses_parent_batch_fee_level_for_inners() {
+    let alice = AccountID::from_array([0x6C; 20]);
+    let bob = AccountID::from_array([0x6D; 20]);
+    let ledger = ledger_view(10, alice, 1, &[]);
+    let seq = ledger.header().seq;
+    let noop = |sequence: u32| {
+        Arc::new(STTx::new(TxType::ACCOUNT_SET, move |tx| {
+            tx.set_account_id(get_field_by_symbol("sfAccount"), bob);
+            tx.set_field_amount(
+                get_field_by_symbol("sfFee"),
+                STAmount::new_native(10, false),
+            );
+            tx.set_field_u32(get_field_by_symbol("sfSequence"), sequence);
+        }))
+    };
+    let inners = (2..6)
+        .map(|sequence| batch_policy_inner(alice, sequence))
+        .collect::<Vec<_>>();
+    let mut batch = batch_policy_batch(alice, &inners);
+    batch.set_field_amount(
+        get_field_by_symbol("sfFee"),
+        STAmount::new_native(1_000_000, false),
+    );
+    let batch = Arc::new(batch);
+    let batch_id = batch.get_transaction_id();
+
+    let mut entries = vec![
+        (noop(1), protocol::TxMeta::new(Uint256::from_u64(1), seq)),
+        (noop(2), protocol::TxMeta::new(Uint256::from_u64(2), seq)),
+        (Arc::clone(&batch), protocol::TxMeta::new(batch_id, seq)),
+    ];
+    for inner in inners {
+        let mut meta = protocol::TxMeta::new(inner.get_transaction_id(), seq);
+        meta.set_parent_batch_id(Some(batch_id));
+        entries.push((Arc::new(inner), meta));
+    }
+
+    let (count, mut levels) = super::closed_ledger_fee_sample_from_entries(&ledger, entries);
+    assert_eq!(count, 7);
+    assert_eq!(levels.len(), 7);
+    let (_, batch_only) = super::closed_ledger_fee_sample_from_entries(
+        &ledger,
+        vec![(Arc::clone(&batch), protocol::TxMeta::new(batch_id, seq))],
+    );
+    let batch_level = batch_only[0];
+    let (_, noop_only) = super::closed_ledger_fee_sample_from_entries(
+        &ledger,
+        vec![(noop(1), protocol::TxMeta::new(Uint256::from_u64(1), seq))],
+    );
+    let noop_level = noop_only[0];
+    assert!(batch_level > noop_level);
+    levels.sort_unstable();
+    assert_eq!(&levels[..2], &[noop_level, noop_level]);
+    assert!(
+        levels[2..].iter().all(|level| *level == batch_level),
+        "the outer Batch and its four inners are sampled at the Batch level"
+    );
 }
