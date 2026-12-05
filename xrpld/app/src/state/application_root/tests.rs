@@ -6891,3 +6891,83 @@ fn oversized_metadata_resets_to_tec_oversize_fee_claim() {
     assert_eq!(destroyed, 12, "the fee is destroyed once");
     assert!(!did_present, "doApply's changes are discarded");
 }
+
+/// rippled 9f1535de1e Batch::checkSeqProxy: on the open ledger under
+/// fixCleanup3_5_0, an all-or-nothing Batch whose inner transaction uses a
+/// consumed Sequence or Ticket fails with that tef result.
+#[test]
+fn batch_check_seq_proxy_rejects_consumed_inner_sequence_or_ticket() {
+    use crate::state::invoke_preclaim::batch_check_seq_proxy;
+
+    let alice = AccountID::from_array([0x5A; 20]);
+    let bob = AccountID::from_array([0x5B; 20]);
+    let ledger = Arc::new(ledger_view(10, alice, 5, &[]));
+    let cleanup = Rules::new([protocol::fix_cleanup_3_5_0()]);
+    let open = OpenView::new_open(Arc::clone(&ledger), cleanup.clone());
+    let open_pre = OpenView::new_open(Arc::clone(&ledger), Rules::default());
+
+    let inner = |account: AccountID, sequence: u32, ticket: Option<u32>| {
+        let mut tx = batch_policy_inner(account, sequence);
+        if let Some(ticket) = ticket {
+            tx.set_field_u32(get_field_by_symbol("sfSequence"), 0);
+            tx.set_field_u32(get_field_by_symbol("sfTicketSequence"), ticket);
+        }
+        tx
+    };
+    let batch = |flags: u32, outer_sequence: u32, inners: &[STTx]| {
+        let mut tx = batch_policy_batch(alice, inners);
+        tx.set_field_u32(get_field_by_symbol("sfSequence"), outer_sequence);
+        tx.set_field_u32(get_field_by_symbol("sfFlags"), flags);
+        tx
+    };
+    let all = BatchTransactionFlags::ALL_OR_NOTHING.bits();
+    let independent = BatchTransactionFlags::INDEPENDENT.bits();
+    let bob_inner = inner(bob, 1, None);
+
+    // A past inner Sequence.
+    let past = batch(all, 5, &[inner(alice, 4, None), bob_inner.clone()]);
+    assert_eq!(batch_check_seq_proxy(&open, &past), Ter::TEF_PAST_SEQ);
+    // invokePreclaim runs it as the Batch checkSeqProxy.
+    assert_eq!(
+        queue_apply_preclaim_ter(&open, &past, ledger.header().seq + 1, ApplyFlags::NONE),
+        Ter::TEF_PAST_SEQ
+    );
+    assert_ne!(
+        queue_apply_preclaim_ter(&open_pre, &past, ledger.header().seq + 1, ApplyFlags::NONE),
+        Ter::TEF_PAST_SEQ
+    );
+    // The outer consumes its Sequence first.
+    let same = batch(all, 5, &[inner(alice, 5, None), bob_inner.clone()]);
+    assert_eq!(batch_check_seq_proxy(&open, &same), Ter::TEF_PAST_SEQ);
+    // An inner Ticket with the outer Sequence's value.
+    let same_ticket = batch(all, 5, &[inner(alice, 0, Some(5)), bob_inner.clone()]);
+    assert_eq!(
+        batch_check_seq_proxy(&open, &same_ticket),
+        Ter::TEF_NO_TICKET
+    );
+    // A Ticket below the account Sequence that does not exist.
+    let missing_ticket = batch(all, 5, &[inner(alice, 0, Some(3)), bob_inner.clone()]);
+    assert_eq!(
+        batch_check_seq_proxy(&open, &missing_ticket),
+        Ter::TEF_NO_TICKET
+    );
+    // ter results are not final: a future Sequence, a future Ticket and an
+    // account that does not exist yet.
+    let future = batch(
+        all,
+        5,
+        &[inner(alice, 7, None), inner(alice, 0, Some(9)), bob_inner],
+    );
+    assert_eq!(batch_check_seq_proxy(&open, &future), Ter::TES_SUCCESS);
+
+    // Only all-or-nothing, only the open ledger, only with the amendment.
+    let past_independent = batch(independent, 5, &[inner(alice, 4, None)]);
+    assert_eq!(
+        batch_check_seq_proxy(&open, &past_independent),
+        Ter::TES_SUCCESS
+    );
+    assert_eq!(batch_check_seq_proxy(&open_pre, &past), Ter::TES_SUCCESS);
+    let closed = OpenView::new_closed(Arc::clone(&ledger));
+    assert!(!closed.open());
+    assert_eq!(batch_check_seq_proxy(&closed, &past), Ter::TES_SUCCESS);
+}
