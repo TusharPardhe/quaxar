@@ -3060,3 +3060,42 @@ fn unknown_and_rejected_frames_are_counted_and_charged() {
     assert_eq!(unknown.messages_in.load(Ordering::Relaxed), 2);
     assert_eq!(unknown.bytes_in.load(Ordering::Relaxed), 40 + 60 + 5);
 }
+
+#[test]
+fn a_squelch_with_an_out_of_range_duration_is_charged_but_one_past_the_cap_is_not() {
+    let overlay = OverlayImpl::new(test_setup(), Arc::new(TestHandoff)).expect("overlay");
+    let peer = peer(102, 102);
+    let mut router = OverlayInboundRouter {
+        overlay: &overlay,
+        peer: &peer,
+        ledger_data_deferred: false,
+    };
+    let validator = |seed: u8| {
+        derive_public_key(KeyType::Ed25519, &SecretKey::from_bytes([seed; 32])).expect("validator")
+    };
+    let squelch = |key: PublicKey, duration: u32| crate::message::TmSquelch {
+        squelch: true,
+        validator_pub_key: key.as_bytes().to_vec(),
+        squelch_duration: Some(duration),
+    };
+
+    let _ = router.on_squelch(&squelch(validator(1), 10));
+    let charges = peer.charges();
+    assert_eq!(charges.len(), 1);
+    assert_eq!(charges[0].0, *resource::FEE_INVALID_DATA);
+    assert_eq!(charges[0].1, "squelch duration");
+
+    let _ = router.on_squelch(&squelch(validator(2), 300));
+    assert_eq!(peer.charges().len(), 1);
+    assert!(peer.is_squelched(validator(2)));
+
+    let _ = router.on_squelch(&crate::message::TmSquelch {
+        squelch: true,
+        validator_pub_key: vec![1, 2, 3],
+        squelch_duration: Some(300),
+    });
+    let charges = peer.charges();
+    assert_eq!(charges.len(), 2);
+    assert_eq!(charges[1].0, *resource::FEE_INVALID_DATA);
+    assert_eq!(charges[1].1, "squelch bad pubkey");
+}

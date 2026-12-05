@@ -79,7 +79,7 @@ pub use slot::{
     Clock, ManualClock, PeerState, Slot, SlotPeerSnapshot, SlotState, Slots, SquelchHandler,
     SystemClock,
 };
-pub use squelch::Squelch;
+pub use squelch::{AddSquelchResult, Squelch};
 pub use traffic_count::{TrafficCategory, TrafficCount, TrafficStats};
 pub use transport::port_limit::{PortConnection, PortConnectionLimit};
 pub use tuning::{

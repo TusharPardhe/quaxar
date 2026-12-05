@@ -1604,13 +1604,25 @@ impl MessageRouter for OverlayInboundRouter<'_> {
     }
 
     fn on_squelch(&mut self, message: &crate::message::TmSquelch) -> crate::router::RouteAction {
+        // rippled charges kFeeInvalidData for a missing or unparseable key.
+        if message.validator_pub_key.is_empty() {
+            self.peer.charge(
+                (*resource::FEE_INVALID_DATA).clone(),
+                "squelch no pubkey".to_owned(),
+            );
+            return crate::router::RouteAction::Continue;
+        }
         let Ok(validator) = PublicKey::from_slice(&message.validator_pub_key) else {
             tracing::debug!(
                 target: "overlay",
                 peer_id = %self.peer.id(),
                 "Invalid squelch public key"
             );
-            return self.reject_malformed("squelch malformed public key");
+            self.peer.charge(
+                (*resource::FEE_INVALID_DATA).clone(),
+                "squelch bad pubkey".to_owned(),
+            );
+            return crate::router::RouteAction::Continue;
         };
 
         if !message.squelch {
@@ -1626,7 +1638,16 @@ impl MessageRouter for OverlayInboundRouter<'_> {
             duration_secs = duration.as_secs(),
             "Squelch applied"
         );
-        let _ = self.peer.apply_squelch(validator, duration);
+        // Only an out-of-range duration is charged: a squelch refused at
+        // MAX_SQUELCHED_VALIDATORS is not the sender's fault.
+        if self.peer.apply_squelch(validator, duration)
+            == crate::squelch::AddSquelchResult::InvalidDuration
+        {
+            self.peer.charge(
+                (*resource::FEE_INVALID_DATA).clone(),
+                "squelch duration".to_owned(),
+            );
+        }
         crate::router::RouteAction::Continue
     }
 

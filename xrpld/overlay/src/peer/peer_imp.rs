@@ -944,7 +944,11 @@ impl PeerImp {
         self.tx_queue.lock().expect("peer tx queue lock").clear();
     }
 
-    pub fn apply_squelch(&self, validator: PublicKey, duration: Duration) -> bool {
+    pub fn apply_squelch(
+        &self,
+        validator: PublicKey,
+        duration: Duration,
+    ) -> crate::squelch::AddSquelchResult {
         self.squelch
             .lock()
             .expect("peer squelch lock")
@@ -1873,7 +1877,10 @@ mod tests {
         assert!(peer.reserved());
         assert!(peer.tx_reduce_relay_enabled());
 
-        assert!(peer.apply_squelch(public, Duration::from_secs(300)));
+        assert_eq!(
+            peer.apply_squelch(public, Duration::from_secs(300)),
+            crate::squelch::AddSquelchResult::Added
+        );
         assert!(peer.is_squelched(public));
         peer.remove_squelch(public);
         assert!(!peer.is_squelched(public));
