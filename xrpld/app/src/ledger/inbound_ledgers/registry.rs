@@ -294,15 +294,6 @@ pub enum LedgerDataAdmission {
     Deferred,
 }
 
-impl LedgerDataRouteDisposition {
-    pub const fn may_stash_as_stale(self) -> bool {
-        matches!(
-            self,
-            Self::Unmatched | Self::Terminal | Self::SequenceMismatch
-        )
-    }
-}
-
 struct Entry {
     id: u64,
     /// Non-authoritative requested/verified sequence snapshot maintained for
@@ -2068,19 +2059,6 @@ impl InboundLedgers {
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Record whether an unroutable state packet was saved for later fetch-pack
-    /// use. The call does not change routing or peer charging behavior.
-    pub fn note_stale_packet_result(&self, stored: bool) {
-        self.lifecycle
-            .stale_packet_attempts
-            .fetch_add(1, Ordering::Relaxed);
-        if stored {
-            self.lifecycle
-                .stale_packets_stored
-                .fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
     // ─── Core API ────────────────────────────────────────────────────────
 
     /// Acquire a ledger by hash. Returns immediately if already complete.
@@ -2873,16 +2851,16 @@ impl InboundLedgers {
             .expect("completed_ledger_revoker read")
             .clone();
         let swept = !removed.is_empty();
-        let mut stale_packets = Vec::new();
         for (hash, seq, reason, idle_for, failed, completed, entry) in removed {
             if let Some(identity) = entry.provisional_identity
                 && let Some(revoke) = &revoker
             {
                 revoke(identity);
             }
-            let buffered = entry.state.take_buffered_packets();
+            // rippled 3.5.0 e91e17413d: data received for a ledger no
+            // longer being acquired is discarded, not stashed.
+            drop(entry.state.take_buffered_packets());
             entry.state.cancel();
-            stale_packets.push((hash, buffered));
             tracing::info!(
                 target: "lcl_trace",
                 event = "inbound_swept",
@@ -2896,16 +2874,6 @@ impl InboundLedgers {
             );
         }
 
-        // Mirrors InboundLedger destruction: useful state-node packets that
-        // were received but not yet processed can seed a later acquisition.
-        for (_, buffered) in stale_packets {
-            for received in buffered {
-                if received.packet.packet_type == ledger::InboundLedgerDataType::StateNode {
-                    let stored = self.stash_stale_packet(&received.packet);
-                    self.note_stale_packet_result(stored);
-                }
-            }
-        }
         if swept {
             self.notify_publication_advance();
         }
@@ -3479,30 +3447,6 @@ impl InboundLedgers {
             .expect("fetch-pack wake lock")
             .pending_hashes
             .insert(hash);
-    }
-
-    /// Stash state-node data from an untracked ledger response, matching
-    /// `InboundLedgersImp::gotStaleData`.
-    pub fn stash_stale_packet(&self, packet: &InboundLedgerPacket) -> bool {
-        if packet.packet_type != ledger::InboundLedgerDataType::StateNode {
-            return false;
-        }
-        for node in &packet.nodes {
-            if node.node_id.is_none() {
-                return false;
-            }
-            let Ok(Some(decoded)) =
-                shamap::tree_node::SHAMapTreeNode::make_from_wire(&node.node_data)
-            else {
-                return false;
-            };
-            let Ok(prefixed) = decoded.serialize_with_prefix() else {
-                return false;
-            };
-            self.fetch_pack
-                .add_fetch_pack(*decoded.get_hash().as_uint256(), prefixed);
-        }
-        true
     }
 
     /// Complete the one LedgerMaster single-flight fetch-pack pass. It snapshots
@@ -5312,7 +5256,7 @@ mod tests {
     }
 
     #[test]
-    fn registry_ingress_coalesces_and_charges_selected_peer_malformed_packets() {
+    fn registry_ingress_coalesces_malformed_packets_without_charging_the_peer() {
         // A real timer thread can fire the 3 s acquisition timeout and queue a
         // data turn while the test is routing, which makes the coalescing
         // counts racy. Timers here fire only when the test drives them.
@@ -5401,16 +5345,9 @@ mod tests {
         // FIFO order within a single bounded turn.
         assert!(worker_pool.run_next_job_for_test());
 
-        let charges = peer.charges();
-        assert_eq!(
-            charges.len(),
-            2,
-            "both routed packets are processed in FIFO continuation order"
-        );
-        for (fee, context) in charges {
-            assert_eq!(fee, (*resource::FEE_MALFORMED_REQUEST).clone());
-            assert_eq!(context, "ledger_data empty header");
-        }
+        // rippled 3.5.0 e6137b4f8d: malformed ledger data is not charged, as
+        // an older relay forwards its requester's data unchecked.
+        assert!(peer.charges().is_empty());
         let drained = registry.lifecycle_snapshot();
         assert_eq!(drained.packet_steps, routed_before.packet_steps + 2);
         assert_eq!(

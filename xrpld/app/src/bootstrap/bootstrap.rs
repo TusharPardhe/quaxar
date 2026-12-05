@@ -1372,26 +1372,90 @@ fn ledger_data_nodes_are_admissible(node_count: usize) -> bool {
     (1..=HARD_MAX_REPLY_NODES).contains(&node_count)
 }
 
-/// Result of the bootstrap-owned, non-candidate `TMLedgerData` handoff.
-/// `charge_unsolicited` is kept separate from the transport disposition so a
-/// deferred frame stays exclusively transport-owned and never reaches the
-/// peer-resource path before Worker 2 has admitted it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct BootstrapLedgerDataRouting {
-    disposition: LedgerDataIngressDisposition,
-    charge_unsolicited: bool,
+/// Charges for ledger data that answers no awaited request, which is dropped,
+/// as useless data; unrequested data is also charged by its size, if that
+/// costs more (`PeerImp::chargeUnawaitedLedgerData`, rippled 677472aa7a).
+fn charge_unawaited_ledger_data(peer: &dyn overlay::Peer, late: bool, bytes: usize, what: &str) {
+    let reason = format!("{}{what}", if late { "late " } else { "unrequested " });
+    tracing::debug!(target: "overlay", peer_id = peer.id(), "{reason}");
+    let mut fee = overlay::peer_requests::RaisedCharge::default();
+    fee.raise_to((*resource::FEE_USELESS_DATA).clone(), &reason);
+    if !late {
+        fee.raise_to(
+            overlay::peer_requests::compute_reply_bytes_fee(bytes),
+            &reason,
+        );
+    }
+    fee.apply(peer);
+}
+
+/// Passes a reply back to the peer whose request this node relayed to its
+/// sender, charging the requester as this node was charged, up to a full-size
+/// reply's charge. A reply to no request this node relayed to the sender is
+/// dropped and charged (`PeerImp::onMessage(TMLedgerData)`, rippled 677472aa7a).
+fn relay_ledger_data_reply(
+    find_peer: impl Fn(overlay::PeerId) -> Option<Arc<dyn overlay::Peer>>,
+    sender_id: overlay::PeerId,
+    requester_id: u32,
+    message: overlay::TmLedgerData,
+) {
+    use overlay::peer_requests::{
+        Answer, SOFT_MAX_REPLY_BYTES, compute_reply_bytes_fee, message_total_size,
+    };
+
+    let Some(sender) = find_peer(sender_id) else {
+        return;
+    };
+    let Some(hash) = Uint256::from_slice(&message.ledger_hash) else {
+        return;
+    };
+    let request = (requester_id, hash, message.r#type);
+    // Its size as framed, as the sender's charge for it counts it.
+    let bytes = message_total_size(&message);
+    let mut message = message;
+    let answer = sender.requests().map_or(Answer::Unrequested, |requests| {
+        requests.take_relayed_reply(request, bytes)
+    });
+    if answer != Answer::Awaited {
+        charge_unawaited_ledger_data(
+            sender.as_ref(),
+            answer == Answer::Late,
+            bytes,
+            "relayed ledger data",
+        );
+        return;
+    }
+    let Some(requester) = find_peer(requester_id) else {
+        tracing::info!(target: "overlay", "Unable to route TX/ledger data reply");
+        return;
+    };
+    message.request_cookie = None;
+    let relayed = overlay::Message::new(
+        overlay::ProtocolMessage::new(overlay::ProtocolPayload::LedgerData(message)),
+        None,
+    );
+    let charged_bytes = relayed.get_buffer_size().min(SOFT_MAX_REPLY_BYTES);
+    requester.send(relayed);
+    let fee = compute_reply_bytes_fee(charged_bytes);
+    if fee.cost() > 0 {
+        requester.charge(fee, "TMLedgerData: relayed reply".to_owned());
+    }
 }
 
 /// Route one parsed Base/transaction/state reply through the same live
 /// bootstrap admission branch installed below. This preserves Worker 2's
 /// ownership boundary: an admitted lease is consumed exactly once by actor
 /// routing, while `Deferred` creates no actor route or lease ownership.
+///
+/// rippled 3.5.0 charges no ledger data a peer sends (e6137b4f8d: an older
+/// relay forwards data unchecked) and discards data for a ledger no longer
+/// being acquired rather than stashing it (e91e17413d).
 fn route_bootstrap_ledger_data(
     inbound: &Arc<crate::ledger::inbound_ledgers::InboundLedgers>,
     hash: Uint256,
     peer_id: overlay::PeerId,
     message: &overlay::TmLedgerData,
-) -> BootstrapLedgerDataRouting {
+) -> LedgerDataIngressDisposition {
     let packet_type = match message.r#type {
         0 => ledger::InboundLedgerDataType::Base,
         1 => ledger::InboundLedgerDataType::TransactionNode,
@@ -1405,21 +1469,17 @@ fn route_bootstrap_ledger_data(
             packet_type,
             packet_index,
         ) else {
-            return BootstrapLedgerDataRouting {
-                disposition: LedgerDataIngressDisposition::Delivered,
-                charge_unsolicited: true,
-            };
+            tracing::debug!(target: "inbound", %hash, peer_id, "Got invalid node data for ledger");
+            return LedgerDataIngressDisposition::Delivered;
         };
         nodes.push(node);
     }
     inbound.note_wire_ledger_data(nodes.len());
     let packet = ledger::InboundLedgerPacket::new(packet_type, nodes);
-    let stale_packet =
-        (packet.packet_type == ledger::InboundLedgerDataType::StateNode).then(|| packet.clone());
 
     // An admission lease is the only authority to enqueue actor-owned work.
-    // On Deferred, this function returns before route/stale/charge handling;
-    // the overlay transport retains exactly its decoded frame for retry.
+    // On Deferred, this function returns before any route handling; the
+    // overlay transport retains exactly its decoded frame for retry.
     let routed = match inbound.reserve_response_admission(&hash, &packet) {
         crate::ledger::inbound_ledgers::LedgerDataAdmission::Admitted(lease) => inbound
             .route_admitted_response_with_seq(
@@ -1430,10 +1490,7 @@ fn route_bootstrap_ledger_data(
                 packet,
             ),
         crate::ledger::inbound_ledgers::LedgerDataAdmission::Deferred => {
-            return BootstrapLedgerDataRouting {
-                disposition: LedgerDataIngressDisposition::Deferred,
-                charge_unsolicited: false,
-            };
+            return LedgerDataIngressDisposition::Deferred;
         }
         crate::ledger::inbound_ledgers::LedgerDataAdmission::Unmatched => {
             crate::ledger::inbound_ledgers::LedgerDataRouteDisposition::Unmatched
@@ -1442,72 +1499,35 @@ fn route_bootstrap_ledger_data(
             crate::ledger::inbound_ledgers::LedgerDataRouteDisposition::Terminal
         }
     };
-    if routed == crate::ledger::inbound_ledgers::LedgerDataRouteDisposition::Accepted {
-        return BootstrapLedgerDataRouting {
-            disposition: LedgerDataIngressDisposition::Delivered,
-            charge_unsolicited: false,
-        };
+    if routed != crate::ledger::inbound_ledgers::LedgerDataRouteDisposition::Accepted {
+        tracing::trace!(target: "inbound", %hash, ?routed,
+            "Discarded data for ledger which we're no longer acquiring");
     }
-    if routed.may_stash_as_stale()
-        && let Some(packet) = stale_packet
-    {
-        // `InboundLedgersImp::gotStaleData` remains the terminal treatment for
-        // a valid untracked state-node reply. Base/transaction replies fall
-        // through to the source-equivalent useless-data peer charge below.
-        let stored = inbound.stash_stale_packet(&packet);
-        inbound.note_stale_packet_result(stored);
-        return BootstrapLedgerDataRouting {
-            disposition: LedgerDataIngressDisposition::Delivered,
-            charge_unsolicited: false,
-        };
-    }
-    BootstrapLedgerDataRouting {
-        disposition: LedgerDataIngressDisposition::Delivered,
-        charge_unsolicited: routed
-            != crate::ledger::inbound_ledgers::LedgerDataRouteDisposition::AdmissionLeaseInvalid,
-    }
+    LedgerDataIngressDisposition::Delivered
 }
 
 /// Mirrors `InboundTransactionsImp::gotData`: candidate-set data is charged by
 /// its delivery outcome, rather than silently discarding an unknown or bad set.
-fn candidate_ledger_data_charge(
-    status: &ledger::InboundTransactionsDataStatus,
-) -> Option<(resource::Charge, &'static str)> {
-    match status {
-        ledger::InboundTransactionsDataStatus::NoAcquire => {
-            Some(((*resource::FEE_USELESS_DATA).clone(), "ledger_data"))
-        }
-        ledger::InboundTransactionsDataStatus::MissingNodeId => {
-            Some(((*resource::FEE_MALFORMED_REQUEST).clone(), "ledger_data"))
-        }
-        ledger::InboundTransactionsDataStatus::InvalidNodeId => {
-            Some(((*resource::FEE_INVALID_DATA).clone(), "ledger_data"))
-        }
-        ledger::InboundTransactionsDataStatus::Applied(stats) if !stats.is_useful() => Some((
-            (*resource::FEE_USELESS_DATA).clone(),
-            "ledger_data not useful",
-        )),
-        ledger::InboundTransactionsDataStatus::Applied(_) => None,
-    }
-}
-
+/// Takes candidate transaction-set data on `JtTxnData`. rippled 3.5.0
+/// (e6137b4f8d) charges none of it: an older relay forwards data unchecked,
+/// so its sender may not be the peer at fault.
 fn process_candidate_ledger_data(
     root: &crate::ApplicationRoot,
     overlay: &Arc<overlay::OverlayImpl>,
     peer_id: overlay::PeerId,
     hash: Uint256,
     message: overlay::TmLedgerData,
+    requested: bool,
 ) {
     let peer = overlay.find_peer_by_short_id(peer_id);
     let mut guard = root
         .inbound_transactions()
         .lock()
         .expect("inbound_transactions mutex");
-    let status = guard.got_data(hash, peer.clone(), &message);
-    if let Some((fee, context)) = candidate_ledger_data_charge(&status)
-        && let Some(peer) = peer
-    {
-        peer.charge(fee, context.to_owned());
+    let status = guard.got_data(hash, peer, &message, requested);
+    if !matches!(status, ledger::InboundTransactionsDataStatus::Applied(_)) {
+        tracing::debug!(target: "consensus", %hash, peer_id, ?status,
+            "Got invalid node data for TX set");
     }
     if let Some(acquire) = guard.acquire(hash)
         && acquire.is_complete()
@@ -1515,6 +1535,14 @@ fn process_candidate_ledger_data(
         let set = Arc::new(acquire.map().clone());
         guard.give_set(hash, set, true);
     }
+}
+
+/// Whether candidate data from a peer takes a job: data for a set not being
+/// acquired never does, and data answering no request made of the peer does
+/// only while it has fewer than `MAX_TX_SET_DATA_JOBS_PER_PEER` queued
+/// (rippled e6137b4f8d).
+fn candidate_data_is_admissible(acquiring: bool, requested: bool, peer_jobs: i32) -> bool {
+    acquiring && (requested || peer_jobs < overlay::peer_requests::MAX_TX_SET_DATA_JOBS_PER_PEER)
 }
 
 /// Every `PeerImp::getLedger` selector resolves to a ledger before this single
@@ -1970,7 +1998,13 @@ fn run_start_mode_consensus_loop(
                     router_root.validated_ledger_age(),
                 ) {
                     router_shared_inbound.note_wire_ledger_data_invalid_hash();
-                    if let Some(peer) = router_overlay.find_peer_by_short_id(peer_id) {
+                    // Each node judges the range by its own validated ledger,
+                    // so a relay may pass on data out of range here: dropped,
+                    // but not charged (rippled e6137b4f8d). A candidate set
+                    // naming a sequence is still invalid data.
+                    if message.r#type == 3
+                        && let Some(peer) = router_overlay.find_peer_by_short_id(peer_id)
+                    {
                         peer.charge(
                             (*resource::FEE_INVALID_DATA).clone(),
                             "TMLedgerData invalid ledger sequence".to_owned(),
@@ -1996,15 +2030,12 @@ fn run_start_mode_consensus_loop(
                 // Request-cookie relay (matching rippled PeerImp::onMessage TMLedgerData)
                 if let Some(cookie) = message.request_cookie {
                     router_shared_inbound.note_wire_ledger_data_relayed();
-                    // Forward to the peer that originally requested this data
-                    if let Some(requesting_peer) = router_overlay.find_peer_by_short_id(cookie) {
-                        let mut fwd = message.clone();
-                        fwd.request_cookie = None; // Clear cookie on relay
-                        let relay_msg = overlay::ProtocolMessage::new(
-                            overlay::ProtocolPayload::LedgerData(fwd),
-                        );
-                        requesting_peer.send(overlay::Message::new(relay_msg, None));
-                    }
+                    relay_ledger_data_reply(
+                        |id| router_overlay.find_peer_by_short_id(id),
+                        peer_id,
+                        cookie,
+                        message,
+                    );
                     return LedgerDataIngressDisposition::Delivered; // Don't process relayed responses locally
                 }
 
@@ -2012,14 +2043,35 @@ fn run_start_mode_consensus_loop(
                     router_shared_inbound.note_wire_ledger_data_invalid_hash();
                     return LedgerDataIngressDisposition::Delivered;
                 };
+                let sender = router_overlay.find_peer_by_short_id(peer_id);
                 match message.r#type {
                     3 => {
                         // PeerImp::onMessage(TMLedgerData) moves candidate-set
                         // processing to JtTxnData. Keep the peer callback
                         // bounded: `got_data` can advance a SHAMap acquisition.
+                        let acquiring = router_root
+                            .inbound_transactions()
+                            .lock()
+                            .expect("inbound_transactions mutex")
+                            .is_acquiring(hash);
+                        let requests = sender.as_ref().and_then(|peer| peer.requests());
+                        let requested = acquiring
+                            && requests
+                                .is_some_and(|requests| requests.consume_tx_set_request(hash));
+                        let jobs = requests.map_or(0, |requests| requests.tx_set_data_jobs());
+                        if !candidate_data_is_admissible(acquiring, requested, jobs) {
+                            tracing::debug!(target: "consensus", peer_id, %hash, acquiring,
+                                "TMLedgerData: candidate data dropped before taking a job");
+                            return LedgerDataIngressDisposition::Delivered;
+                        }
                         let candidate_root = router_root.clone();
                         let candidate_overlay = router_overlay.clone();
                         let queued_message = message;
+                        let counted = sender.clone();
+                        if let Some(requests) = counted.as_ref().and_then(|peer| peer.requests()) {
+                            requests.begin_tx_set_data_job();
+                        }
+                        let job_counted = counted.clone();
                         if !router_root.job_queue().add_job(
                             crate::job::job_types::JobType::JtTxnData,
                             "RcvPeerData",
@@ -2030,14 +2082,30 @@ fn run_start_mode_consensus_loop(
                                     peer_id,
                                     hash,
                                     queued_message,
+                                    requested,
                                 );
+                                if let Some(requests) =
+                                    job_counted.as_ref().and_then(|peer| peer.requests())
+                                {
+                                    requests.end_tx_set_data_job();
+                                }
                             },
                         ) {
+                            if let Some(requests) =
+                                counted.as_ref().and_then(|peer| peer.requests())
+                            {
+                                requests.end_tx_set_data_job();
+                            }
                             tracing::debug!(target: "consensus", peer_id,
                                 "candidate ledger-data job rejected during shutdown");
                         }
                     }
                     0..=2 => {
+                        // The data is used whether or not it answers a request
+                        // made of its sender (rippled e6137b4f8d).
+                        if let Some(requests) = sender.as_ref().and_then(|peer| peer.requests()) {
+                            let _requested = requests.consume_ledger_data_request(hash);
+                        }
                         // M4.2-C3: coordinator-owned sessions admit and route
                         // through the coordinator first. The coordinator
                         // enforces the bounded packet/byte budget and enqueues
@@ -2071,40 +2139,22 @@ fn run_start_mode_consensus_loop(
                                 | CoordinatorLedgerDataDisposition::Terminal => {
                                     return LedgerDataIngressDisposition::Delivered;
                                 }
-                                // Malformed coordinator payload: charge the
-                                // source exactly like a legacy invalid reply.
+                                // Malformed coordinator payload: dropped. rippled
+                                // 3.5.0 (e6137b4f8d) charges no ledger data, as
+                                // an older relay forwards it unchecked.
                                 CoordinatorLedgerDataDisposition::Invalid => {
-                                    if let Some(peer) =
-                                        router_overlay.find_peer_by_short_id(peer_id)
-                                    {
-                                        peer.charge(
-                                            (*resource::FEE_INVALID_DATA).clone(),
-                                            "TMLedgerData invalid node payload".to_owned(),
-                                        );
-                                    }
+                                    tracing::debug!(target: "inbound", %hash, peer_id,
+                                        "TMLedgerData invalid node payload");
                                     return LedgerDataIngressDisposition::Delivered;
                                 }
                             }
                         }
-                        let routing = route_bootstrap_ledger_data(
+                        return route_bootstrap_ledger_data(
                             &router_shared_inbound,
                             hash,
                             peer_id,
                             &message,
                         );
-                        // AdmissionLeaseInvalid is a stale lease after
-                        // terminal/sweep cleanup, never stale fetch-pack data.
-                        // Base and transaction-node unmatched replies remain
-                        // source-equivalent useless peer work.
-                        if routing.charge_unsolicited
-                            && let Some(peer) = router_overlay.find_peer_by_short_id(peer_id)
-                        {
-                            peer.charge(
-                                (*resource::FEE_USELESS_DATA).clone(),
-                                "Unsolicited TmLedgerData response".to_owned(),
-                            );
-                        }
-                        return routing.disposition;
                     }
                     _ => {}
                 }
@@ -2438,6 +2488,14 @@ fn run_start_mode_consensus_loop(
                             .saturating_add(10)
                     })
                 {
+                    // A relay judges the sequence by its own validated ledger,
+                    // so one ahead of this node passes on requests this node
+                    // finds out of range: dropped, not charged (677472aa7a).
+                    if message.request_cookie.is_some() {
+                        tracing::debug!(target: "overlay", peer_id,
+                            "TMGetLedger: relayed request for ledger sequence out of range");
+                        return;
+                    }
                     if let Some(peer) = router_overlay_rt.overlay().find_peer_by_short_id(peer_id) {
                         peer.charge(
                             (*resource::FEE_INVALID_DATA).clone(),
@@ -2445,6 +2503,22 @@ fn run_start_mode_consensus_loop(
                         );
                     }
                     return;
+                }
+                // A relayed request skips the per-request charge, which its
+                // relay charged its origin. Any peer can set the cookie, so it
+                // pays a minimum instead, admitted and charged before it takes
+                // a job (rippled 677472aa7a).
+                if message.request_cookie.is_some() {
+                    let Some(peer) = router_overlay_rt.overlay().find_peer_by_short_id(peer_id)
+                    else {
+                        return;
+                    };
+                    let Some(fee) = admit_relayed_get_ledger(peer.as_ref(), &message) else {
+                        tracing::debug!(target: "overlay", peer_id,
+                            "TMGetLedger: relayed requests are over their allowance");
+                        return;
+                    };
+                    peer.charge(fee, "TMGetLedger: relayed request minimum".to_owned());
                 }
                 let req = overlay::PeerMessage { peer_id, message };
                 // `PeerImp::onMessage(TMGetLedger)` queues every valid request,
@@ -2487,6 +2561,20 @@ fn run_start_mode_consensus_loop(
             .set_get_objects_router(Box::new(move |peer_id, message| {
                 let msg_envelope = overlay::PeerMessage { peer_id, message };
                 let msg = &msg_envelope.message;
+                // A query asking for too many objects is charged whatever its
+                // type (rippled 5fdfbc988e `rejectOversized`).
+                if msg.query && msg.objects.len() > HARD_MAX_REPLY_NODES {
+                    if let Some(peer) = router_overlay_rt.overlay().find_peer_by_short_id(peer_id) {
+                        peer.charge(
+                            overlay::peer_requests::compute_oversized_get_object_by_hash_fee(
+                                true,
+                                HARD_MAX_REPLY_NODES,
+                            ),
+                            "oversized get object request".to_owned(),
+                        );
+                    }
+                    return;
+                }
                 // PeerImp's send-queue overload admission applies to every
                 // query before dispatching by object type, including FetchPack
                 // and otTRANSACTIONS requests.
@@ -2501,55 +2589,42 @@ fn run_start_mode_consensus_loop(
                     return;
                 }
                 if !msg.query {
-                    // Match PeerImp's reply path: a fetch pack is segmented by
-                    // ledger sequence, and nodes for a ledger that is already
-                    // complete are ignored as late data. Generic object replies
-                    // continue to populate the shared content-addressed cache.
+                    // rippled 3.5.0 (5fdfbc988e, 514f295f92): a reply is
+                    // accepted only for what this node asked its sender for,
+                    // and the rest is charged.
+                    let Some(peer) = router_overlay_rt.overlay().find_peer_by_short_id(peer_id)
+                    else {
+                        return;
+                    };
                     let is_fetch_pack = msg.r#type
                         == overlay::message::wire::tm_get_object_by_hash::ObjectType::OtFetchPack
                             as i32;
                     let ledger_master = router_root
                         .ledger_master_runtime()
                         .map(|runtime| runtime.ledger_master());
-                    let mut stored = 0usize;
-                    let mut pack_seq = 0u32;
-                    let mut store_current_pack = true;
-                    let mut progress = false;
-
-                    for obj in &msg.objects {
-                        let (Some(hash_bytes), Some(data)) = (&obj.hash, &obj.data) else {
-                            continue;
-                        };
-                        let Some(hash) = Uint256::from_slice(hash_bytes) else {
-                            continue;
-                        };
-
-                        if is_fetch_pack
-                            && let Some(ledger_seq) = obj.ledger_seq
-                            && ledger_seq != pack_seq
-                        {
-                            pack_seq = ledger_seq;
-                            store_current_pack = ledger_master
-                                .as_ref()
-                                .is_none_or(|master| !master.have_ledger(ledger_seq));
-                            progress |= store_current_pack;
-                        }
-                        if is_fetch_pack && !store_current_pack {
-                            continue;
-                        }
-
-                        // InboundLedgers and LedgerMaster share the one
-                        // rippled-parity fetch-pack cache owner.
-                        router_shared_inbound.store_fetch_pack(hash, data.clone());
-                        stored += 1;
-                    }
 
                     if is_fetch_pack {
-                        tracing::debug!(target: "consensus", peer_id, pack_seq, stored, progress,
+                        let outcome = take_fetch_pack_reply(msg, peer.requests(), |seq| {
+                            ledger_master
+                                .as_ref()
+                                .is_some_and(|master| master.have_ledger(seq))
+                        });
+                        let stored = outcome.store.len();
+                        for (hash, data) in outcome.store {
+                            // InboundLedgers and LedgerMaster share the one
+                            // rippled-parity fetch-pack cache owner.
+                            router_shared_inbound.store_fetch_pack(hash, data);
+                        }
+                        outcome.fee.apply(peer.as_ref());
+                        tracing::debug!(target: "consensus", peer_id,
+                            pack_seq = outcome.pack_seq, stored, progress = outcome.progress,
                             "processed fetch-pack reply");
-                        let dispatch = ledger_master
-                            .as_ref()
-                            .is_none_or(|master| master.got_fetch_pack(progress, pack_seq));
+                        if !outcome.got_fetch_pack {
+                            return;
+                        }
+                        let dispatch = ledger_master.as_ref().is_none_or(|master| {
+                            master.got_fetch_pack(outcome.progress, outcome.pack_seq)
+                        });
                         if dispatch {
                             let ready_root = router_root.clone();
                             let ready_inbound = Arc::clone(&router_shared_inbound);
@@ -2578,7 +2653,16 @@ fn run_start_mode_consensus_loop(
                                 }
                             }
                         }
-                    } else if should_schedule_coordinator_fetch_pack_wake(
+                        return;
+                    }
+
+                    let outcome = take_object_reply(msg, peer.requests());
+                    let stored = outcome.store.len();
+                    for (hash, data) in outcome.store {
+                        router_shared_inbound.store_fetch_pack(hash, data);
+                    }
+                    outcome.fee.apply(peer.as_ref());
+                    if should_schedule_coordinator_fetch_pack_wake(
                         stored,
                         router_shared_inbound.coordinator_installed(),
                     ) {
@@ -2685,7 +2769,14 @@ fn run_start_mode_consensus_loop(
                     ) {
                         tracing::debug!(target: "overlay", peer_id,
                             "requested-transaction job rejected during shutdown");
+                        return;
                     }
+                    // Charged on admission, like an object request (rippled
+                    // 76e2ddd917).
+                    peer.charge(
+                        (*resource::FEE_MODERATE_BURDEN_PEER).clone(),
+                        "received a transactions request".to_owned(),
+                    );
                 } else {
                     match classify_generic_get_object_request(
                         msg.ledger_hash.as_deref(),
@@ -3492,38 +3583,194 @@ fn get_ledger_send_queue_is_admissible(itype: i32, send_queue_depth: usize) -> b
     itype == 3 || send_queue_depth < overlay::DROP_SEND_QUEUE
 }
 
+/// The node IDs a TMGetLedger request is served, as rippled 3.5.0's
+/// `onMessage(TMGetLedger)` job reads them (b8dedb8aae): at most
+/// `SOFT_MAX_REPLY_NODES` are read, counting repeats, and a node ID listed
+/// more than once is served once.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RequestedNodeIds {
+    node_ids: Vec<shamap::nodes::node_id::SHAMapNodeId>,
+    too_many: bool,
+    repeats: bool,
+}
+
+/// `None` when a node ID does not parse, which rippled charges as invalid data.
+fn requested_node_ids(message: &overlay::TmGetLedger) -> Option<RequestedNodeIds> {
+    let mut requested = RequestedNodeIds::default();
+    if message.itype == 0 {
+        return Some(requested);
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut scanned = 0usize;
+    for raw in &message.node_i_ds {
+        if scanned == overlay::SOFT_MAX_REPLY_NODES {
+            requested.too_many = true;
+            break;
+        }
+        let parsed = shamap::nodes::node_id::deserialize_shamap_node_id(raw)?;
+        scanned += 1;
+        if seen.insert(parsed) {
+            requested.node_ids.push(parsed);
+        } else {
+            requested.repeats = true;
+        }
+    }
+    Some(requested)
+}
+
+/// Sends `message`, first charging `peer` by the reply's size if it is large
+/// enough to be charged (`PeerImp::sendChargedReply`). Returns the cost.
+fn send_charged_reply(peer: &dyn overlay::Peer, message: overlay::Message, context: &str) -> i32 {
+    let fee = overlay::peer_requests::compute_reply_bytes_fee(message.get_buffer_size());
+    let cost = fee.cost();
+    if cost > 0 {
+        peer.charge(fee, context.to_owned());
+    }
+    peer.send(message);
+    cost
+}
+
+/// Relays a request this node cannot answer to the best peer with the data
+/// and room for another request from the requester (`PeerImp::getLedger`,
+/// `PeerImp::getTxSet`, rippled 677472aa7a).
+fn relay_get_ledger_request(
+    overlay_rt: &Arc<crate::runtime::overlay_runtime::AppOverlayRuntime>,
+    req: &overlay::PeerMessage<overlay::TmGetLedger>,
+    hash: Uint256,
+    has_item: impl Fn(&Arc<dyn overlay::Peer>) -> bool,
+) {
+    use overlay::Overlay;
+
+    let requester = req.peer_id;
+    let mut best: Option<(i32, Arc<dyn overlay::Peer>)> = None;
+    for peer in overlay_rt.overlay().active_peers() {
+        if peer.id() == requester
+            || !has_item(&peer)
+            || !peer
+                .requests()
+                .is_none_or(|requests| requests.has_relayed_request_room(requester))
+        {
+            continue;
+        }
+        let score = peer.score(true);
+        if best
+            .as_ref()
+            .is_none_or(|(best_score, _)| score > *best_score)
+        {
+            best = Some((score, peer));
+        }
+    }
+    let Some((_, peer)) = best else {
+        tracing::trace!(target: "overlay", %hash, "No peer to relay request to has room for it");
+        return;
+    };
+    let fee = overlay::peer_requests::compute_relayed_request_fee(req.message.node_i_ds.len());
+    let request = (requester, hash, req.message.itype);
+    if !peer
+        .requests()
+        .is_none_or(|requests| requests.add_relayed_request(request, &fee))
+    {
+        return;
+    }
+    let mut relayed = req.message.clone();
+    relayed.request_cookie = Some(u64::from(requester));
+    peer.send(overlay::Message::new(
+        overlay::ProtocolMessage::new(overlay::ProtocolPayload::GetLedger(relayed)),
+        None,
+    ));
+}
+
+/// The charge applied before a relayed TMGetLedger takes a job, or `None` when
+/// the peer's relayed requests are over their allowance and it is dropped
+/// (rippled 677472aa7a).
+fn admit_relayed_get_ledger(
+    peer: &dyn overlay::Peer,
+    message: &overlay::TmGetLedger,
+) -> Option<resource::Charge> {
+    let listed = if message.itype == 0 {
+        0
+    } else {
+        message.node_i_ds.len().min(overlay::SOFT_MAX_REPLY_NODES)
+    };
+    let fee = overlay::peer_requests::compute_relayed_request_fee(listed);
+    if !peer
+        .requests()
+        .is_none_or(|requests| requests.admit_relayed_request(&fee))
+    {
+        return None;
+    }
+    Some(fee)
+}
+
 fn serve_one_get_ledger_request(
     root: &crate::ApplicationRoot,
     overlay_rt: &Arc<crate::runtime::overlay_runtime::AppOverlayRuntime>,
-    req: overlay::PeerMessage<overlay::TmGetLedger>,
+    mut req: overlay::PeerMessage<overlay::TmGetLedger>,
     fetch_depth: u32,
 ) {
     use overlay::Overlay;
 
     let itype = req.message.itype;
-    let serving_peer = overlay_rt.overlay().find_peer_by_short_id(req.peer_id);
+    let relayed = req.message.request_cookie.is_some();
+    let Some(peer) = overlay_rt.overlay().find_peer_by_short_id(req.peer_id) else {
+        return;
+    };
 
-    // `PeerImp::processLedgerRequest` charges every non-relayed request before
-    // resolving it. Normal ledger requests additionally refuse local overload
-    // for non-cluster peers; candidate requests retain rippled's exception.
-    if req.message.request_cookie.is_none()
-        && let Some(peer) = serving_peer.as_ref()
+    // Replies served since this relayed request was admitted may have used up
+    // the allowance. It has paid its minimum, so it is dropped uncharged.
+    if relayed
+        && !peer
+            .requests()
+            .is_none_or(overlay::peer_requests::PeerRequestState::has_relayed_allowance)
     {
-        peer.charge(
-            (*resource::FEE_MODERATE_BURDEN_PEER).clone(),
-            "received get ledger request".to_owned(),
-        );
-    }
-    if serving_peer
-        .as_ref()
-        .is_some_and(|peer| !get_ledger_send_queue_is_admissible(itype, peer.send_queue_size()))
-    {
+        tracing::debug!(target: "overlay", peer_id = req.peer_id,
+            "TMGetLedger: relayed requests went over their allowance while queued");
         return;
     }
-    if itype != 3
-        && root.load_fee_track_loaded_local()
-        && serving_peer.as_ref().is_some_and(|peer| !peer.cluster())
-    {
+
+    let Some(requested) = requested_node_ids(&req.message) else {
+        peer.charge(
+            (*resource::FEE_INVALID_DATA).clone(),
+            "TMGetLedger: Invalid node ID".to_owned(),
+        );
+        return;
+    };
+    // A relayed request is not charged for too many node IDs or for repeats,
+    // which an older relay forwards unchanged; it paid the relayed minimum.
+    if !relayed {
+        if requested.too_many {
+            peer.charge(
+                (*resource::FEE_MODERATE_BURDEN_PEER).clone(),
+                "TMGetLedger: too many node IDs".to_owned(),
+            );
+        }
+        if requested.repeats {
+            peer.charge(
+                (*resource::FEE_USELESS_DATA).clone(),
+                "TMGetLedger: duplicate node IDs".to_owned(),
+            );
+        }
+    }
+    // Reduce the request to the node IDs served, so a relay forwards no
+    // excess or repeats.
+    if requested.too_many || requested.repeats {
+        req.message.node_i_ds = requested
+            .node_ids
+            .iter()
+            .map(shamap::nodes::node_id::SHAMapNodeId::get_raw_string)
+            .collect();
+    }
+    if !relayed {
+        peer.charge(
+            (*resource::FEE_MODERATE_BURDEN_PEER).clone(),
+            "TMGetLedger: get ledger request".to_owned(),
+        );
+    }
+
+    if !get_ledger_send_queue_is_admissible(itype, peer.send_queue_size()) {
+        return;
+    }
+    if itype != 3 && root.load_fee_track_loaded_local() && !peer.cluster() {
         return;
     }
 
@@ -3557,114 +3804,74 @@ fn serve_one_get_ledger_request(
         return;
     };
 
-    let mut nodes: Vec<overlay::message::wire::TmLedgerNode> = Vec::new();
+    let default_depth = if peer.is_high_latency() { 2 } else { 1 };
+    let query_depth = req.message.query_depth.unwrap_or(default_depth);
+    let reply_cookie = req.message.request_cookie.map(|c| c as u32);
+
+    // Every node reply is charged by its size, so a large reply costs the
+    // same whether the request was relayed or not (rippled 677472aa7a).
+    let send_node_reply = |data: overlay::TmLedgerData| {
+        let message = overlay::Message::new(
+            overlay::ProtocolMessage::new(overlay::ProtocolPayload::LedgerData(data)),
+            None,
+        );
+        if !relayed {
+            send_charged_reply(peer.as_ref(), message, "TMGetLedger: reply size");
+            return;
+        }
+        let cost = send_charged_reply(peer.as_ref(), message, "TMGetLedger: relayed reply size");
+        if cost > 0
+            && let Some(requests) = peer.requests()
+        {
+            requests.note_served_relayed_reply(cost);
+        }
+    };
 
     // liTS_CANDIDATE (3) uses InboundTransactions, not LedgerMaster.
     // Handle it before the ledger lookup which would early-return for
     // tx-set hashes that aren't ledger hashes.
     if itype == 3 {
-        let mut guard = root
+        let set = root
             .inbound_transactions()
             .lock()
-            .expect("inbound_transactions mutex");
-        let set = guard.get_set(hash, false);
-        if set.is_none() {
-            drop(guard);
+            .expect("inbound_transactions mutex")
+            .get_set(hash, false);
+        let Some(sync_tree) = set else {
             // `PeerImp::getTxSet` relays an indirect miss exactly once. The
             // cookie identifies the requesting peer so the eventual reply
             // routes back without a second relay loop.
-            if req.message.query_type.is_some() && req.message.request_cookie.is_none() {
-                let mut relayed = req.message.clone();
-                relayed.request_cookie = Some(req.peer_id as u64);
-                if let Some(peer) = overlay_rt
-                    .overlay()
-                    .active_peers()
-                    .into_iter()
-                    .find(|peer| peer.id() != req.peer_id && peer.has_tx_set(hash))
-                {
-                    peer.send(overlay::Message::new(
-                        overlay::ProtocolMessage::new(overlay::ProtocolPayload::GetLedger(relayed)),
-                        None,
-                    ));
-                }
+            if req.message.query_type.is_some() && !relayed {
+                relay_get_ledger_request(overlay_rt, &req, hash, |candidate| {
+                    candidate.has_tx_set(hash)
+                });
             }
             return;
-        }
-        drop(guard);
-        let sync_tree = set.unwrap();
-        let mut fetch = |_h: basics::sha_map_hash::SHAMapHash| -> Option<
-            basics::memory::intrusive_pointer::SharedIntrusive<
-                shamap::nodes::tree_node::SHAMapTreeNode,
-            >,
-        > { None };
-        let requested_node_ids = &req.message.node_i_ds;
-        let default_depth = if serving_peer
-            .as_ref()
-            .is_some_and(|peer| peer.is_high_latency())
-        {
-            2
-        } else {
-            1
         };
-        let query_depth = req.message.query_depth.unwrap_or(default_depth);
-
+        let mut fetch = |_h: basics::sha_map_hash::SHAMapHash| -> Option<SharedTreeNode> { None };
         // Candidate sets follow the same requested-node traversal contract as
-        // rippled: no root expansion shortcut, no transaction leaves, bounded
-        // requested-node loop, and response limits applied during assembly.
-        for node_id_bytes in requested_node_ids {
-            if nodes.len() >= overlay::SOFT_MAX_REPLY_NODES {
-                break;
-            }
-            let Some(node_id) = shamap::nodes::node_id::deserialize_shamap_node_id(node_id_bytes)
-            else {
-                continue;
-            };
-            let mut data: Vec<(shamap::nodes::node_id::SHAMapNodeId, Vec<u8>)> = Vec::new();
-            if sync_tree
-                .get_node_fat(node_id, &mut data, false, query_depth, &mut fetch)
-                .is_ok()
-            {
-                for (nid, ndata) in data {
-                    if nodes.len() >= HARD_MAX_REPLY_NODES {
-                        break;
-                    }
-                    nodes.push(overlay::message::wire::TmLedgerNode {
-                        nodeid: Some(nid.get_raw_string()),
-                        nodedata: ndata,
-                        reference: None,
-                    });
-                }
-            }
-            if nodes.len() >= HARD_MAX_REPLY_NODES {
-                break;
-            }
-        }
-
+        // rippled: no transaction leaves, and the reply limits applied while
+        // it is assembled.
+        let nodes = shamap_reply_nodes(
+            &sync_tree,
+            &requested.node_ids,
+            query_depth,
+            false,
+            &mut fetch,
+        );
         if nodes.is_empty() {
             tracing::warn!(target: "consensus", %hash, "liTS_CANDIDATE: serialization produced empty nodes");
             return;
         }
-
-        let response_data = overlay::TmLedgerData {
+        tracing::debug!(target: "consensus", %hash, nodes_count = nodes.len(),
+            "liTS_CANDIDATE: sending response (as type 3)");
+        send_node_reply(overlay::TmLedgerData {
             ledger_hash: hash.data().to_vec(),
             ledger_seq: 0,
             r#type: 3,
             nodes,
-            request_cookie: req.message.request_cookie.map(|c| c as u32),
+            request_cookie: reply_cookie,
             error: None,
-        };
-        tracing::info!(target: "consensus",
-            %hash,
-            nodes_count = response_data.nodes.len(),
-            first_node_data_len = response_data.nodes.first().map(|n| n.nodedata.len()).unwrap_or(0),
-            "liTS_CANDIDATE: sending response (as type 3)"
-        );
-        let response =
-            overlay::ProtocolMessage::new(overlay::ProtocolPayload::LedgerData(response_data));
-        let message = overlay::Message::new(response, None);
-        if let Some(peer) = overlay_rt.overlay().find_peer_by_short_id(req.peer_id) {
-            peer.send(message);
-        }
+        });
         return;
     }
 
@@ -3683,23 +3890,11 @@ fn serve_one_get_ledger_request(
     let Some(ledger) = ledger else {
         // `PeerImp::getLedger` relays an indirect miss only when it did not
         // already carry a cookie.
-        if req.message.query_type.is_some() && req.message.request_cookie.is_none() {
-            let mut relayed = req.message.clone();
-            relayed.request_cookie = Some(req.peer_id as u64);
-            if let Some(peer) = overlay_rt
-                .overlay()
-                .active_peers()
-                .into_iter()
-                .find(|peer| {
-                    peer.id() != req.peer_id
-                        && peer.has_ledger(hash, req.message.ledger_seq.unwrap_or_default())
-                })
-            {
-                peer.send(overlay::Message::new(
-                    overlay::ProtocolMessage::new(overlay::ProtocolPayload::GetLedger(relayed)),
-                    None,
-                ));
-            }
+        if req.message.query_type.is_some() && !relayed {
+            let sequence = req.message.ledger_seq.unwrap_or_default();
+            relay_get_ledger_request(overlay_rt, &req, hash, |candidate| {
+                candidate.has_ledger(hash, sequence)
+            });
         }
         return;
     };
@@ -3713,9 +3908,7 @@ fn serve_one_get_ledger_request(
         .ledger_seq
         .is_some_and(|sequence| sequence != ledger.header().seq)
     {
-        if req.message.request_cookie.is_none()
-            && let Some(peer) = serving_peer.as_ref()
-        {
+        if !relayed {
             peer.charge(
                 (*resource::FEE_MALFORMED_REQUEST).clone(),
                 "TMGetLedger resolved ledger sequence mismatch".to_owned(),
@@ -3724,11 +3917,19 @@ fn serve_one_get_ledger_request(
         return;
     }
 
+    let mut reply = overlay::TmLedgerData {
+        ledger_hash: hash.data().to_vec(),
+        ledger_seq: ledger.header().seq,
+        r#type: itype,
+        nodes: Vec::new(),
+        request_cookie: reply_cookie,
+        error: None,
+    };
     match itype {
         0 => {
             // li_BASE: header + state root + tx root (matching rippled sendLedgerBase)
             let header_data = protocol::serialize_ledger_header(&ledger.header(), false);
-            nodes.push(overlay::message::wire::TmLedgerNode {
+            reply.nodes.push(overlay::message::wire::TmLedgerNode {
                 nodeid: None,
                 nodedata: header_data,
                 reference: None,
@@ -3736,7 +3937,7 @@ fn serve_one_get_ledger_request(
             // State map root
             if !ledger.header().account_hash.is_zero() {
                 if let Ok(root_data) = ledger.state_map().serialize_root() {
-                    nodes.push(overlay::message::wire::TmLedgerNode {
+                    reply.nodes.push(overlay::message::wire::TmLedgerNode {
                         nodeid: None,
                         nodedata: root_data,
                         reference: None,
@@ -3746,13 +3947,18 @@ fn serve_one_get_ledger_request(
             // Tx map root
             if !ledger.header().tx_hash.is_zero() {
                 if let Ok(root_data) = ledger.tx_map().serialize_root() {
-                    nodes.push(overlay::message::wire::TmLedgerNode {
+                    reply.nodes.push(overlay::message::wire::TmLedgerNode {
                         nodeid: None,
                         nodedata: root_data,
                         reference: None,
                     });
                 }
             }
+            // `sendLedgerBase` sends the header without a size charge.
+            peer.send(overlay::Message::new(
+                overlay::ProtocolMessage::new(overlay::ProtocolPayload::LedgerData(reply)),
+                None,
+            ));
         }
         1 | 2 => {
             // liTX_NODE (1) or liAS_NODE (2): serve requested SHAMap nodes
@@ -3761,46 +3967,23 @@ fn serve_one_get_ledger_request(
             } else {
                 ledger.state_map()
             };
-            let default_depth = if serving_peer
-                .as_ref()
-                .is_some_and(|peer| peer.is_high_latency())
-            {
-                2
-            } else {
-                1
-            };
-            let depth = req.message.query_depth.unwrap_or(default_depth); // rippled: kMaxQueryDepth=3
             let store = root.node_fetcher_from_store();
             let mut fetch = |hash| store.as_ref().and_then(|fetch| fetch(hash));
-            nodes = shamap_reply_nodes(map, &req.message.node_i_ds, depth, &mut fetch);
+            reply.nodes =
+                shamap_reply_nodes(map, &requested.node_ids, query_depth, true, &mut fetch);
+            if !reply.nodes.is_empty() {
+                send_node_reply(reply);
+            }
         }
-        _ => return,
-    }
-
-    if nodes.is_empty() {
-        return;
-    }
-
-    let response = overlay::ProtocolMessage::new(overlay::ProtocolPayload::LedgerData(
-        overlay::TmLedgerData {
-            ledger_hash: hash.data().to_vec(),
-            ledger_seq: ledger.header().seq,
-            r#type: itype,
-            nodes,
-            request_cookie: req.message.request_cookie.map(|c| c as u32),
-            error: None,
-        },
-    ));
-    let message = overlay::Message::new(response, None);
-    if let Some(peer) = overlay_rt.overlay().find_peer_by_short_id(req.peer_id) {
-        peer.send(message);
+        _ => {}
     }
 }
 
-/// Nodes for one liTX_NODE / liAS_NODE reply, as rippled's
-/// `PeerImp::processLedgerRequest` builds them with `getNodeFat` (fat
-/// leaves, at most `HARD_MAX_REPLY_NODES`, no new requested node once
-/// 8192 are collected).
+/// Nodes for one liTX_NODE / liAS_NODE / liTS_CANDIDATE reply, as rippled's
+/// `PeerImp::processLedgerRequest` builds them with `getNodeFat`: no new
+/// requested node once `SOFT_MAX_REPLY_NODES` are collected or the node data
+/// reaches `SOFT_MAX_REPLY_BYTES`, and at most `HARD_MAX_REPLY_NODES`
+/// (rippled 3.5.0 b8dedb8aae).
 ///
 /// A ledger's backed maps can release child nodes and reload them from the
 /// node store. `fetch` must read the store, as rippled's `descendThrow`
@@ -3811,42 +3994,267 @@ type SharedTreeNode =
 
 fn shamap_reply_nodes<F>(
     map: &shamap::sync::SyncTree,
-    node_ids: &[Vec<u8>],
+    node_ids: &[shamap::nodes::node_id::SHAMapNodeId],
     depth: u32,
+    fat_leaves: bool,
     fetch: &mut F,
 ) -> Vec<overlay::message::wire::TmLedgerNode>
 where
     F: FnMut(basics::sha_map_hash::SHAMapHash) -> Option<SharedTreeNode>,
 {
-    use shamap::nodes::node_id::deserialize_shamap_node_id;
-    const SOFT_MAX_REPLY_NODES: usize = 8192;
     let mut nodes = Vec::new();
-    for node_id_bytes in node_ids {
-        if nodes.len() >= SOFT_MAX_REPLY_NODES {
+    let mut spent = 0usize;
+    let exhausted = |spent: usize| spent >= overlay::peer_requests::SOFT_MAX_REPLY_BYTES;
+    for node_id in node_ids {
+        if nodes.len() >= overlay::SOFT_MAX_REPLY_NODES || exhausted(spent) {
             break;
         }
-        let Some(node_id) = deserialize_shamap_node_id(node_id_bytes) else {
-            continue;
-        };
         let mut data = Vec::new();
-        let found = map.get_node_fat(node_id, &mut data, true, depth, fetch);
-        if found.is_ok() {
+        if map
+            .get_node_fat(*node_id, &mut data, fat_leaves, depth, fetch)
+            .is_ok()
+        {
             for (nid, ndata) in data {
+                if nodes.len() >= HARD_MAX_REPLY_NODES || exhausted(spent) {
+                    break;
+                }
+                spent += ndata.len();
                 nodes.push(overlay::message::wire::TmLedgerNode {
                     nodeid: Some(nid.get_raw_string()),
                     nodedata: ndata,
                     reference: None,
                 });
-                if nodes.len() >= HARD_MAX_REPLY_NODES {
-                    break;
-                }
             }
-        }
-        if nodes.len() >= HARD_MAX_REPLY_NODES {
-            break;
         }
     }
     nodes
+}
+
+/// What one TMGetObjectByHash reply leaves: the objects to cache and the
+/// charge for the rest (rippled 3.5.0 5fdfbc988e, 514f295f92).
+#[derive(Debug, Default)]
+struct ObjectReplyOutcome {
+    store: Vec<(Uint256, Vec<u8>)>,
+    fee: overlay::peer_requests::RaisedCharge,
+}
+
+/// What one fetch pack leaves: as `ObjectReplyOutcome`, plus whether it
+/// reaches `gotFetchPack` and with what.
+#[derive(Debug, Default)]
+struct FetchPackReplyOutcome {
+    store: Vec<(Uint256, Vec<u8>)>,
+    fee: overlay::peer_requests::RaisedCharge,
+    /// Whether the pack is passed to `gotFetchPack`: it answered an awaited
+    /// request and was not oversized.
+    got_fetch_pack: bool,
+    progress: bool,
+    pack_seq: u32,
+}
+
+/// `PeerImp::chargeUnusedBytes`.
+fn charge_unused_bytes(fee: &mut overlay::peer_requests::RaisedCharge, bytes: usize, reason: &str) {
+    let charge = overlay::peer_requests::compute_reply_bytes_fee(bytes);
+    if charge.cost() > 0 {
+        fee.raise_to(charge, reason);
+    }
+}
+
+/// `PeerImp::chargeUnawaited`.
+fn charge_unawaited(
+    fee: &mut overlay::peer_requests::RaisedCharge,
+    late: bool,
+    entries: usize,
+    what: &str,
+) {
+    if late {
+        fee.raise_to(
+            (*resource::FEE_USELESS_DATA).clone(),
+            &format!("late {what}"),
+        );
+        return;
+    }
+    fee.raise_to(
+        overlay::peer_requests::compute_unrequested_fee(entries),
+        &format!("unrequested {what}"),
+    );
+}
+
+/// A by-hash reply is accepted only for objects this node asked its sender
+/// for, and charged by the size of the data that answers no request
+/// (`PeerImp::onObjectReply`, rippled 5fdfbc988e and 514f295f92).
+fn take_object_reply(
+    reply: &overlay::TmGetObjectByHash,
+    requests: Option<&overlay::peer_requests::PeerRequestState>,
+) -> ObjectReplyOutcome {
+    use overlay::peer_requests::{
+        Answer, FREE_OBJECTS_PER_REQUEST, compute_oversized_get_object_by_hash_fee,
+        compute_unrequested_fee, message_total_size,
+    };
+
+    let mut outcome = ObjectReplyOutcome::default();
+    let bytes = message_total_size(reply);
+    // A reply holds at most the few objects this node's query asked for.
+    if reply.objects.len() > FREE_OBJECTS_PER_REQUEST {
+        outcome.fee.raise_to(
+            compute_oversized_get_object_by_hash_fee(false, FREE_OBJECTS_PER_REQUEST),
+            "oversized get object reply",
+        );
+        charge_unused_bytes(&mut outcome.fee, bytes, "oversized get object reply");
+        return outcome;
+    }
+
+    // The objects with a usable hash. One too large to cache is dropped
+    // without taking its request, which stays awaited.
+    let mut keys = Vec::with_capacity(reply.objects.len());
+    let mut data = Vec::with_capacity(reply.objects.len());
+    let mut without_hash = 0usize;
+    for object in &reply.objects {
+        let Some(hash) = object.hash.as_deref().and_then(Uint256::from_slice) else {
+            without_hash += 1;
+            continue;
+        };
+        let bytes = object.data.as_deref().unwrap_or_default();
+        if bytes.len() <= ledger::fetch_pack::FETCH_PACK_MAX_NODE_BYTES {
+            keys.push((reply.r#type, hash));
+            data.push(bytes);
+        }
+    }
+
+    // No usable object, so no request is taken.
+    if keys.is_empty() {
+        charge_unused_bytes(
+            &mut outcome.fee,
+            bytes,
+            "get object reply with no usable object",
+        );
+        if without_hash > 0 {
+            outcome.fee.raise_to(
+                compute_unrequested_fee(without_hash),
+                "get object reply objects without a usable hash",
+            );
+        }
+        return outcome;
+    }
+
+    let answers = requests.map_or_else(
+        || vec![Answer::Unrequested; keys.len()],
+        |requests| requests.take_object_requests(&keys),
+    );
+    let late = answers.contains(&Answer::Late);
+    let unrequested = without_hash
+        + answers
+            .iter()
+            .filter(|answer| **answer == Answer::Unrequested)
+            .count();
+
+    // Store each object whose request was awaited. The reply is charged by
+    // its size less the data that answers a request, awaited or late.
+    let mut used_bytes = 0usize;
+    for ((key, object), answer) in keys.iter().zip(data).zip(&answers) {
+        if *answer == Answer::Awaited {
+            outcome.store.push((key.1, object.to_vec()));
+        }
+        if *answer != Answer::Unrequested {
+            used_bytes += object.len();
+        }
+    }
+    charge_unused_bytes(
+        &mut outcome.fee,
+        bytes - used_bytes.min(bytes),
+        "unused get object reply data",
+    );
+    if late || unrequested > 0 {
+        charge_unawaited(&mut outcome.fee, late, unrequested, "get object reply");
+    }
+    outcome
+}
+
+/// A fetch pack is accepted only when this node asked its sender for it
+/// (`PeerImp::onFetchPackReply`, rippled 5fdfbc988e and 514f295f92).
+fn take_fetch_pack_reply(
+    pack: &overlay::TmGetObjectByHash,
+    requests: Option<&overlay::peer_requests::PeerRequestState>,
+    have_ledger: impl Fn(u32) -> bool,
+) -> FetchPackReplyOutcome {
+    use overlay::message::wire::tm_get_object_by_hash::ObjectType;
+    use overlay::peer_requests::{
+        Answer, compute_oversized_get_object_by_hash_fee, message_total_size,
+    };
+
+    let mut outcome = FetchPackReplyOutcome::default();
+    let bytes = message_total_size(pack);
+    if pack.objects.len() > ledger::fetch_pack::FETCH_PACK_MAX_OBJECTS {
+        outcome.fee.raise_to(
+            compute_oversized_get_object_by_hash_fee(
+                false,
+                ledger::fetch_pack::FETCH_PACK_MAX_OBJECTS,
+            ),
+            "oversized get object reply",
+        );
+        charge_unused_bytes(&mut outcome.fee, bytes, "oversized fetch pack");
+        return outcome;
+    }
+
+    let answer = pack
+        .ledger_hash
+        .as_deref()
+        .and_then(Uint256::from_slice)
+        .zip(requests)
+        .map_or(Answer::Unrequested, |(hash, requests)| {
+            requests.take_object_requests(&[(ObjectType::OtFetchPack as i32, hash)])[0]
+        });
+    let late = answer == Answer::Late;
+    if answer != Answer::Awaited {
+        charge_unawaited(&mut outcome.fee, late, pack.objects.len(), "fetch pack");
+    }
+    if answer == Answer::Unrequested {
+        charge_unused_bytes(&mut outcome.fee, bytes, "unrequested fetch pack");
+        return outcome;
+    }
+
+    // Nothing is stored until an object names a ledger this node lacks, and
+    // nothing from a late pack.
+    let mut pack_seq = 0u32;
+    let mut store_current = false;
+    let mut used_bytes = 0usize;
+    for object in &pack.objects {
+        let Some(hash) = object.hash.as_deref().and_then(Uint256::from_slice) else {
+            continue;
+        };
+        if let Some(ledger_seq) = object.ledger_seq
+            && ledger_seq != pack_seq
+        {
+            pack_seq = ledger_seq;
+            store_current = !late && !have_ledger(ledger_seq);
+            outcome.progress |= store_current;
+        }
+        let data = object.data.as_deref().unwrap_or_default();
+        // An object while no ledger is named is not used. One too large to
+        // cache is not stored, and is charged by its size.
+        if pack_seq == 0 || data.len() > ledger::fetch_pack::FETCH_PACK_MAX_NODE_BYTES {
+            continue;
+        }
+        if store_current {
+            outcome.store.push((hash, data.to_vec()));
+        }
+        used_bytes += data.len();
+    }
+    // makeFetchPack names a ledger on every object, so a pack naming none is
+    // useless.
+    if pack_seq == 0 {
+        outcome.fee.raise_to(
+            (*resource::FEE_USELESS_DATA).clone(),
+            "get object fetch pack without ledger",
+        );
+    }
+    charge_unused_bytes(
+        &mut outcome.fee,
+        bytes - used_bytes.min(bytes),
+        "unused fetch pack data",
+    );
+    outcome.got_fetch_pack = !late;
+    outcome.pack_seq = pack_seq;
+    outcome
 }
 
 /// FetchPack requests use dedicated PeerImp/JtPack admission, rather than the
@@ -4035,30 +4443,6 @@ fn classify_generic_get_object_request(
     }
 }
 
-/// First N objects per request are free (no cost charged).
-const FREE_OBJECTS_PER_REQUEST: u32 = 16;
-
-/// Cost per billable lookup that hits the cache/node store.
-const COST_PER_LOOKUP_HIT: u32 = 1;
-
-/// Cost per billable lookup that misses (not found in node store).
-const COST_PER_LOOKUP_MISS: u32 = 8;
-
-/// Size band boundary: requests with ≤64 objects are "small".
-const BAND_SMALL_MAX: usize = 64;
-
-/// Size band boundary: requests with ≤1024 objects are "medium".
-const BAND_MEDIUM_MAX: usize = 1024;
-
-/// Surcharge for small requests (none).
-const COST_BAND_SMALL: u32 = 0;
-
-/// Surcharge for medium-sized requests.
-const COST_BAND_MEDIUM: u32 = 100;
-
-/// Surcharge for large requests (>1024 objects).
-const COST_BAND_LARGE: u32 = 1000;
-
 fn requested_transaction_envelope(transaction: &crate::Transaction) -> overlay::TmTransaction {
     overlay::TmTransaction {
         raw_transaction: transaction
@@ -4102,8 +4486,17 @@ fn serve_requested_transactions(
         return;
     }
 
+    // A hash listed more than once is served once, and the reply stops
+    // taking transactions once it reaches `SOFT_MAX_REPLY_BYTES` (rippled
+    // 76e2ddd917).
+    let mut seen = std::collections::HashSet::with_capacity(req.message.objects.len());
+    let mut repeats = false;
+    let mut spent = 0usize;
     let mut transactions = Vec::with_capacity(req.message.objects.len());
     for object in &req.message.objects {
+        if spent >= overlay::peer_requests::SOFT_MAX_REPLY_BYTES {
+            break;
+        }
         let hash = Uint256::from_slice(
             object
                 .hash
@@ -4111,34 +4504,59 @@ fn serve_requested_transactions(
                 .expect("transaction request was prevalidated"),
         )
         .expect("transaction request hash was prevalidated");
+        if !seen.insert(hash) {
+            repeats = true;
+            continue;
+        }
         let Some(transaction) = root.fetch_cached_transaction(&hash) else {
             peer.charge(
                 (*resource::FEE_MALFORMED_REQUEST).clone(),
-                "TMGetObjectByHash transaction not found".to_owned(),
+                "TMGetObjectByHash: transaction not found".to_owned(),
             );
+            // The transactions already serialized are charged as a reply of
+            // their size would be.
+            let fee = overlay::peer_requests::compute_reply_bytes_fee(spent);
+            if fee.cost() > 0 {
+                peer.charge(fee, "TMGetObjectByHash: transactions reply size".to_owned());
+            }
             return;
         };
         let transaction = transaction
             .lock()
             .expect("canonical transaction mutex must not be poisoned");
-        transactions.push(requested_transaction_envelope(&transaction));
+        let envelope = requested_transaction_envelope(&transaction);
+        spent += envelope.raw_transaction.len();
+        transactions.push(envelope);
+    }
+
+    if repeats {
+        peer.charge(
+            (*resource::FEE_USELESS_DATA).clone(),
+            "TMGetObjectByHash: repeated transaction hashes".to_owned(),
+        );
     }
 
     if !transactions.is_empty() {
-        peer.send(overlay::Message::new(
-            overlay::ProtocolMessage::new(overlay::ProtocolPayload::Transactions(
-                overlay::TmTransactions { transactions },
-            )),
-            None,
-        ));
+        send_charged_reply(
+            peer.as_ref(),
+            overlay::Message::new(
+                overlay::ProtocolMessage::new(overlay::ProtocolPayload::Transactions(
+                    overlay::TmTransactions { transactions },
+                )),
+                None,
+            ),
+            "TMGetObjectByHash: transactions reply size",
+        );
     }
 }
 
-/// Serve a generic GetObjectByHash query from a peer (matching rippled processGetObjectByHash).
+/// Serve a generic GetObjectByHash query from a peer (matching rippled 3.5.0
+/// `PeerImp::processGetObjectByHash`).
 ///
-/// Looks up each requested hash in the node store, tracks hits/misses, applies
-/// differential pricing, and sends a reply. Oversized requests are rejected
-/// immediately. Excessively costly requests charge the peer.
+/// Every hash is checked before any lookup; a hash listed more than once is
+/// served once; the reply stops taking objects once its data reaches
+/// `SOFT_MAX_REPLY_BYTES`; and the request is charged per object and the
+/// reply by its size (rippled 76e2ddd917).
 fn serve_get_object_by_hash_request(
     root: &crate::ApplicationRoot,
     overlay_rt: &Arc<crate::runtime::overlay_runtime::AppOverlayRuntime>,
@@ -4157,6 +4575,9 @@ fn serve_get_object_by_hash_request(
     ) {
         return;
     }
+    let Some(peer) = overlay_rt.overlay().find_peer_by_short_id(req.peer_id) else {
+        return;
+    };
 
     let node_store = root.node_store().clone();
     // Case 17: serve hot nodes from the in-memory SHAMap TreeNodeCache before
@@ -4166,125 +4587,125 @@ fn serve_get_object_by_hash_request(
     // servable for as long as any live ledger holds them, independent of
     // prune timing, and lets hot consensus-era requests skip disk/LSM reads.
     let tree_cache = root.shared_tree_cache_arc().map(Arc::clone);
-
-    let mut reply_objects: Vec<overlay::message::wire::TmIndexedObject> = Vec::new();
-    let mut hits: u32 = 0;
-    let mut misses: u32 = 0;
-
-    let iter_limit = requested.min(HARD_MAX_REPLY_NODES);
-    for obj in msg.objects.iter().take(iter_limit) {
-        let Some(hash_bytes) = obj.hash.as_deref() else {
-            misses += 1;
-            continue;
-        };
-        let Some(hash) = Uint256::from_slice(hash_bytes) else {
-            misses += 1;
-            continue;
-        };
-
-        let ledger_seq = obj.ledger_seq.unwrap_or(0);
+    let lookup = |hash: &Uint256, ledger_seq: u32| -> Option<Vec<u8>> {
         // Tier 1: in-memory SHAMap node. Serialize with the node prefix so the
         // bytes are byte-identical to the stored NodeObject encoding.
         let from_memory = tree_cache.as_ref().and_then(|cache| {
             cache
-                .fetch(&hash)
+                .fetch(hash)
                 .and_then(|node| node.serialize_with_prefix().ok())
         });
         // Tier 2: the node store (its own NodeObject cache, then fjall `nodes`).
-        let data = from_memory.or_else(|| {
+        from_memory.or_else(|| {
             node_store
                 .as_ref()
                 .and_then(|node_store| match node_store {
                     crate::SHAMapStoreNodeStore::Single(database) => {
-                        database.fetch_node_object(&hash, ledger_seq, FetchType::Synchronous, false)
+                        database.fetch_node_object(hash, ledger_seq, FetchType::Synchronous, false)
                     }
                 })
                 .map(|node_object| node_object.data().clone())
-        });
-
-        if let Some(data) = data {
-            hits += 1;
-            reply_objects.push(overlay::message::wire::TmIndexedObject {
-                hash: Some(hash.data().to_vec()),
-                node_id: None,
-                // rippled #8701: the request's nodeID is no longer echoed as index.
-                index: None,
-                data: Some(data),
-                ledger_seq: obj.ledger_seq,
-            });
-        } else {
-            misses += 1;
-        }
-    }
-
-    // Compute differential cost (matching rippled computeGetObjectByHashFee).
-    let billable = (requested as u32).saturating_sub(FREE_OBJECTS_PER_REQUEST);
-    let billable_misses = misses.min(billable);
-    let billable_hits = billable.saturating_sub(billable_misses);
-
-    let size_band = if requested > BAND_MEDIUM_MAX {
-        COST_BAND_LARGE
-    } else if requested > BAND_SMALL_MAX {
-        COST_BAND_MEDIUM
-    } else {
-        COST_BAND_SMALL
+        })
     };
 
-    let cost =
-        billable_hits * COST_PER_LOOKUP_HIT + billable_misses * COST_PER_LOOKUP_MISS + size_band;
-
-    if cost > resource::DROP_THRESHOLD as u32 {
-        tracing::warn!(target: "overlay",
-            peer_id = req.peer_id,
-            requested,
-            hits,
-            misses,
-            cost,
-            threshold = resource::DROP_THRESHOLD,
-            "GetObjectByHash: cost exceeds drop threshold, charging peer"
+    let Some(served) = serve_object_lookups(&msg.objects, lookup) else {
+        peer.charge(
+            (*resource::FEE_MALFORMED_REQUEST).clone(),
+            "TMGetObjectByHash: object hash size".to_owned(),
         );
-        if let Some(peer) = overlay_rt.overlay().find_peer_by_short_id(req.peer_id) {
-            peer.charge(
-                resource::Charge::new(cost as i32, "GetObjectByHash excessive cost"),
-                "GetObjectByHash cost exceeded drop threshold".to_owned(),
-            );
-        }
-    } else if cost > 0 {
-        // Charge the peer with the dynamic lookup cost. The admission-time
-        // moderate burden was already applied after successful job queueing.
-        if let Some(peer) = overlay_rt.overlay().find_peer_by_short_id(req.peer_id) {
-            peer.charge(
-                resource::Charge::new(cost as i32, "GetObjectByHash differential"),
-                "processed get object by hash request".to_owned(),
-            );
-        }
-    }
+        return;
+    };
 
-    // PeerImp always sends the query-shaped reply, including an empty object
-    // list for an all-miss request. The empty reply terminates remote retry
-    // state without making the requester infer a transport failure.
+    if served.repeats {
+        peer.charge(
+            (*resource::FEE_USELESS_DATA).clone(),
+            "TMGetObjectByHash: repeated hashes".to_owned(),
+        );
+    }
+    // Charged by the request's size, not the lookups done, to discourage
+    // large requests. A repeated hash, or one left out once the reply is
+    // full, is billed as a miss.
+    let found = served.objects.len();
+    let fee = overlay::peer_requests::compute_get_object_by_hash_fee(requested, found);
+    if fee.cost() > 0 {
+        peer.charge(fee, "processed get object by hash request".to_owned());
+    }
 
     tracing::trace!(target: "overlay",
         peer_id = req.peer_id,
-        found = reply_objects.len(),
+        found,
         requested,
-        cost,
+        bytes = served.bytes,
         "GetObjectByHash: serving reply"
     );
 
+    // PeerImp always sends the query-shaped reply, including an empty object
+    // list for an all-miss request. The per-object charge does not see how
+    // large the objects are, so the reply is also charged by its size.
     let reply = overlay::TmGetObjectByHash {
         r#type: msg.r#type,
         query: false,
         ledger_hash: msg.ledger_hash.clone(),
         fat: msg.fat,
-        objects: reply_objects,
+        objects: served.objects,
     };
+    send_charged_reply(
+        peer.as_ref(),
+        overlay::Message::new(
+            overlay::ProtocolMessage::new(overlay::ProtocolPayload::GetObjects(reply)),
+            None,
+        ),
+        "TMGetObjectByHash: reply size",
+    );
+}
 
-    let response = overlay::ProtocolMessage::new(overlay::ProtocolPayload::GetObjects(reply));
-    let message = overlay::Message::new(response, None);
-    if let Some(peer) = overlay_rt.overlay().find_peer_by_short_id(req.peer_id) {
-        peer.send(message);
+/// The objects one TMGetObjectByHash query is served.
+#[derive(Debug, Default)]
+struct ServedObjects {
+    objects: Vec<overlay::message::wire::TmIndexedObject>,
+    repeats: bool,
+    bytes: usize,
+}
+
+/// Looks up the objects a query asks for, as rippled 3.5.0
+/// `processGetObjectByHash` does: `None` if any hash is malformed, checked
+/// before any lookup; each repeated hash served once; no lookup once the data
+/// reaches `SOFT_MAX_REPLY_BYTES`; at most `HARD_MAX_REPLY_NODES` read.
+fn serve_object_lookups(
+    objects: &[overlay::message::wire::TmIndexedObject],
+    mut lookup: impl FnMut(&Uint256, u32) -> Option<Vec<u8>>,
+) -> Option<ServedObjects> {
+    let entries = &objects[..objects.len().min(HARD_MAX_REPLY_NODES)];
+    let hashes = entries
+        .iter()
+        .map(|object| object.hash.as_deref().and_then(Uint256::from_slice))
+        .collect::<Option<Vec<_>>>()?;
+    let mut served = ServedObjects::default();
+    let mut seen = std::collections::HashSet::with_capacity(hashes.len());
+    for (object, hash) in entries.iter().zip(hashes) {
+        if served.bytes >= overlay::peer_requests::SOFT_MAX_REPLY_BYTES {
+            break;
+        }
+        if !seen.insert(hash) {
+            served.repeats = true;
+            continue;
+        }
+        let Some(data) = lookup(&hash, object.ledger_seq.unwrap_or(0)) else {
+            continue;
+        };
+        served.bytes += data.len();
+        served
+            .objects
+            .push(overlay::message::wire::TmIndexedObject {
+                hash: Some(hash.data().to_vec()),
+                node_id: None,
+                // rippled #8701: the request's nodeID is no longer echoed as index.
+                index: None,
+                data: Some(data),
+                ledger_seq: object.ledger_seq,
+            });
     }
+    Some(served)
 }
 
 fn ensure_descriptor_budget(required: usize) -> Result<(), String> {
@@ -6439,18 +6860,374 @@ mod tests {
         let root = SHAMapTreeNode::make_from_prefix(&store[&root_hash], root_hash).expect("root");
         let state = SyncState::Immutable;
         let map = SyncTree::from_root_with_type(root, SHAMapType::State, true, 7, state);
-        let request = vec![shamap::nodes::node_id::SHAMapNodeId::default().get_raw_string()];
+        let request = vec![shamap::nodes::node_id::SHAMapNodeId::default()];
 
         let mut no_store = |_: SHAMapHash| -> Option<SharedIntrusive<SHAMapTreeNode>> { None };
-        assert!(super::shamap_reply_nodes(&map, &request, 1, &mut no_store).is_empty());
+        assert!(super::shamap_reply_nodes(&map, &request, 1, true, &mut no_store).is_empty());
 
         let mut from_store = |hash: SHAMapHash| {
             let raw = store.get(&hash)?;
             SHAMapTreeNode::make_from_prefix(raw, hash).ok()
         };
-        let nodes = super::shamap_reply_nodes(&map, &request, 1, &mut from_store);
+        let nodes = super::shamap_reply_nodes(&map, &request, 1, true, &mut from_store);
         assert!(nodes.len() > 1, "root and children, got {}", nodes.len());
         assert!(nodes.iter().all(|n| n.nodeid.is_some()));
+    }
+
+    fn test_peer(id: u32) -> Arc<overlay::PeerImp> {
+        let secret = protocol::SecretKey::from_bytes([id as u8; 32]);
+        let public =
+            protocol::derive_public_key(protocol::KeyType::Secp256k1, &secret).expect("public key");
+        overlay::PeerImp::new(
+            id,
+            std::net::SocketAddr::from(([127, 0, 0, 1], 6000 + id as u16)),
+            public,
+            format!("peer-{id}"),
+        )
+    }
+
+    /// rippled 3.5.0 b8dedb8aae: a reply stops taking nodes once their data
+    /// reaches `kSoftMaxReplyBytes`, so it exceeds it by at most one node.
+    #[test]
+    fn shamap_replies_stop_at_the_soft_byte_budget() {
+        use basics::base_uint::Uint256;
+        use basics::memory::intrusive_pointer::SharedIntrusive;
+        use basics::sha_map_hash::SHAMapHash;
+        use shamap::item::SHAMapItem;
+        use shamap::mutation::MutableTree;
+        use shamap::nodes::tree_node::SHAMapTreeNode;
+        use shamap::sync::{SHAMapType, SyncState, SyncTree};
+        use shamap::tree_node::SHAMapNodeType;
+
+        const LEAF_BYTES: usize = 512 * 1024;
+        let mut tree = MutableTree::new(7);
+        for i in 0..32u64 {
+            let key = Uint256::from_array(*protocol::sha512_half(i.to_le_bytes()).data());
+            let item = SHAMapItem::new(key, vec![i as u8; LEAF_BYTES]);
+            tree.add_item(SHAMapNodeType::AccountState, item)
+                .expect("leaf inserts");
+        }
+        tree.unshare();
+        let state = SyncState::Immutable;
+        let map = SyncTree::from_root_with_type(tree.root(), SHAMapType::State, true, 7, state);
+        let request = vec![shamap::nodes::node_id::SHAMapNodeId::default()];
+        let mut no_store = |_: SHAMapHash| -> Option<SharedIntrusive<SHAMapTreeNode>> { None };
+
+        let nodes = super::shamap_reply_nodes(&map, &request, 3, true, &mut no_store);
+        let bytes: usize = nodes.iter().map(|node| node.nodedata.len()).sum();
+        let budget = overlay::peer_requests::SOFT_MAX_REPLY_BYTES;
+        assert!(bytes >= budget, "reply holds {bytes} bytes");
+        assert!(
+            bytes < budget + LEAF_BYTES + 1024,
+            "reply holds {bytes} bytes"
+        );
+        // Without the budget every one of the 32 leaves would be served.
+        let leaves = nodes
+            .iter()
+            .filter(|node| node.nodedata.len() >= LEAF_BYTES)
+            .count();
+        assert!(leaves < 32, "{leaves} leaves served");
+    }
+
+    /// rippled 3.5.0 b8dedb8aae: a node ID listed more than once is served
+    /// once, and at most `kSoftMaxReplyNodes` IDs are read, counting repeats.
+    #[test]
+    fn requested_node_ids_serve_repeats_once_and_stop_at_the_soft_cap() {
+        use shamap::nodes::node_id::SHAMapNodeId;
+
+        let root = SHAMapNodeId::default();
+        let child = root.get_child_node_id(3).expect("child");
+        let message = overlay::TmGetLedger {
+            itype: 2,
+            node_i_ds: vec![
+                root.get_raw_string(),
+                child.get_raw_string(),
+                root.get_raw_string(),
+            ],
+            ..Default::default()
+        };
+        let requested = super::requested_node_ids(&message).expect("parses");
+        assert_eq!(requested.node_ids, vec![root, child]);
+        assert!(requested.repeats);
+        assert!(!requested.too_many);
+
+        let flood = overlay::TmGetLedger {
+            itype: 2,
+            node_i_ds: vec![root.get_raw_string(); overlay::SOFT_MAX_REPLY_NODES + 1],
+            ..Default::default()
+        };
+        let requested = super::requested_node_ids(&flood).expect("parses");
+        assert_eq!(requested.node_ids, vec![root]);
+        assert!(requested.repeats);
+        assert!(requested.too_many);
+
+        let base = overlay::TmGetLedger {
+            itype: 0,
+            node_i_ds: vec![vec![0xff; 3]],
+            ..Default::default()
+        };
+        assert_eq!(
+            super::requested_node_ids(&base),
+            Some(super::RequestedNodeIds::default())
+        );
+        let invalid = overlay::TmGetLedger {
+            itype: 1,
+            node_i_ds: vec![vec![0xff; 3]],
+            ..Default::default()
+        };
+        assert_eq!(super::requested_node_ids(&invalid), None);
+    }
+
+    fn object(
+        hash: Uint256,
+        data: Vec<u8>,
+        seq: Option<u32>,
+    ) -> overlay::message::wire::TmIndexedObject {
+        overlay::message::wire::TmIndexedObject {
+            hash: Some(hash.data().to_vec()),
+            node_id: None,
+            index: None,
+            data: Some(data),
+            ledger_seq: seq,
+        }
+    }
+
+    fn object_reply(
+        objects: Vec<overlay::message::wire::TmIndexedObject>,
+    ) -> overlay::TmGetObjectByHash {
+        overlay::TmGetObjectByHash {
+            r#type: overlay::message::wire::tm_get_object_by_hash::ObjectType::OtStateNode as i32,
+            query: false,
+            ledger_hash: None,
+            fat: None,
+            objects,
+        }
+    }
+
+    /// rippled 5fdfbc988e: an object reply is stored only for objects this
+    /// node asked its sender for; the rest is charged as unrequested.
+    #[test]
+    fn object_reply_is_stored_only_when_requested() {
+        use overlay::peer_requests::PeerRequestState;
+        let state_node =
+            overlay::message::wire::tm_get_object_by_hash::ObjectType::OtStateNode as i32;
+        let asked = Uint256::from_array([1; 32]);
+        let other = Uint256::from_array([2; 32]);
+        let requests = PeerRequestState::default();
+        requests.add_object_requests_at(&[(state_node, asked)], std::time::Instant::now());
+
+        let reply = object_reply(vec![
+            object(asked, vec![7; 40], None),
+            object(other, vec![8; 40], None),
+        ]);
+        let outcome = super::take_object_reply(&reply, Some(&requests));
+        assert_eq!(outcome.store, vec![(asked, vec![7; 40])]);
+        assert_eq!(
+            outcome.fee.fee().map(resource::Charge::cost),
+            Some(resource::FEE_USELESS_DATA.cost())
+        );
+
+        // Asked once, so a second copy is unrequested and not stored.
+        let again = super::take_object_reply(&reply, Some(&requests));
+        assert!(again.store.is_empty());
+
+        // A peer that tracks nothing stores nothing.
+        let untracked = super::take_object_reply(&reply, None);
+        assert!(untracked.store.is_empty());
+        assert!(untracked.fee.fee().is_some());
+    }
+
+    /// rippled 5fdfbc988e, 514f295f92: a reply holding more objects than a
+    /// query asks for, or only data answering no request, is charged by size.
+    #[test]
+    fn object_reply_charges_oversized_and_unused_data() {
+        use overlay::peer_requests::{
+            FREE_OBJECTS_PER_REQUEST, compute_oversized_get_object_by_hash_fee,
+        };
+        let many = (0..=FREE_OBJECTS_PER_REQUEST as u8)
+            .map(|n| object(Uint256::from_array([n; 32]), vec![n; 4], None))
+            .collect();
+        let outcome = super::take_object_reply(&object_reply(many), None);
+        assert!(outcome.store.is_empty());
+        assert_eq!(
+            outcome.fee.fee().map(resource::Charge::cost),
+            Some(compute_oversized_get_object_by_hash_fee(false, FREE_OBJECTS_PER_REQUEST).cost())
+        );
+
+        // 2 MiB of unrequested data costs more than the useless-data charge.
+        let big = object(Uint256::from_array([9; 32]), vec![0; 2 * 1024 * 1024], None);
+        let outcome = super::take_object_reply(&object_reply(vec![big]), None);
+        assert!(outcome.fee.fee().map(resource::Charge::cost) > Some(256));
+
+        // An empty reply holds nothing usable and is free.
+        let outcome = super::take_object_reply(&object_reply(Vec::new()), None);
+        assert!(outcome.fee.fee().is_none());
+    }
+
+    /// rippled 5fdfbc988e: a fetch pack is stored only when this node asked
+    /// its sender for it, and not for ledgers this node holds.
+    #[test]
+    fn fetch_pack_is_stored_only_when_requested() {
+        use overlay::message::wire::tm_get_object_by_hash::ObjectType;
+        use overlay::peer_requests::PeerRequestState;
+        let have = Uint256::from_array([0x44; 32]);
+        let pack = overlay::TmGetObjectByHash {
+            r#type: ObjectType::OtFetchPack as i32,
+            query: false,
+            ledger_hash: Some(have.data().to_vec()),
+            fat: None,
+            objects: vec![
+                object(Uint256::from_array([1; 32]), vec![1; 8], Some(10)),
+                object(Uint256::from_array([2; 32]), vec![2; 8], Some(10)),
+                object(Uint256::from_array([3; 32]), vec![3; 8], Some(9)),
+            ],
+        };
+
+        let unrequested = super::take_fetch_pack_reply(&pack, None, |_| false);
+        assert!(unrequested.store.is_empty());
+        assert!(!unrequested.got_fetch_pack);
+        assert!(unrequested.fee.fee().is_some());
+
+        let requests = PeerRequestState::default();
+        requests.add_object_requests_at(
+            &[(ObjectType::OtFetchPack as i32, have)],
+            std::time::Instant::now(),
+        );
+        let outcome = super::take_fetch_pack_reply(&pack, Some(&requests), |seq| seq == 9);
+        assert_eq!(outcome.store.len(), 2);
+        assert!(outcome.got_fetch_pack);
+        assert!(outcome.progress);
+        assert_eq!(outcome.pack_seq, 9);
+        assert!(outcome.fee.fee().is_none());
+    }
+
+    /// rippled 76e2ddd917: a malformed hash ends the request before any
+    /// lookup; a repeated hash is looked up once; lookups stop once the reply
+    /// reaches the soft byte budget.
+    #[test]
+    fn object_lookups_check_hashes_first_serve_repeats_once_and_stop_at_the_budget() {
+        let first = Uint256::from_array([1; 32]);
+        let mut malformed = vec![object(first, Vec::new(), None)];
+        malformed.push(overlay::message::wire::TmIndexedObject {
+            hash: Some(vec![1, 2, 3]),
+            ..Default::default()
+        });
+        let mut lookups = 0;
+        assert!(
+            super::serve_object_lookups(&malformed, |_, _| {
+                lookups += 1;
+                Some(Vec::new())
+            })
+            .is_none()
+        );
+        assert_eq!(lookups, 0);
+
+        let second = Uint256::from_array([2; 32]);
+        let repeated = vec![
+            object(first, Vec::new(), None),
+            object(second, Vec::new(), None),
+            object(first, Vec::new(), None),
+        ];
+        let mut looked_up = Vec::new();
+        let served = super::serve_object_lookups(&repeated, |hash, _| {
+            looked_up.push(*hash);
+            Some(vec![0; 10])
+        })
+        .expect("well formed");
+        assert_eq!(looked_up, vec![first, second]);
+        assert!(served.repeats);
+        assert_eq!(served.objects.len(), 2);
+
+        let many = (0..20u8)
+            .map(|n| object(Uint256::from_array([n; 32]), Vec::new(), None))
+            .collect::<Vec<_>>();
+        let served = super::serve_object_lookups(&many, |_, _| Some(vec![0; 1024 * 1024]))
+            .expect("well formed");
+        assert_eq!(served.objects.len(), 8);
+    }
+
+    /// rippled 677472aa7a: a relayed reply is passed back only when this node
+    /// relayed the request to its sender; the requester is charged by size.
+    #[test]
+    fn relayed_ledger_data_is_passed_back_only_when_relayed() {
+        use overlay::Peer;
+        let sender = test_peer(51);
+        let requester = test_peer(52);
+        let hash = Uint256::from_array([0x77; 32]);
+        let reply = overlay::TmLedgerData {
+            ledger_hash: hash.data().to_vec(),
+            ledger_seq: 5,
+            r#type: 2,
+            nodes: vec![overlay::message::wire::TmLedgerNode {
+                nodedata: vec![1; 2 * 1024 * 1024],
+                nodeid: Some(vec![0; 33]),
+                reference: None,
+            }],
+            request_cookie: Some(52),
+            error: None,
+        };
+        let find = |id: u32| -> Option<Arc<dyn overlay::Peer>> {
+            match id {
+                51 => Some(sender.clone()),
+                52 => Some(requester.clone()),
+                _ => None,
+            }
+        };
+
+        // Unrequested: dropped, and its sender charged at least useless data.
+        super::relay_ledger_data_reply(find, 51, 52, reply.clone());
+        assert!(requester.queued_messages().is_empty());
+        let charges = sender.charges();
+        assert_eq!(charges.len(), 1);
+        assert!(charges[0].0.cost() > resource::FEE_USELESS_DATA.cost());
+
+        let requests = sender.requests().expect("tracks requests");
+        assert!(requests.add_relayed_request(
+            (52, hash, 2),
+            &overlay::peer_requests::compute_relayed_request_fee(1)
+        ));
+        super::relay_ledger_data_reply(find, 51, 52, reply);
+        assert_eq!(requester.queued_messages().len(), 1);
+        let charged = requester.charges();
+        assert_eq!(charged.len(), 1);
+        assert_eq!(charged[0].1, "TMLedgerData: relayed reply");
+        assert_eq!(sender.charges().len(), 1);
+    }
+
+    /// rippled 677472aa7a: a relayed request pays 25 units plus one per 256
+    /// node IDs before it takes a job, and none once the peer's relayed
+    /// requests are over their allowance.
+    #[test]
+    fn relayed_get_ledger_pays_its_minimum_until_over_the_allowance() {
+        use overlay::Peer;
+        use overlay::peer_requests::MAX_RELAYED_BALANCE;
+
+        let peer = test_peer(41);
+        let message = overlay::TmGetLedger {
+            itype: 2,
+            node_i_ds: vec![Vec::new(); 600],
+            request_cookie: Some(9),
+            ..Default::default()
+        };
+        let fee = super::admit_relayed_get_ledger(peer.as_ref(), &message).expect("admitted");
+        assert_eq!(fee.cost(), 27);
+        let base = overlay::TmGetLedger {
+            itype: 0,
+            node_i_ds: vec![Vec::new(); 600],
+            request_cookie: Some(9),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::admit_relayed_get_ledger(peer.as_ref(), &base)
+                .expect("admitted")
+                .cost(),
+            25
+        );
+        let requests = peer.requests().expect("peer tracks requests");
+        requests.note_served_relayed_reply(
+            (MAX_RELAYED_BALANCE * resource::DECAY_WINDOW_SECONDS) as i32,
+        );
+        assert!(super::admit_relayed_get_ledger(peer.as_ref(), &message).is_none());
     }
 
     /// `[transaction_queue]` settings are `key = value` lines. They used to be
@@ -6651,12 +7428,12 @@ mod tests {
     }
 
     use super::{
-        APPLICATION_SWEEP_MALLOC_TRIM_TAG, BootstrapLedgerDataRouting, ENDPOINT_HANDOUT_LIMIT,
-        FetchPackAdmission, GenericGetObjectAdmission, LedgerDataIngressDisposition, MainRuntime,
-        StartUpType, amendments_from_config, build_endpoint_handout,
-        build_validator_list_collection_messages, candidate_ledger_data_charge,
-        classify_fetch_pack_request, classify_generic_get_object_request, configured_feature_ids,
-        configured_sweep_interval, fetch_pack_failure_charge, get_ledger_send_queue_is_admissible,
+        APPLICATION_SWEEP_MALLOC_TRIM_TAG, ENDPOINT_HANDOUT_LIMIT, FetchPackAdmission,
+        GenericGetObjectAdmission, LedgerDataIngressDisposition, MainRuntime, StartUpType,
+        amendments_from_config, build_endpoint_handout, build_validator_list_collection_messages,
+        candidate_data_is_admissible, classify_fetch_pack_request,
+        classify_generic_get_object_request, configured_feature_ids, configured_sweep_interval,
+        fetch_pack_failure_charge, get_ledger_send_queue_is_admissible,
         get_object_query_send_queue_is_admissible, ledger_data_nodes_are_admissible,
         ledger_data_sequence_is_admissible, load_bootstrap_ledger_from_file,
         manifest_rate_limit_policy, parse_basic_config_text, relay_accepted_manifest,
@@ -7353,26 +8130,16 @@ mod tests {
     }
 
     #[test]
-    fn candidate_ledger_data_outcomes_use_reference_resource_fees() {
-        let no_acquire =
-            candidate_ledger_data_charge(&ledger::InboundTransactionsDataStatus::NoAcquire)
-                .expect("unknown candidate set must be charged");
-        assert_eq!(no_acquire.0.cost(), resource::FEE_USELESS_DATA.cost());
-        assert_eq!(no_acquire.1, "ledger_data");
-
-        let missing_id =
-            candidate_ledger_data_charge(&ledger::InboundTransactionsDataStatus::MissingNodeId)
-                .expect("missing candidate node id must be charged");
-        assert_eq!(missing_id.0.cost(), resource::FEE_MALFORMED_REQUEST.cost());
-
-        let invalid_id =
-            candidate_ledger_data_charge(&ledger::InboundTransactionsDataStatus::InvalidNodeId)
-                .expect("invalid candidate node id must be charged");
-        assert_eq!(invalid_id.0.cost(), resource::FEE_INVALID_DATA.cost());
-
-        let useful =
-            ledger::InboundTransactionsDataStatus::Applied(shamap::sync::SHAMapAddNode::useful());
-        assert!(candidate_ledger_data_charge(&useful).is_none());
+    fn candidate_data_takes_a_job_only_while_acquiring_and_within_the_peer_limit() {
+        // rippled e6137b4f8d: data for a set not being acquired never takes a
+        // job; unrequested data stops at kMaxTxSetDataJobsPerPeer; a reply to
+        // a request made of the peer always takes one.
+        let limit = overlay::peer_requests::MAX_TX_SET_DATA_JOBS_PER_PEER;
+        assert_eq!(limit, 4);
+        assert!(!candidate_data_is_admissible(false, true, 0));
+        assert!(candidate_data_is_admissible(true, false, limit - 1));
+        assert!(!candidate_data_is_admissible(true, false, limit));
+        assert!(candidate_data_is_admissible(true, true, limit + 10));
     }
 
     #[test]
@@ -7532,10 +8299,7 @@ mod tests {
             route_bootstrap_ledger_data(&admitted, admitted_hash, 7, &base_reply(admitted_hash));
         assert_eq!(
             first_routing,
-            BootstrapLedgerDataRouting {
-                disposition: LedgerDataIngressDisposition::Delivered,
-                charge_unsolicited: false,
-            },
+            LedgerDataIngressDisposition::Delivered,
             "LedgerDataAdmission::Admitted consumes exactly one lease into actor routing"
         );
         let admitted_lifecycle = admitted.lifecycle_snapshot();
@@ -7564,11 +8328,8 @@ mod tests {
         }
         assert_eq!(
             route_bootstrap_ledger_data(&deferred, deferred_hash, 8, &base_reply(deferred_hash)),
-            BootstrapLedgerDataRouting {
-                disposition: LedgerDataIngressDisposition::Deferred,
-                charge_unsolicited: false,
-            },
-            "LedgerDataAdmission::Deferred retains the frame in transport and does not charge or route it"
+            LedgerDataIngressDisposition::Deferred,
+            "LedgerDataAdmission::Deferred retains the frame in transport and does not route it"
         );
         let deferred_lifecycle = deferred.lifecycle_snapshot();
         assert_eq!(deferred_lifecycle.route_attempts, 0);
@@ -7580,11 +8341,8 @@ mod tests {
         let unmatched_hash = Uint256::from_array([0xC3; 32]);
         assert_eq!(
             route_bootstrap_ledger_data(&unmatched, unmatched_hash, 9, &base_reply(unmatched_hash)),
-            BootstrapLedgerDataRouting {
-                disposition: LedgerDataIngressDisposition::Delivered,
-                charge_unsolicited: true,
-            },
-            "LedgerDataAdmission::Unmatched is terminally delivered as unsolicited Base data"
+            LedgerDataIngressDisposition::Delivered,
+            "LedgerDataAdmission::Unmatched is discarded uncharged (rippled e91e17413d)"
         );
         assert_eq!(unmatched.lifecycle_snapshot().route_attempts, 0);
         unmatched.stop();
@@ -7599,10 +8357,7 @@ mod tests {
         terminal.on_failed(terminal_hash);
         assert_eq!(
             route_bootstrap_ledger_data(&terminal, terminal_hash, 10, &base_reply(terminal_hash)),
-            BootstrapLedgerDataRouting {
-                disposition: LedgerDataIngressDisposition::Delivered,
-                charge_unsolicited: true,
-            },
+            LedgerDataIngressDisposition::Delivered,
             "LedgerDataAdmission::Terminal does not defer or enqueue a failed acquisition reply"
         );
         let terminal_lifecycle = terminal.lifecycle_snapshot();

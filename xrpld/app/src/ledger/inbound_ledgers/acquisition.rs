@@ -13,10 +13,10 @@ use ledger::uses_aggressive_by_hash_timeout;
 use ledger::{
     FetchPackCache, FetchPackContainer, FetchPackStore, InboundLedgerDataType,
     InboundLedgerJournal, InboundLedgerLocal, InboundLedgerObjectType, InboundLedgerPacket,
-    InboundLedgerPacketError, InboundLedgerPeerScore, InboundLedgerReason,
-    InboundLedgerRequestTrigger, InboundLedgerStore, InboundLedgerTimerResult, Ledger, TreeAdvance,
-    TreeKind, TreePlan, TreePlanId, make_get_ledger_with_node_ids,
-    make_inbound_needed_by_hash_request, select_inbound_ledger_reply_peers,
+    InboundLedgerPeerScore, InboundLedgerReason, InboundLedgerRequestTrigger, InboundLedgerStore,
+    InboundLedgerTimerResult, Ledger, TreeAdvance, TreeKind, TreePlan, TreePlanId,
+    make_get_ledger_with_node_ids, make_inbound_needed_by_hash_request,
+    select_inbound_ledger_reply_peers,
 };
 use nodestore::database::{PersistenceIdentity, PersistenceOutcome, PersistenceWork};
 use overlay::{Peer, PeerSet as _};
@@ -3515,15 +3515,13 @@ fn process_one_data_job(state: &Arc<AcquisitionState>) {
             .stats
             .malformed_packets
             .fetch_add(1, Ordering::Relaxed);
-        charge_malformed_packet(state, peer_id, packet_type, error);
+        // rippled 3.5.0 e6137b4f8d: ledger data is not charged, since an
+        // older relay forwards its requester's data unchecked.
+        tracing::debug!(target: "inbound_ledger", peer_id, ?packet_type, ?error,
+            "malformed ledger data");
     }
     if invalid {
-        charge_invalid_data_packet(
-            state,
-            peer_id,
-            packet_type,
-            InboundLedgerPacketError::InvalidData,
-        );
+        tracing::debug!(target: "inbound_ledger", peer_id, ?packet_type, "invalid ledger data");
     }
 
     if terminal {
@@ -4220,50 +4218,6 @@ fn process_tree_plan_turn(state: &Arc<AcquisitionState>, budget: &TurnBudget) {
     }
 }
 
-fn charge_malformed_packet(
-    state: &AcquisitionState,
-    peer_id: u64,
-    packet_type: ledger::InboundLedgerDataType,
-    error: InboundLedgerPacketError,
-) {
-    let Some(peer) = state.peer_set.find_peer(peer_id as u32) else {
-        return;
-    };
-    let context = match (packet_type, error) {
-        (ledger::InboundLedgerDataType::Base, InboundLedgerPacketError::EmptyNodes) => {
-            "ledger_data empty header"
-        }
-        (_, InboundLedgerPacketError::EmptyNodes) => "ledger_data no nodes",
-        (_, InboundLedgerPacketError::EmptyNodeData) => "ledger_data empty node",
-        (_, InboundLedgerPacketError::InvalidHeader) => "ledger_data invalid header",
-        (_, InboundLedgerPacketError::MissingNodeId) => "ledger_data missing node id",
-        (_, InboundLedgerPacketError::InvalidNodeId) => "ledger_data invalid node id",
-        (_, InboundLedgerPacketError::InvalidNodeData) => "ledger_data malformed node data",
-        (_, InboundLedgerPacketError::InvalidData) => "ledger_data invalid data",
-    };
-    peer.charge(
-        (*resource::FEE_MALFORMED_REQUEST).clone(),
-        context.to_owned(),
-    );
-}
-
-fn charge_invalid_data_packet(
-    state: &AcquisitionState,
-    peer_id: u64,
-    packet_type: ledger::InboundLedgerDataType,
-    error: InboundLedgerPacketError,
-) {
-    let Some(peer) = state.peer_set.find_peer(peer_id as u32) else {
-        return;
-    };
-    let context = match (packet_type, error) {
-        (ledger::InboundLedgerDataType::Base, _) => "ledger_data invalid root",
-        (_, InboundLedgerPacketError::InvalidData) => "ledger_data invalid node",
-        (_, _) => "ledger_data invalid data",
-    };
-    peer.charge((*resource::FEE_INVALID_DATA).clone(), context.to_owned());
-}
-
 fn process_timeout_job(state: &Arc<AcquisitionState>) {
     if state.is_done() {
         return;
@@ -4631,29 +4585,6 @@ fn finalize_durable_acquisition(state: &Arc<AcquisitionState>) {
         "LEDGER ACQUIRED"
     );
 }
-/// Stash state nodes from an unroutable response in the fetch pack, matching
-/// `InboundLedgersImp::gotStaleData`.
-pub fn stash_stale_packet<FP>(packet: &InboundLedgerPacket, stale_data_store: &mut FP) -> bool
-where
-    FP: FetchPackStore,
-{
-    for node in &packet.nodes {
-        if node.node_id.is_none() {
-            return false;
-        }
-        let Ok(Some(decoded)) =
-            shamap::nodes::tree_node::SHAMapTreeNode::make_from_wire(&node.node_data)
-        else {
-            return false;
-        };
-        let Ok(prefixed) = decoded.serialize_with_prefix() else {
-            return false;
-        };
-        stale_data_store.add_fetch_pack(*decoded.get_hash().as_uint256(), prefixed);
-    }
-    true
-}
-
 #[cfg(test)]
 mod actor_mailbox_tests {
     use super::*;
