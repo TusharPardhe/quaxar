@@ -109,17 +109,27 @@ impl InboundTransactions {
         self.sets.get_mut(&hash)?.acquire.as_mut()
     }
 
+    /// Whether the set named `hash` is being acquired, so data for it is
+    /// worth a job (rippled e6137b4f8d `isAcquiring`). A failed acquisition
+    /// stays registered, as `get_set` can revive it.
+    pub fn is_acquiring(&self, hash: Uint256) -> bool {
+        self.acquire(hash).is_some()
+    }
+
+    /// Takes nodes a peer sent for the set named `hash`. `requested` says
+    /// whether they answer a request made of that peer.
     pub fn got_data(
         &mut self,
         hash: Uint256,
         peer: Option<Arc<dyn Peer>>,
         packet: &TmLedgerData,
+        requested: bool,
     ) -> InboundTransactionsDataStatus {
         let Some(acquire) = self.acquire_mut(hash) else {
             return InboundTransactionsDataStatus::NoAcquire;
         };
 
-        match acquire.take_ledger_data(packet, peer) {
+        match acquire.take_ledger_data(packet, peer, requested) {
             crate::TransactionAcquireDataResult::MissingNodeId => {
                 InboundTransactionsDataStatus::MissingNodeId
             }
@@ -293,9 +303,10 @@ impl InboundTransactions {
                         inbound.set = Some(Arc::clone(&set));
                         completed.push((hash, set));
                     }
-                } else if acquire.is_failed() {
-                    inbound.acquire = None;
                 }
+                // A failed acquisition stays registered until consensus drops
+                // it or it falls more than `SET_KEEP_ROUNDS` behind, so a
+                // later `get_set` revives it (rippled 485a5d689f).
             }
         }
         for (hash, set) in completed {

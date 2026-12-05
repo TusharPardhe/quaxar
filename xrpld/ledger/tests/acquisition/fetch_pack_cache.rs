@@ -57,3 +57,46 @@ fn ledger_master_sweep_calls_history_and_fetch_pack() {
     sweep_ledger_master_like(&history, &fetch_pack);
     assert_eq!(fetch_pack.get_cache_size(), 0);
 }
+
+// rippled 3.5.0 5fdfbc988e: a node over kFetchPackMaxNodeBytes is not cached,
+// the cache holds at most kFetchPackCacheBytes, and a node's bytes leave the
+// count when the cache drops it.
+#[test]
+fn fetch_pack_cache_bounds_node_and_total_bytes() {
+    use ledger::fetch_pack::{FETCH_PACK_CACHE_BYTES, FETCH_PACK_MAX_NODE_BYTES};
+
+    let cache = FetchPackCache::new(1024, Duration::seconds(60), ManualClock::new(0));
+    let too_large = vec![1u8; FETCH_PACK_MAX_NODE_BYTES + 1];
+    cache.add_fetch_pack(sha512_half(&too_large), too_large);
+    assert_eq!(cache.get_cache_size(), 0);
+    assert_eq!(cache.get_cache_bytes(), 0);
+
+    let mut hashes = Vec::new();
+    for n in 0..(FETCH_PACK_CACHE_BYTES / FETCH_PACK_MAX_NODE_BYTES) {
+        let mut node = vec![0u8; FETCH_PACK_MAX_NODE_BYTES];
+        node[0] = n as u8;
+        let hash = sha512_half(&node);
+        cache.add_fetch_pack(hash, node);
+        hashes.push(hash);
+    }
+    assert_eq!(cache.get_cache_bytes(), FETCH_PACK_CACHE_BYTES);
+
+    // Full: one more byte is not cached.
+    let extra = vec![9u8; 1];
+    cache.add_fetch_pack(sha512_half(&extra), extra.clone());
+    assert_eq!(cache.get_fetch_pack(sha512_half(&extra)), None);
+
+    // A copy of a cached node is not counted again.
+    let mut copy = vec![0u8; FETCH_PACK_MAX_NODE_BYTES];
+    copy[0] = 0;
+    cache.add_fetch_pack(hashes[0], copy);
+    assert_eq!(cache.get_cache_bytes(), FETCH_PACK_CACHE_BYTES);
+
+    assert!(cache.get_fetch_pack(hashes[0]).is_some());
+    assert_eq!(
+        cache.get_cache_bytes(),
+        FETCH_PACK_CACHE_BYTES - FETCH_PACK_MAX_NODE_BYTES
+    );
+    cache.add_fetch_pack(sha512_half(&extra), extra.clone());
+    assert_eq!(cache.get_fetch_pack(sha512_half(&extra)), Some(extra));
+}

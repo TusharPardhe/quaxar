@@ -63,11 +63,142 @@ fn transaction_acquire_ignores_bad_root_node() {
     let peer_set: Arc<dyn PeerSet> = Arc::new(SimplePeerSet::new(Vec::new()));
     let mut acquire = TransactionAcquire::new(hash, peer_set);
 
-    let result = acquire.take_nodes(&[(SHAMapNodeId::default(), vec![0xDE, 0xAD])], None);
+    let result = acquire.take_nodes(&[(SHAMapNodeId::default(), vec![0xDE, 0xAD])], None, true);
 
-    assert_eq!(result, SHAMapAddNode::useful());
+    // rippled 3.5.0 e6137b4f8d: a bad root makes the reply invalid.
+    assert_eq!(result, SHAMapAddNode::invalid());
     assert!(!acquire.has_root());
     assert!(!acquire.is_failed());
+}
+
+fn tx_set_root() -> (Uint256, Vec<u8>) {
+    use shamap::{item::SHAMapItem, mutation::MutableTree, tree_node::SHAMapNodeType};
+    let mut tree = MutableTree::new(1);
+    for n in 0..3u8 {
+        tree.add_item(
+            SHAMapNodeType::TransactionNm,
+            SHAMapItem::new(Uint256::from_array([n; 32]), vec![n; 24]),
+        )
+        .expect("tx leaf should insert");
+    }
+    tree.unshare();
+    let root = tree.root();
+    (
+        *root.get_hash().as_uint256(),
+        root.serialize_for_wire().expect("root wire form"),
+    )
+}
+
+fn root_requests(peer: &PeerImp) -> usize {
+    peer.queued_messages()
+        .iter()
+        .filter(|message| matches!(&message.protocol().payload, ProtocolPayload::GetLedger(m) if m.itype == 3))
+        .count()
+}
+
+// rippled 3.5.0 ee216bc48a: the first peers asked are those that announced
+// the set; a tick without progress also asks peers that did not.
+#[test]
+fn transaction_acquire_asks_unannounced_peers_after_a_tick_without_progress() {
+    let hash = Uint256::from_array([0xA1; 32]);
+    let announcer = test_peer(1);
+    announcer.record_tx_set(hash);
+    let silent = test_peer(2);
+    let peers: Vec<Arc<dyn Peer>> = vec![announcer.clone(), silent.clone()];
+    let peer_set: Arc<dyn PeerSet> = Arc::new(SimplePeerSet::new(peers));
+    let mut acquire = TransactionAcquire::new(hash, peer_set);
+
+    acquire.init(2);
+    assert_eq!(root_requests(&announcer), 1);
+    assert_eq!(root_requests(&silent), 0);
+
+    acquire.invoke_on_timer();
+    assert_eq!(root_requests(&silent), 1);
+}
+
+// rippled 552bf4e0c0: a tick with no peer in the set asks as many as init did.
+#[test]
+fn transaction_acquire_tick_with_no_peers_asks_the_start_count() {
+    let hash = Uint256::from_array([0xA2; 32]);
+    let peers: Vec<Arc<dyn Peer>> = (1..=3).map(|id| test_peer(id) as Arc<dyn Peer>).collect();
+    let peer_set: Arc<dyn PeerSet> = Arc::new(SimplePeerSet::new(peers));
+    let mut acquire = TransactionAcquire::new(hash, Arc::clone(&peer_set));
+    // No peer announced the set, so init adds none.
+    acquire.init(2);
+    assert_eq!(peer_set.peer_count(), 0);
+    acquire.invoke_on_timer();
+    assert_eq!(peer_set.peer_count(), 2);
+}
+
+// rippled 552bf4e0c0: a root request goes to the peer just added, not again
+// to every peer already in the set.
+#[test]
+fn transaction_acquire_sends_each_added_peer_one_root_request() {
+    let hash = Uint256::from_array([0xA3; 32]);
+    let first = test_peer(1);
+    let second = test_peer(2);
+    first.record_tx_set(hash);
+    second.record_tx_set(hash);
+    let peers: Vec<Arc<dyn Peer>> = vec![first.clone(), second.clone()];
+    let mut acquire = TransactionAcquire::new(hash, Arc::new(SimplePeerSet::new(peers)));
+    acquire.init(2);
+    assert_eq!(root_requests(&first), 1);
+    assert_eq!(root_requests(&second), 1);
+}
+
+// rippled 552bf4e0c0, e6137b4f8d: nodes already held are not progress, so a
+// reply repeating the root is a duplicate and the timer counts a timeout.
+#[test]
+fn transaction_acquire_duplicate_root_is_not_progress() {
+    let (hash, root) = tx_set_root();
+    let peer_set: Arc<dyn PeerSet> = Arc::new(SimplePeerSet::new(Vec::new()));
+    let mut acquire = TransactionAcquire::new(hash, peer_set);
+
+    let first = acquire.take_nodes(&[(SHAMapNodeId::default(), root.clone())], None, true);
+    assert_eq!(first, SHAMapAddNode::useful());
+    acquire.invoke_on_timer();
+    assert_eq!(acquire.timeouts(), 0);
+
+    let again = acquire.take_nodes(&[(SHAMapNodeId::default(), root)], None, true);
+    assert_eq!(again, SHAMapAddNode::duplicate());
+    acquire.invoke_on_timer();
+    assert_eq!(acquire.timeouts(), 1);
+}
+
+// rippled 485a5d689f: data for a set that is complete or has failed is not
+// parsed.
+#[test]
+fn transaction_acquire_does_not_parse_data_for_a_failed_set() {
+    use overlay::message::wire::TmLedgerNode;
+    let hash = Uint256::from_array([0xA4; 32]);
+    let mut acquire = TransactionAcquire::new(hash, Arc::new(SimplePeerSet::new(Vec::new())));
+    let packet = overlay::TmLedgerData {
+        ledger_hash: hash.data().to_vec(),
+        ledger_seq: 0,
+        r#type: 3,
+        nodes: vec![TmLedgerNode {
+            nodedata: vec![1, 2, 3],
+            nodeid: None,
+            reference: None,
+        }],
+        request_cookie: None,
+        error: None,
+    };
+    assert_eq!(
+        acquire.take_ledger_data(&packet, None, false),
+        ledger::TransactionAcquireDataResult::MissingNodeId
+    );
+    for _ in 0..=ledger::TX_ACQUIRE_MAX_TIMEOUTS + 1 {
+        acquire.invoke_on_timer();
+    }
+    assert!(acquire.is_failed());
+    assert!(!acquire.wants_nodes());
+    assert_eq!(
+        acquire.take_ledger_data(&packet, None, false),
+        ledger::TransactionAcquireDataResult::Applied(SHAMapAddNode::default())
+    );
+    acquire.still_need();
+    assert!(acquire.wants_nodes());
 }
 
 #[test]
