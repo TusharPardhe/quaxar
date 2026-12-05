@@ -6738,3 +6738,112 @@ fn cached_open_base(ledger: &Arc<Ledger>) -> Arc<ledger::CachedLedger> {
         )),
     )
 }
+
+/// rippled dd67307e55: when the applied transaction's metadata is longer
+/// than a transaction entry can hold, nothing is written and the transaction
+/// is re-applied as a tecOVERSIZE fee claim (fee charged and destroyed,
+/// sequence consumed, every other change discarded).
+#[test]
+fn oversized_metadata_resets_to_tec_oversize_fee_claim() {
+    let source = AccountID::from_array([0xD7; 20]);
+    let ledger = Arc::new(ledger_view(10, source, 1, &[]));
+    let rules = ledger.rules().clone();
+    let account_set = STTx::new(TxType::ACCOUNT_SET, |tx| {
+        tx.set_account_id(get_field_by_symbol("sfAccount"), source);
+        tx.set_field_amount(
+            get_field_by_symbol("sfFee"),
+            STAmount::new_native(12, false),
+        );
+        tx.set_field_u32(get_field_by_symbol("sfSequence"), 1);
+    });
+    let uri = get_field_by_symbol("sfURI");
+    let did_key = |index: u64| Uint256::from_u64(0xD1D0_0000 + index);
+
+    let run = |extra_entries: u64| {
+        let mut parent = ledger::ApplyViewImpl::new(Arc::clone(&ledger), ApplyFlags::NONE);
+        let mut view = FlowSandbox::new(&mut parent);
+        let mut outcome =
+            apply_submit_transactor_shell_with_flags_batch_outcome_and_preclaim_and_network_id(
+                &mut view,
+                &account_set,
+                TxType::ACCOUNT_SET,
+                ApplyFlags::NONE,
+                Ter::TES_SUCCESS,
+                0,
+            );
+        assert_eq!(outcome.result, Ter::TES_SUCCESS);
+        assert!(outcome.applied);
+        // Stand in for a doApply whose effects produce about 1 KB of
+        // metadata per entry.
+        for index in 0..extra_entries {
+            let mut did = STLedgerEntry::from_type_and_key(LedgerEntryType::DID, did_key(index));
+            did.set_field_vl(uri, &[0x5A; 1000]);
+            view.insert(Arc::new(did)).expect("insert DID");
+        }
+        let committed = super::commit_closed_transaction_metadata(
+            view,
+            &mut outcome,
+            &account_set,
+            TxType::ACCOUNT_SET,
+            ApplyFlags::NONE,
+            0,
+            ledger.header().seq,
+            0,
+            &rules,
+        )
+        .expect("commit");
+        let account = parent
+            .read(account_keylet(raw_account_id(source)))
+            .expect("read")
+            .expect("account");
+        let did_present = parent
+            .read(protocol::Keylet::new(LedgerEntryType::DID, did_key(0)))
+            .expect("read")
+            .is_some();
+        (
+            outcome,
+            committed,
+            account.get_field_u32(get_field_by_symbol("sfSequence")),
+            account
+                .get_field_amount(get_field_by_symbol("sfBalance"))
+                .xrp()
+                .drops(),
+            did_present,
+            parent.into_table().drops_destroyed().drops(),
+        )
+    };
+
+    // Under the limit the transaction's own result and changes stand.
+    let (outcome, committed, sequence, balance, did_present, _) = run(10);
+    assert_eq!(outcome.result, Ter::TES_SUCCESS);
+    assert!(outcome.applied);
+    assert!(committed.is_some());
+    assert_eq!(sequence, 2);
+    assert_eq!(balance, 1_000_000_000 - 12);
+    assert!(did_present);
+
+    // Over the limit only the fee claim remains.
+    let (outcome, committed, sequence, balance, did_present, destroyed) = run(1000);
+    assert_eq!(outcome.result, Ter::TEC_OVERSIZE);
+    assert!(outcome.applied);
+    let committed = committed.expect("the fee claim is recorded");
+    assert!(
+        committed.serialized.data().len()
+            <= protocol::Serializer::MAX_VALUE_OF_LENGTH_FOR_3_BYTE_HEADER
+    );
+    let reparsed = protocol::TxMeta::from_raw(
+        account_set.get_transaction_id(),
+        ledger.header().seq,
+        committed.serialized.data(),
+    );
+    assert_eq!(reparsed.get_result_ter(), Ter::TEC_OVERSIZE);
+    assert_eq!(
+        reparsed.get_nodes().len(),
+        1,
+        "only the fee payer is modified"
+    );
+    assert_eq!(sequence, 2, "the fee claim consumes the sequence");
+    assert_eq!(balance, 1_000_000_000 - 12, "the fee claim charges the fee");
+    assert_eq!(destroyed, 12, "the fee is destroyed once");
+    assert!(!did_present, "doApply's changes are discarded");
+}
