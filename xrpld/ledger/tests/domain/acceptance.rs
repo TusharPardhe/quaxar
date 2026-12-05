@@ -418,3 +418,43 @@ fn ledger_set_validated_flips_only_the_validated_flag() {
     );
     assert_eq!(ledger.header().close_flags, original.close_flags);
 }
+
+// rippled 3.5.0 0baab3b60c: a ledger whose fee entry setup cannot read is
+// refused by set_immutable rather than crashing the node.
+#[test]
+fn ledger_set_immutable_returns_false_when_setup_cannot_read_an_entry() {
+    let mut wrong_type = STLedgerEntry::from_type_and_key(LedgerEntryType::Amendments, fees_key());
+    wrong_type.set_field_h256(get_field_by_symbol("sfPreviousTxnID"), sample_uint256(0xAD));
+    wrong_type.set_field_u32(get_field_by_symbol("sfPreviousTxnLgrSeq"), 905);
+    wrong_type.set_field_v256(
+        get_field_by_symbol("sfAmendments"),
+        STVector256::from_values(get_field_by_symbol("sfAmendments"), Vec::new()),
+    );
+    let state_map = build_state_map_with_items(
+        &[(fees_key(), wrong_type.get_serializer().data().to_vec())],
+        false,
+        803,
+    );
+    let tx_root = SHAMapTreeNode::new_leaf(
+        SHAMapNodeType::TransactionNm,
+        SHAMapItem::new(sample_uint256(0x89), vec![0x45; 20]),
+        0,
+    );
+    let mut ledger = Ledger::from_maps(
+        LedgerHeader {
+            seq: 803,
+            parent_hash: sample_hash(0x8A),
+            ..LedgerHeader::default()
+        },
+        state_map,
+        SyncTree::from_root_with_type(
+            tx_root,
+            SHAMapType::Transaction,
+            false,
+            803,
+            SyncState::Modifying,
+        ),
+    );
+    assert!(ledger.setup_from_state_map().is_err());
+    assert!(!ledger.set_immutable(true));
+}
