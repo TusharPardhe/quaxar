@@ -111,6 +111,27 @@ advance together.
 }
 ```
 
+### Paging `account_currencies` and `noripple_check`
+
+Both methods page the account's owner directory with `limit` and `marker`, as
+`account_lines` does (rippled 3.5.0). Follow `marker` until a response has
+none, passing it back unchanged. To page consistently, request a validated
+ledger and pass its `ledger_index` or `ledger_hash` with each `marker`.
+
+- `account_currencies`: `limit` counts owner directory entries, not
+  currencies. The default and maximum are 10,000 (no maximum for admin). A
+  page can hold zero to `limit` currencies, and a currency can repeat across
+  pages, so merge the pages.
+- `noripple_check`: `limit` (default 300, at most 400) counts problems. One
+  request inspects at most 10,000 owner directory entries. The account-level
+  default ripple problem is reported on the first page only. With
+  `transactions`, each page numbers its suggested transactions from the
+  account's current `Sequence`.
+
+A `marker` that does not parse, or whose page does not hold its entry,
+returns `invalidParams`. A walk of at most 400 entries is charged as a medium
+request, a longer one as heavy.
+
 ### Snapshot export
 
 `export_snapshot` (admin) starts a background export:
