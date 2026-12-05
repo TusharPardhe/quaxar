@@ -400,3 +400,27 @@ fn fail_hard_must_be_a_boolean() {
     let ctx = context(&app, &params, &SignSource, RpcRole::Admin);
     assert!(do_sign(&ctx).is_ok());
 }
+
+/// rippled 3.5.0 (e591f13864): with `build_path`, an Amount or SendMax whose
+/// asset path finding could not search is an invalid field, as in
+/// `path_find`. `badCurrency()` ("XRP" as an issued currency code) is one.
+#[test]
+fn build_path_rejects_invalid_assets() {
+    let app = standalone_app();
+    let bad_currency = json!({
+        "currency": "0000000000000000000000005852500000000000",
+        "issuer": DESTINATION,
+        "value": "1",
+    });
+    let tx = payment(&[("Amount", bad_currency.clone())]);
+    assert_eq!(
+        sign(&app, &request(tx, &[("build_path", json!(true))])).unwrap_err(),
+        RpcStatus::invalid_field_error("tx_json.Amount")
+    );
+    let usd = json!({"currency": "USD", "issuer": DESTINATION, "value": "1"});
+    let tx = payment(&[("Amount", usd), ("SendMax", bad_currency)]);
+    assert_eq!(
+        sign(&app, &request(tx, &[("build_path", json!(true))])).unwrap_err(),
+        RpcStatus::invalid_field_error("tx_json.SendMax")
+    );
+}

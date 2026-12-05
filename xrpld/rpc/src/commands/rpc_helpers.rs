@@ -320,6 +320,18 @@ fn check_fee<Runtime: RpcRuntime, Source>(
     Ok(())
 }
 
+/// rippled `validAsset`: an Issue must be consistent (XRP has no issuer, an
+/// IOU has one) and not `badCurrency()`; an MPT's issuer must not be the XRP
+/// account.
+fn valid_asset(asset: protocol::Asset) -> bool {
+    match asset {
+        protocol::Asset::Issue(issue) => {
+            protocol::is_consistent(issue) && issue.currency != protocol::bad_currency()
+        }
+        protocol::Asset::MPTIssue(issue) => issue.issuer() != protocol::xrp_account(),
+    }
+}
+
 /// rippled `checkPayment`, except the `build_path` search itself: the
 /// request checks and errors match, but no paths are added (path finding is
 /// not wired into signing yet).
@@ -395,8 +407,14 @@ fn check_payment<Runtime: RpcRuntime, Source>(
         }
     }
     if build_path && !tx_json.contains_key(jss::Paths) {
+        // rippled 3.5.0 (e591f13864): the assets path finding would search
+        // must be valid, as for path_find.
+        if !valid_asset(amount.asset()) {
+            return Err(Status::invalid_field_error("tx_json.Amount"));
+        }
         let send_max_native = match tx_json.get(jss::SendMax) {
             Some(send_max) => parse_amount(send_max)
+                .filter(|send_max| valid_asset(send_max.asset()))
                 .ok_or_else(|| Status::invalid_field_error("tx_json.SendMax"))?
                 .native(),
             None => amount.native(),
