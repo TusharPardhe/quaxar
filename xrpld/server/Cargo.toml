@@ -24,6 +24,7 @@ http-body = "1.0.1"
 hyper = { version = "1.9.0", features = ["full"] }
 hyper-util = { version = "0.1.20", features = ["full"] }
 ipnet = "2"
+ledger = { path = "../ledger" }
 protocol = { path = "../../xrpl/protocol" }
 rpc = { path = "../rpc" }
 rustls = { version = "0.23", features = ["ring"] }
@@ -46,7 +47,6 @@ webpki-roots = "1"
 libc = "0.2"
 
 [dev-dependencies]
-ledger = { path = "../ledger" }
 # Already in Cargo.lock via protocol; used by examples/render_cost.rs.
 bs58 = "0.5"
 sha2 = "0.10"

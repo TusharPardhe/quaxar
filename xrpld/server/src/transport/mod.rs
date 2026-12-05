@@ -4,6 +4,7 @@ pub mod info_sub;
 pub mod json;
 pub mod router;
 pub mod session;
+pub mod subscribe;
 pub mod subscriptions;
 #[allow(clippy::module_inception)]
 pub mod transport;

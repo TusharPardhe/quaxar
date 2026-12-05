@@ -1257,12 +1257,19 @@ fn build_composed_runtime_from_path(
     let config = load_basic_config_file(&options.config_path)?;
     // `[public_url]` errors (bad name, ws:// relay, unknown key) stop startup.
     let public_url = server::tunnel::PublicUrlConfig::from_basic_config(&config)?;
+    // rippled Config: a bad `[max_subscriptions_per_connection]` stops startup.
+    let max_subscriptions =
+        server::subscriptions::max_subscriptions_per_connection_from_config(&config)?;
     let bootstrap = build_bootstrap_root(&config, &options)?;
     let mut report = bootstrap.report;
     let mut root = bootstrap.root;
 
     if let Ok(server_build) = ServerRuntime::from_application_root_with_report(&root) {
         server_build.runtime.configure_public_url(public_url);
+        server_build
+            .runtime
+            .subscriptions()
+            .set_max_subscriptions_per_connection(max_subscriptions);
         if let Some(overlay_runtime) = root.overlay_runtime() {
             let subscriptions = server_build.runtime.subscriptions();
             let subs_clone = subscriptions.clone();

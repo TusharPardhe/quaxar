@@ -53,6 +53,17 @@ pub enum RpcLoadType {
     MediumBurden,
     HeavyBurden,
     Exception,
+    /// A charge of this cost, labelled "reference RPC" (rippled
+    /// `kFeeReferenceRpc * units`, for example `subscriptionListCharge`).
+    Cost(i32),
+}
+
+impl RpcLoadType {
+    /// The cost of this load type (rippled `Charge::cost`), for
+    /// `std::max(context.loadType, charge)`.
+    pub fn cost(self) -> i32 {
+        self.charge().cost()
+    }
 }
 
 /// Port of the tail of rippled `getOrAcquireLedger`: ask the shared

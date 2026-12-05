@@ -38,6 +38,7 @@ impl RpcLoadType {
             Self::MediumBurden => resource::FEE_MEDIUM_BURDEN_RPC.clone(),
             Self::HeavyBurden => resource::FEE_HEAVY_BURDEN_RPC.clone(),
             Self::Exception => resource::FEE_EXCEPTION_RPC.clone(),
+            Self::Cost(cost) => resource::Charge::new(cost, "reference RPC"),
         }
     }
 }
