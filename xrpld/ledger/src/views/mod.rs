@@ -4,6 +4,7 @@ pub mod bridge;
 pub mod cached_sles;
 pub mod cached_view;
 pub mod directory;
+pub(crate) mod erased_runs;
 pub mod flow_sandbox;
 pub mod holder;
 pub mod open_view;

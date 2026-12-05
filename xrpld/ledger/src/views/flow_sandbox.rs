@@ -76,6 +76,9 @@ pub struct FlowSandbox<'a, V: ApplyView + ?Sized> {
     deferred_credits: super::payment_sandbox::DeferredCredits,
     deferred_credit_events: Vec<DeferredCreditEvent>,
     deferred_owner_count_events: Vec<(AccountID, crate::OwnerCounts, crate::OwnerCounts)>,
+    /// rippled 7b22c26670 `erasedRuns_`: this sandbox plays the per-transaction
+    /// ApplyStateTable.
+    erased_runs: super::erased_runs::ErasedRuns,
 }
 
 impl<'a, V: ApplyView + ?Sized> FlowSandbox<'a, V> {
@@ -88,6 +91,7 @@ impl<'a, V: ApplyView + ?Sized> FlowSandbox<'a, V> {
             deferred_credits: super::payment_sandbox::DeferredCredits::default(),
             deferred_credit_events: Vec::new(),
             deferred_owner_count_events: Vec::new(),
+            erased_runs: Default::default(),
         }
     }
 
@@ -103,6 +107,7 @@ impl<'a, V: ApplyView + ?Sized> FlowSandbox<'a, V> {
             deferred_credits: super::payment_sandbox::DeferredCredits::default(),
             deferred_credit_events: Vec::new(),
             deferred_owner_count_events: Vec::new(),
+            erased_runs: Default::default(),
         }
     }
 
@@ -788,17 +793,18 @@ impl<'a, V: ApplyView + ?Sized> ReadView for FlowSandbox<'a, V> {
     }
 
     fn succ(&self, key: Uint256, last: Option<Uint256>) -> Result<Option<Uint256>, ViewError> {
-        let mut next = Some(key);
-        loop {
-            next = self.parent.succ(next.unwrap(), last)?;
-            let Some(n) = next else { break };
-            if let Some(entry) = self.items.get(&n)
-                && entry.action == Action::Erase
-            {
-                continue;
-            }
-            break;
-        }
+        // Skip parent keys erased here, using memoized runs of them (rippled
+        // 7b22c26670).
+        let mut next = self.erased_runs.skip_erased_base(
+            key,
+            last,
+            |current, last| self.parent.succ(current, last),
+            |candidate| {
+                self.items
+                    .get(candidate)
+                    .is_some_and(|entry| entry.action == Action::Erase)
+            },
+        )?;
         for (item_key, entry) in self
             .items
             .range((std::ops::Bound::Excluded(key), std::ops::Bound::Unbounded))
@@ -912,6 +918,8 @@ impl<'a, V: ApplyView + ?Sized> RawView for FlowSandbox<'a, V> {
             .get(&key)
             .is_some_and(|existing| existing.action == Action::Erase)
         {
+            // Bringing an erased key back invalidates the memo.
+            self.erased_runs.clear();
             Action::Modify
         } else {
             Action::Insert
@@ -921,6 +929,13 @@ impl<'a, V: ApplyView + ?Sized> RawView for FlowSandbox<'a, V> {
     }
     fn raw_replace(&mut self, sle: Arc<STLedgerEntry>) -> Result<(), ViewError> {
         let key = *sle.key();
+        if self
+            .items
+            .get(&key)
+            .is_some_and(|existing| existing.action == Action::Erase)
+        {
+            self.erased_runs.clear();
+        }
         if let Some(existing) = self.items.get(&key)
             && existing.action == Action::Insert
         {
@@ -1061,6 +1076,52 @@ mod tests {
             protocol::IOUAmount::from_parts(mantissa, exponent).expect("valid amount"),
             protocol::Issue::new(protocol::currency_from_string("USD"), issuer),
         )
+    }
+
+    /// rippled 7b22c26670 SuccMemo_test: succ over a run of erased parent
+    /// keys returns the same key with the memo, and re-inserting an erased
+    /// key is seen (the memo is cleared; debug builds also self-check every
+    /// memo jump against the plain walk).
+    #[test]
+    fn succ_skips_erased_runs_and_sees_reinserted_keys() {
+        let mut parent = Sandbox::new(
+            Arc::new(Ledger::new(LedgerHeader::default(), false)),
+            ApplyFlags::NONE,
+        );
+        let entry = |index: u64| {
+            Arc::new(STLedgerEntry::from_type_and_key(
+                LedgerEntryType::DID,
+                Uint256::from_u64(index),
+            ))
+        };
+        let mut base = FlowSandbox::new(&mut parent);
+        for index in 1..=10 {
+            base.insert(entry(index)).expect("insert");
+        }
+        let mut view = FlowSandbox::new(&mut base);
+        for index in 1..=9 {
+            view.erase(entry(index)).expect("erase");
+        }
+        for _ in 0..3 {
+            assert_eq!(
+                view.succ(Uint256::zero(), None).expect("succ"),
+                Some(Uint256::from_u64(10))
+            );
+        }
+        assert_eq!(
+            view.succ(Uint256::zero(), Some(Uint256::from_u64(10)))
+                .expect("succ"),
+            None
+        );
+        view.insert(entry(5)).expect("re-insert");
+        assert_eq!(
+            view.succ(Uint256::zero(), None).expect("succ"),
+            Some(Uint256::from_u64(5))
+        );
+        assert_eq!(
+            view.succ(Uint256::from_u64(5), None).expect("succ"),
+            Some(Uint256::from_u64(10))
+        );
     }
 
     /// rippled dd67307e55: metadata longer than the VL encoder limit is
