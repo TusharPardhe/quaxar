@@ -944,7 +944,9 @@ impl AppNetworkOpsRuntime {
                     |tx| mutate_transaction(tx, |transaction| transaction.clear_submit_result()),
                     |tx, result| publish_proposed(tx, result),
                     |tx| mutate_transaction(tx, |transaction| transaction.set_applied()),
-                    |tx, result| mutate_transaction(tx, |transaction| transaction.set_result(result)),
+                    |tx, result| {
+                        mutate_transaction(tx, |transaction| transaction.set_result(result))
+                    },
                     |tx| {
                         set_bad_flag(tx);
                     },
@@ -966,17 +968,15 @@ impl AppNetworkOpsRuntime {
                         })
                     },
                     |tx| {
-                        mutate_transaction(tx, |transaction| transaction.set_status(TransStatus::HELD))
+                        mutate_transaction(tx, |transaction| {
+                            transaction.set_status(TransStatus::HELD)
+                        })
                     },
                     // rippled 3.5.0: a queued transaction is held only if
                     // holdTransaction allows it; it stays queued either way.
                     |tx| {
-                        let _ = self.hold_transaction(
-                            &ledger_master_runtime,
-                            gate.as_ref(),
-                            tx,
-                            local,
-                        );
+                        let _ =
+                            self.hold_transaction(&ledger_master_runtime, gate.as_ref(), tx, local);
                     },
                     |tx| mutate_transaction(tx, |transaction| transaction.set_queued()),
                     |tx| mutate_transaction(tx, |transaction| transaction.set_kept()),
@@ -987,7 +987,8 @@ impl AppNetworkOpsRuntime {
                     },
                 );
 
-                let retry_hold_branch = if status_branch == NetworkOpsApplyStatusBranch::RetryCandidate
+                let retry_hold_branch = if status_branch
+                    == NetworkOpsApplyStatusBranch::RetryCandidate
                 {
                     Some(run_networkops_retry_hold_branch(
                         entry,
@@ -2098,7 +2099,9 @@ mod tests {
             read_transaction(&first, |transaction| transaction.get_result()),
             Ter::TES_SUCCESS
         );
-        assert!(read_transaction(&first, |transaction| transaction.get_submit_result().applied));
+        assert!(read_transaction(&first, |transaction| transaction
+            .get_submit_result()
+            .applied));
         assert!(!read_transaction(&first, |transaction| transaction.get_applying()));
         assert_eq!(runtime.dispatch_state(), NetworkOpsDispatchState::None);
     }

@@ -866,8 +866,10 @@ mod tests {
         assert_eq!(check_disabled_public_rpcs(["ping", "simulate"]), Ok(()));
         assert_eq!(
             check_disabled_public_rpcs(["no_such_method", "ping", "unknown_method"]),
-            Err("Unknown methods in [disabled_public_rpcs]: 'no_such_method', 'unknown_method'"
-                .to_owned())
+            Err(
+                "Unknown methods in [disabled_public_rpcs]: 'no_such_method', 'unknown_method'"
+                    .to_owned()
+            )
         );
     }
 

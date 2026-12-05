@@ -864,7 +864,11 @@ fn catch_txq_apply_panic<Account, Tx, Journal, ParentBatchId, TxId>(
             let message = payload
                 .downcast_ref::<String>()
                 .cloned()
-                .or_else(|| payload.downcast_ref::<&str>().map(|text| (*text).to_owned()))
+                .or_else(|| {
+                    payload
+                        .downcast_ref::<&str>()
+                        .map(|text| (*text).to_owned())
+                })
                 .unwrap_or_else(|| "unknown exception".to_owned());
             tracing::warn!(target: "TxQ", "TxQ::apply: transaction {tx_id}: {message}");
             tx::QueueApplyPreflightStage::RejectPreflight(tx::ApplyResult::new(
@@ -1692,10 +1696,11 @@ mod tests {
     fn a_panicking_txq_apply_returns_tef_exception_without_poisoning_the_queue() {
         let tx_q = super::default_app_tx_q();
         let guard = tx_q.0.lock().expect("txq mutex");
-        let stage = super::catch_txq_apply_panic::<(), (), (), (), ()>(Uint256::from_u64(7), || {
-            let _held = &guard;
-            panic!("Can't add amounts that are't comparable!")
-        });
+        let stage =
+            super::catch_txq_apply_panic::<(), (), (), (), ()>(Uint256::from_u64(7), || {
+                let _held = &guard;
+                panic!("Can't add amounts that are't comparable!")
+            });
         drop(guard);
         let result = stage.apply_result();
         assert_eq!(result.ter, protocol::Ter::TEF_EXCEPTION);

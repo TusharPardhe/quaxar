@@ -1414,8 +1414,7 @@ mod tests {
         // the array itself has no 0xf1.
         let (_, error) = parse_object(&[0xf9, 0xea, 0x7d, 0x01, 0x41, 0xe1]);
         assert_eq!(error.as_deref(), Some("Missing end-of-array marker"));
-        let (object_ok, error_ok) =
-            parse_object(&[0xf9, 0xea, 0x7d, 0x01, 0x41, 0xe1, 0xf1]);
+        let (object_ok, error_ok) = parse_object(&[0xf9, 0xea, 0x7d, 0x01, 0x41, 0xe1, 0xf1]);
         assert_eq!(error_ok, None);
         assert!(!object_ok.empty());
     }

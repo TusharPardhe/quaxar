@@ -423,8 +423,7 @@ struct LedgerPreclaimTx<'a> {
 /// Signatures are not verified.
 pub(crate) fn check_signer_authorization<V: ReadView>(view: &V, tx: &STTx) -> NotTec {
     // `checkSign` asserts a signing key unless the transaction is multi-signed.
-    if tx.get_field_vl(sf("sfSigningPubKey")).is_empty() && !tx.is_field_present(sf("sfSigners"))
-    {
+    if tx.get_field_vl(sf("sfSigningPubKey")).is_empty() && !tx.is_field_present(sf("sfSigners")) {
         return Ter::TEF_BAD_AUTH;
     }
     let adapted = LedgerPreclaimTx { tx };
@@ -1759,7 +1758,10 @@ mod tests {
                 );
                 tx.set_field_vl(
                     get_field_by_symbol("sfSigningPubKey"),
-                    signing_key.map(|key| key.as_bytes().to_vec()).unwrap_or_default().as_slice(),
+                    signing_key
+                        .map(|key| key.as_bytes().to_vec())
+                        .unwrap_or_default()
+                        .as_slice(),
                 );
             })
         };
@@ -1778,8 +1780,14 @@ mod tests {
         );
 
         // The account root is at sequence 1: an earlier sequence is used.
-        assert!(!seq_proxy_already_used(&view, &account_set(Some(&owner_key), 1)));
-        assert!(!seq_proxy_already_used(&view, &account_set(Some(&owner_key), 5)));
+        assert!(!seq_proxy_already_used(
+            &view,
+            &account_set(Some(&owner_key), 1)
+        ));
+        assert!(!seq_proxy_already_used(
+            &view,
+            &account_set(Some(&owner_key), 5)
+        ));
         let mut advanced = STLedgerEntry::from_stobject(
             view.peek(protocol::account_keylet(Uint160::from_void(owner.data())))
                 .expect("peek")
@@ -1789,7 +1797,13 @@ mod tests {
         );
         advanced.set_field_u32(get_field_by_symbol("sfSequence"), 3);
         view.update(Arc::new(advanced)).expect("update owner");
-        assert!(seq_proxy_already_used(&view, &account_set(Some(&owner_key), 2)));
-        assert!(!seq_proxy_already_used(&view, &account_set(Some(&owner_key), 3)));
+        assert!(seq_proxy_already_used(
+            &view,
+            &account_set(Some(&owner_key), 2)
+        ));
+        assert!(!seq_proxy_already_used(
+            &view,
+            &account_set(Some(&owner_key), 3)
+        ));
     }
 }

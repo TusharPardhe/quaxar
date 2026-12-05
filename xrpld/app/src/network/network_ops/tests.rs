@@ -565,7 +565,13 @@ fn retry_hold_branch_falls_back_to_router_flag_once() {
     );
     assert_eq!(
         calls,
-        vec!["has_flag:10", "hold:10", "set_flag:10", "status_held:10", "kept:10"]
+        vec![
+            "has_flag:10",
+            "hold:10",
+            "set_flag:10",
+            "status_held:10",
+            "kept:10"
+        ]
     );
     let (branch, calls) = retry_hold(&entry, None, true, true);
     assert_eq!(
