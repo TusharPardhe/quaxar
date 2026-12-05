@@ -101,6 +101,29 @@ Cache sweep interval in seconds, `10`–`600`. Default: the `[node_size]` value.
 A malformed value in these sections is ignored and the default is used. Use
 plain unsigned integers.
 
+### `[local_load_fee_updates]`
+
+Whether the server raises its local load fee while its job queue is
+overloaded, meaning a recent job of some type took longer than that type's
+latency target. `1` (the default): the check runs once a second. One
+overloaded second marks the server as loaded; the next normal second clears
+that unless the fee has risen. Two overloaded seconds in a row raise the fee
+by a quarter, and each further one raises it again. Each normal second lowers
+it by a quarter, down to baseline.
+
+While loaded, the server drops untrusted validations and untrusted proposals
+from outside its cluster, refuses fetch packs, and refuses ledger data
+requests from peers outside its cluster except for transaction sets. Some
+non-admin RPC requests can return a busy error.
+
+`0`: the local fee stays at baseline and the server never marks itself loaded
+because of its own job queue. Stall checks still run. The value may be `0`,
+`1`, `true` or `false` in any letter case; anything else stops startup.
+
+Before rippled 3.5.0 (and in quaxar before the 3.5.0 sync), the local fee was
+updated only when the load manager stopped, so a running server never raised
+it.
+
 ## Node store
 
 ### `[node_db]`

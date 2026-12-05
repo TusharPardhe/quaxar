@@ -3668,7 +3668,13 @@ fn application_root_load_manager_fee_change_publishes_server_subscription_event(
     use crate::load::load_manager::LoadFeeControl;
     assert!(!app.load_fee_track().raise_local_fee());
     let fee_before = app.load_fee_track().local_fee();
+    // rippled 3.5.0 (e30982c3c3): the running manager raises the fee on a
+    // tick, not only when it stops.
     app.load_manager().start();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while app.load_fee_track().local_fee() <= fee_before && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     app.load_manager().stop();
     assert!(app.load_fee_track().local_fee() > fee_before);
 
@@ -3679,12 +3685,13 @@ fn application_root_load_manager_fee_change_publishes_server_subscription_event(
     let protocol::JsonValue::Object(payload) = payload else {
         panic!("load-manager server event should be an object");
     };
-    assert_eq!(
-        payload.get("load_factor_server"),
-        Some(&protocol::JsonValue::Unsigned(u64::from(
-            app.load_fee_track().local_fee(),
-        )))
-    );
+    // Later ticks may raise the fee again; the first report carries a raised
+    // fee no higher than the current one.
+    let Some(protocol::JsonValue::Unsigned(reported)) = payload.get("load_factor_server") else {
+        panic!("load_factor_server should be reported");
+    };
+    assert!(*reported > u64::from(fee_before));
+    assert!(*reported <= u64::from(app.load_fee_track().local_fee()));
 }
 
 #[test]

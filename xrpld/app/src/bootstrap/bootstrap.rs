@@ -860,6 +860,10 @@ pub fn build_bootstrap_root(
         network_quorum,
         ledger_fetch_depth,
         fee_setup: config_fee_setup(config),
+        load_manager_timing: crate::load::load_manager::LoadManagerTiming {
+            local_load_fee_updates: config_local_load_fee_updates(config)?,
+            ..crate::load::load_manager::LoadManagerTiming::default()
+        },
         ..ApplicationRootOptions::default()
     })
     .map_err(|error| error.to_string())?;
@@ -5208,7 +5212,7 @@ fn configured_validator_token(config: &BasicConfig) -> Option<Vec<String>> {
 }
 
 /// Sections rippled `Config::loadFromString` reads with `getSingleSection`.
-const RIPPLED_SINGLE_VALUE_SECTIONS: [&str; 35] = [
+const RIPPLED_SINGLE_VALUE_SECTIONS: [&str; 36] = [
     "database_path",
     "network_id",
     "peer_private",
@@ -5218,6 +5222,7 @@ const RIPPLED_SINGLE_VALUE_SECTIONS: [&str; 35] = [
     "node_size",
     "signing_support",
     "elb_support",
+    "local_load_fee_updates",
     "ssl_verify_file",
     "ssl_verify_dir",
     "ssl_verify",
@@ -6359,6 +6364,18 @@ fn configure_outbound_tls_from_config(config: &BasicConfig) -> Result<(), String
 }
 
 /// `beast::lexicalCastThrow<bool>`: 0/1 and true/false.
+/// rippled 3.5.0 `Config::localLoadFeeUpdatesEnabled` (e30982c3c3):
+/// `[local_load_fee_updates]` takes 0, 1, true or false in any letter case;
+/// default true. Any other value stops startup.
+fn config_local_load_fee_updates(config: &BasicConfig) -> Result<bool, String> {
+    match config_single_legacy(config, "local_load_fee_updates")? {
+        None => Ok(true),
+        Some(raw) => config_bool(&raw).ok_or_else(|| {
+            "Invalid value in [local_load_fee_updates]: must be 0, 1, true or false.".to_owned()
+        }),
+    }
+}
+
 fn config_bool(raw: &str) -> Option<bool> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "1" | "true" => Some(true),
@@ -6824,6 +6841,29 @@ mod tests {
         assert!(check(&[("compression", "1")]).is_ok());
         assert!(check(&[("ledger_replay", "yes")]).is_err());
         assert!(check(&[("beta_rpc_api", "maybe")]).is_err());
+    }
+
+    /// rippled 3.5.0 e30982c3c3 `[local_load_fee_updates]`: 0, 1, true or
+    /// false in any case, default true; another value or a repeated section
+    /// stops startup.
+    #[test]
+    fn local_load_fee_updates_is_parsed_like_rippled() {
+        let parse =
+            |entries: &[(&str, &str)]| super::config_local_load_fee_updates(&legacy_config(entries));
+        assert_eq!(parse(&[]), Ok(true));
+        assert_eq!(parse(&[("local_load_fee_updates", "0")]), Ok(false));
+        assert_eq!(parse(&[("local_load_fee_updates", "FALSE")]), Ok(false));
+        assert_eq!(parse(&[("local_load_fee_updates", "True")]), Ok(true));
+        assert_eq!(parse(&[("local_load_fee_updates", "1")]), Ok(true));
+        assert_eq!(
+            parse(&[("local_load_fee_updates", "yes")]),
+            Err("Invalid value in [local_load_fee_updates]: must be 0, 1, true or false.".to_owned())
+        );
+        let repeated = legacy_config(&[
+            ("local_load_fee_updates", "0"),
+            ("local_load_fee_updates", "1"),
+        ]);
+        assert!(super::validate_rippled_config_values(&repeated).is_err());
     }
 
     /// A peer asks for state nodes of a ledger whose backed map has released
