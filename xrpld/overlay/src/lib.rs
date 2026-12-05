@@ -8,6 +8,7 @@ pub mod transport;
 
 pub use cluster::cluster_node;
 pub use peer::peer_imp;
+pub use peer::peer_requests;
 pub use peer::peer_set;
 pub use peer::predicates;
 pub use peer::slot;
@@ -63,7 +64,7 @@ pub use overlay_impl::{
 pub use peer::{Peer, PeerId, ProtocolFeature};
 pub use peer_imp::PeerImp;
 pub use peer_set::{
-    DummyPeerSet, OverlayPeerSetBuilder, PeerSet, PeerSetBuilder, SimplePeerSet,
+    Candidates, DummyPeerSet, OverlayPeerSetBuilder, PeerSet, PeerSetBuilder, SimplePeerSet,
     SimplePeerSetBuilder,
 };
 pub use predicates::{

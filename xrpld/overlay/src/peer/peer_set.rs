@@ -6,6 +6,16 @@ use std::sync::{Arc, Mutex};
 use crate::message::ProtocolMessage;
 use crate::peer::{Peer, PeerId};
 
+/// Which peers `PeerSet::add_peers_from` may add (rippled 3.5.0
+/// `PeerSet::Candidates`, ee216bc48a).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Candidates {
+    /// Only peers for which `has_item` is true.
+    WithItem,
+    /// Any peer, with `has_item` only ranking them.
+    Any,
+}
+
 pub trait PeerSet: Send + Sync {
     fn add_peers(
         &self,
@@ -13,6 +23,18 @@ pub trait PeerSet: Send + Sync {
         has_item: &mut dyn FnMut(&Arc<dyn Peer>) -> bool,
         on_peer_added: &mut dyn FnMut(&Arc<dyn Peer>),
     );
+    /// `add_peers`, with `candidates` saying whether `has_item` filters the
+    /// peers or only ranks them. `add_peers` is `Candidates::Any`.
+    fn add_peers_from(
+        &self,
+        limit: usize,
+        candidates: Candidates,
+        has_item: &mut dyn FnMut(&Arc<dyn Peer>) -> bool,
+        on_peer_added: &mut dyn FnMut(&Arc<dyn Peer>),
+    ) {
+        let _ = candidates;
+        self.add_peers(limit, has_item, on_peer_added);
+    }
     /// Send to a specific peer, or broadcast to all tracked peers if peer is None.
     /// Matches reference PeerSet::sendRequest(message, peer) where peer=nullptr broadcasts.
     fn send_request(&self, message: &ProtocolMessage, peer: Option<&Arc<dyn Peer>>);
@@ -103,6 +125,16 @@ impl PeerSet for SimplePeerSet {
         has_item: &mut dyn FnMut(&Arc<dyn Peer>) -> bool,
         on_peer_added: &mut dyn FnMut(&Arc<dyn Peer>),
     ) {
+        self.add_peers_from(limit, Candidates::Any, has_item, on_peer_added);
+    }
+
+    fn add_peers_from(
+        &self,
+        limit: usize,
+        candidates: Candidates,
+        has_item: &mut dyn FnMut(&Arc<dyn Peer>) -> bool,
+        on_peer_added: &mut dyn FnMut(&Arc<dyn Peer>),
+    ) {
         // Mirror PeerSet's overlay walk without coupling its availability
         // snapshot to membership updates. This also keeps user callbacks out
         // of both locks, as InboundLedger schedules its follow-up work only
@@ -111,16 +143,19 @@ impl PeerSet for SimplePeerSet {
             let peers = self.peers.lock().expect("peer set lock");
             peers.iter().cloned().collect::<Vec<_>>()
         };
-        let mut candidates = available
+        let mut scored = available
             .into_iter()
-            .map(|peer| (peer.score(has_item(&peer)), peer))
+            .filter_map(|peer| {
+                let has = has_item(&peer);
+                (candidates == Candidates::Any || has).then(|| (peer.score(has), peer))
+            })
             .collect::<Vec<_>>();
-        candidates.sort_by(|left, right| right.0.cmp(&left.0));
+        scored.sort_by(|left, right| right.0.cmp(&left.0));
 
         let added = {
             let mut peer_ids = self.peer_ids.lock().expect("peer ids lock");
             let mut added = Vec::new();
-            for (_, peer) in candidates {
+            for (_, peer) in scored {
                 if added.len() >= limit {
                     break;
                 }

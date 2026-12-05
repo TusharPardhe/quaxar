@@ -211,8 +211,9 @@ impl Hash for Key {
     }
 }
 
+/// A value that decays over `WINDOW` seconds (rippled `DecayingSample`).
 #[derive(Debug)]
-pub(crate) struct DecayingSample<const WINDOW: i64> {
+pub struct DecayingSample<const WINDOW: i64> {
     value: i64,
     when: Instant,
 }

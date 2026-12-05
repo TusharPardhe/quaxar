@@ -13,6 +13,10 @@ use crate::traffic_count::TrafficCategory;
 
 pub const MAXIMUM_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 
+/// The largest payload a frame header can describe (`compression::kMaxPayloadBytes`).
+pub const MAX_PAYLOAD_BYTES: usize = 0x03FF_FFFF;
+const _: () = assert!(MAXIMUM_MESSAGE_SIZE == MAX_PAYLOAD_BYTES + 1);
+
 // A TMManifests frame carries every trusted manifest plus the bounded
 // untrusted tail. Bound it before decompression and protobuf decoding so an
 // oversized peer frame is consumed without penalizing the connection.
@@ -244,6 +248,9 @@ struct MessageInner {
     buffer_compressed: OnceLock<Option<Vec<u8>>>,
     category: TrafficCategory,
     validator_key: Option<PublicKey>,
+    /// The payload was too large for a frame header, so it was not serialized
+    /// and `buffer` is empty (rippled 3.5.0 `Message::oversized`).
+    oversized: bool,
 }
 
 #[derive(Clone)]
@@ -258,6 +265,21 @@ impl Message {
             message_bytes != 0,
             "overlay message payload must be non-empty"
         );
+
+        // A payload larger than the header can describe is not serialized,
+        // and the message is not sent.
+        if message_bytes > MAX_PAYLOAD_BYTES {
+            return Self {
+                inner: Arc::new(MessageInner {
+                    category: TrafficCategory::categorize(&protocol, false),
+                    protocol,
+                    buffer: Vec::new(),
+                    buffer_compressed: OnceLock::new(),
+                    validator_key,
+                    oversized: true,
+                }),
+            };
+        }
 
         let mut buffer = vec![0u8; HEADER_BYTES + message_bytes];
         set_header(
@@ -285,8 +307,15 @@ impl Message {
                 buffer,
                 buffer_compressed: OnceLock::new(),
                 validator_key,
+                oversized: false,
             }),
         }
+    }
+
+    /// Whether the payload is too large for a frame header, so the message
+    /// was not serialized and its buffer is empty.
+    pub fn oversized(&self) -> bool {
+        self.inner.oversized
     }
 
     pub fn protocol(&self) -> &ProtocolMessage {
@@ -613,6 +642,9 @@ pub fn invoke_protocol_message<H: ProtocolMessageHandler>(
 }
 
 fn compress_message(inner: &MessageInner) -> Option<Vec<u8>> {
+    if inner.oversized {
+        return None;
+    }
     let message_bytes = inner.buffer.len() - HEADER_BYTES;
     if !is_compressible(inner.protocol.message_type, message_bytes) {
         return None;
@@ -693,6 +725,39 @@ mod tests {
         TmTransaction, decode_protocol_message, invoke_protocol_message, parse_message_header,
         protocol_message_name, wire,
     };
+
+    fn ledger_data_with_node_bytes(bytes: usize) -> Message {
+        Message::new(
+            ProtocolMessage::new(ProtocolPayload::LedgerData(super::TmLedgerData {
+                ledger_hash: vec![0; 32],
+                ledger_seq: 1,
+                r#type: 2,
+                nodes: vec![wire::TmLedgerNode {
+                    nodedata: vec![1; bytes],
+                    nodeid: None,
+                    reference: None,
+                }],
+                request_cookie: None,
+                error: None,
+            })),
+            None,
+        )
+    }
+
+    // rippled 3.5.0 b8dedb8aae: a payload the 26-bit size field cannot
+    // describe is not serialized, rather than framed with a masked size.
+    #[test]
+    fn payload_too_large_to_frame_is_not_serialized() {
+        let message = ledger_data_with_node_bytes(super::MAX_PAYLOAD_BYTES);
+        assert!(message.protocol().payload.encoded_len() > super::MAX_PAYLOAD_BYTES);
+        assert!(message.oversized());
+        assert_eq!(message.get_buffer_size(), 0);
+        assert!(message.get_buffer(Compressed::On).is_empty());
+
+        let fits = ledger_data_with_node_bytes(1024);
+        assert!(!fits.oversized());
+        assert!(fits.get_buffer_size() > 1024);
+    }
 
     #[test]
     fn parse_uncompressed_header_layout() {

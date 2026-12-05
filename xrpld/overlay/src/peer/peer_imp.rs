@@ -266,6 +266,9 @@ pub struct PeerImp {
     /// PeerImp::onTimer calling peerFinder().onFailure(slot_) before close.
     outbound_failure_notifier: Mutex<Option<Arc<dyn Fn(SocketAddr, bool) + Send + Sync>>>,
     created_at: Instant,
+    /// The requests made of this peer and relayed through it (rippled 3.5.0
+    /// `objectRequests_`, `ledgerDataRequests_`, `relayedRequests_`, ...).
+    requests: crate::peer::peer_requests::PeerRequestState,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -417,6 +420,7 @@ impl PeerImp {
             disconnect_requested: AtomicBool::new(false),
             outbound_failure_notifier: Mutex::new(None),
             created_at: Instant::now(),
+            requests: crate::peer::peer_requests::PeerRequestState::default(),
         })
     }
 
@@ -1182,6 +1186,16 @@ impl Peer for PeerImp {
         if self.disconnect_requested.load(Ordering::Acquire) {
             return;
         }
+        // rippled 3.5.0 b8dedb8aae: a message too large to frame is not
+        // serialized, and is dropped rather than sent.
+        if message.oversized() {
+            tracing::debug!(target: "overlay", peer_id = %self.id, category = ?message.category(),
+                "send: dropping oversized message");
+            return;
+        }
+        // Record what the message asks of this peer, so its reply is accepted.
+        self.requests
+            .note_outbound_at(&message.protocol().payload, Instant::now());
 
         let droppable = self.is_droppable_send(&message);
         let message_bytes = message.get_buffer_size();
@@ -1325,6 +1339,10 @@ impl Peer for PeerImp {
 
     fn id(&self) -> PeerId {
         self.id
+    }
+
+    fn requests(&self) -> Option<&crate::peer::peer_requests::PeerRequestState> {
+        Some(&self.requests)
     }
 
     fn cluster(&self) -> bool {
