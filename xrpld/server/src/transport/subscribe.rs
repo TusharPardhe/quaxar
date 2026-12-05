@@ -1628,6 +1628,56 @@ mod tests {
         );
     }
 
+    /// rippled Book_test testOneSideEmptyBook: a subscription with
+    /// taker_pays USD / taker_gets XRP is told about the ask (an offer with
+    /// TakerPays XRP, TakerGets USD) and not about the bid, because
+    /// affectedBooks keys an offer by {TakerGets, TakerPays}.
+    #[tokio::test]
+    async fn book_stream_orientation_matches_rippled_book_test() {
+        use protocol::{LedgerEntryType, STAmount, STArray, STObject, TxMeta, get_field_by_symbol};
+        let mut c = client(RpcRole::Guest, None);
+        let r = c.call("subscribe", json!({"books": [usd_book("USD")]}));
+        assert!(r.get("error").is_none(), "{r}");
+        tokio::task::yield_now().await;
+
+        let usd = usd_book_struct("USD").r#in;
+        let offer_meta = |pays: STAmount, gets: STAmount| {
+            let mut fields = STObject::new(get_field_by_symbol("sfNewFields"));
+            fields.set_field_amount(get_field_by_symbol("sfTakerPays"), pays);
+            fields.set_field_amount(get_field_by_symbol("sfTakerGets"), gets);
+            let mut node = STObject::new(get_field_by_symbol("sfCreatedNode"));
+            node.set_field_u16(
+                get_field_by_symbol("sfLedgerEntryType"),
+                LedgerEntryType::Offer.code(),
+            );
+            node.set_field_object(get_field_by_symbol("sfNewFields"), fields);
+            let mut nodes = STArray::new(get_field_by_symbol("sfAffectedNodes"));
+            nodes.push_back(node);
+            let mut object = STObject::new(get_field_by_symbol("sfTransactionMetaData"));
+            object.set_field_u8(get_field_by_symbol("sfTransactionResult"), 0);
+            object.set_field_u32(get_field_by_symbol("sfTransactionIndex"), 0);
+            object.set_field_array(get_field_by_symbol("sfAffectedNodes"), nodes);
+            TxMeta::from_stobject(Default::default(), 3, object)
+        };
+        let usd_100 =
+            STAmount::new_with_asset(get_field_by_symbol("sfTakerGets"), usd, 100, 0, false);
+        let ask = offer_meta(STAmount::new_native(700, false), usd_100.clone());
+        let bid = offer_meta(usd_100, STAmount::new_native(75, false));
+        let ask_books: Vec<Book> = app::state::subscription_routing::affected_books(&ask)
+            .into_iter()
+            .collect();
+        let bid_books: Vec<Book> = app::state::subscription_routing::affected_books(&bid)
+            .into_iter()
+            .collect();
+
+        c.manager
+            .publish_routed(routed(true, 4, &[], &bid_books, false));
+        assert!(c.next().await.is_none(), "the bid is not in this stream");
+        c.manager
+            .publish_routed(routed(true, 5, &[], &ask_books, false));
+        assert_eq!(c.next().await.expect("the ask is")["ledger_index"], 5);
+    }
+
     /// rippled Tuning.h: 25'000 entries cost 25'020; a short list costs one
     /// reference fee.
     #[test]
