@@ -87,10 +87,10 @@ pub use amendment_table::{AmendmentTable, FeatureInfo, VoteBehavior};
 pub use amm_helpers::{
     IsDeposit, RelativeDistanceAmount, adjust_amounts_by_lp_tokens, adjust_asset_in_by_tokens,
     adjust_asset_out_by_tokens, adjust_frac_by_tokens, adjust_lp_tokens, amm_asset_in,
-    amm_asset_out, amm_lp_tokens, check_amm_precision_loss, get_rounded_asset,
-    get_rounded_asset_with_product, get_rounded_lp_tokens, get_rounded_lp_tokens_with_product,
-    lp_tokens_in, lp_tokens_out, multiply, solve_quadratic_eq_smallest,
-    within_relative_distance_amount, within_relative_distance_quality,
+    amm_asset_out, amm_lp_tokens, check_amm_precision_loss, check_lp_token_floor,
+    get_rounded_asset, get_rounded_asset_with_product, get_rounded_lp_tokens,
+    get_rounded_lp_tokens_with_product, lp_tokens_in, lp_tokens_out, multiply,
+    solve_quadratic_eq_smallest, within_relative_distance_amount, within_relative_distance_quality,
 };
 pub use amm_utils::{
     amm_account_holds, amm_holds, amm_lp_holds, amm_lp_holds_from_sle, amm_pool_holds,
