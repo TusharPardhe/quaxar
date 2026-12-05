@@ -321,6 +321,12 @@ impl STPath {
         )
     }
 
+    /// rippled `isCanonical(STPath)` (17d7dd302c): no element is a
+    /// `TypeNone` element.
+    pub fn is_canonical(&self) -> bool {
+        self.path.iter().all(|element| !element.is_none())
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &STPathElement> {
         self.path.iter()
     }
@@ -445,6 +451,12 @@ impl STPathSet {
 
     pub fn push_back(&mut self, path: STPath) {
         self.value.push(path);
+    }
+
+    /// rippled `isCanonical(STPathSet)` (17d7dd302c): every path is
+    /// canonical.
+    pub fn is_canonical(&self) -> bool {
+        self.value.iter().all(STPath::is_canonical)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &STPath> {

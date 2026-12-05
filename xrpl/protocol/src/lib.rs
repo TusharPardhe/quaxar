@@ -424,8 +424,8 @@ pub use st_takes_asset::{StTakesAsset, associate_asset};
 pub use st_tx::{
     MAX_BATCH_SIGNER_COUNT, MAX_BATCH_TX_COUNT, STTx, SignatureRole, TxnSql,
     build_multi_signing_data as build_sttx_multi_signing_data,
-    finish_multi_signing_data as finish_sttx_multi_signing_data, is_pseudo_tx, passes_local_checks,
-    signature_field, signature_role, signing_prefix,
+    finish_multi_signing_data as finish_sttx_multi_signing_data, is_array_element_okay,
+    is_pseudo_tx, passes_local_checks, signature_field, signature_role, signing_prefix,
     start_multi_signing_data as start_sttx_multi_signing_data, sterilize,
 };
 pub use st_validation::{

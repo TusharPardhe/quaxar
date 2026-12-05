@@ -785,3 +785,136 @@ fn role_target(tx: &mut STTx, role: SignatureRole) -> &mut STObject {
         protocol::signature_field(role).expect("alternate role has a signature target"),
     )
 }
+
+/// rippled d7560e2c23: sfields.macro `ARRAY_SFIELD` element declarations.
+#[test]
+fn protocol_array_sfields_declare_rippled_3_5_0_element_fields() {
+    let element = |array: &str| {
+        get_field_by_symbol(array)
+            .element_field()
+            .map(|field| field.symbol_name())
+    };
+    for (array, expected) in [
+        ("sfSigners", "sfSigner"),
+        ("sfSignerEntries", "sfSignerEntry"),
+        ("sfTemplate", "sfTemplateEntry"),
+        ("sfMemos", "sfMemo"),
+        ("sfNFTokens", "sfNFToken"),
+        ("sfVoteSlots", "sfVoteEntry"),
+        ("sfAdditionalBooks", "sfBook"),
+        ("sfMajorities", "sfMajority"),
+        ("sfDisabledValidators", "sfDisabledValidator"),
+        ("sfPriceDataSeries", "sfPriceData"),
+        ("sfAuthAccounts", "sfAuthAccount"),
+        ("sfAuthorizeCredentials", "sfCredential"),
+        ("sfUnauthorizeCredentials", "sfCredential"),
+        ("sfAcceptedCredentials", "sfCredential"),
+        ("sfPermissions", "sfPermission"),
+        ("sfRawTransactions", "sfRawTransaction"),
+        ("sfBatchSigners", "sfBatchSigner"),
+    ] {
+        assert_eq!(element(array), Some(expected), "{array}");
+    }
+    // UNTYPED_SFIELD arrays and non-array fields declare no element.
+    for untyped in [
+        "sfNecessary",
+        "sfSufficient",
+        "sfAffectedNodes",
+        "sfMemo",
+        "sfAccount",
+    ] {
+        assert_eq!(element(untyped), None, "{untyped}");
+    }
+}
+
+fn payment_with_memos(memos: STArray) -> STTx {
+    let mut tx = payment_tx(1);
+    tx.set_field_array(get_field_by_symbol("sfMemos"), memos);
+    tx
+}
+
+/// rippled d7560e2c23 `isArrayElementOkay`, also run by `passesLocalChecks`.
+#[test]
+fn protocol_array_element_check_rejects_wrong_element_at_any_depth() {
+    assert_eq!(protocol::is_array_element_okay(&payment_tx(1)), Ok(()));
+
+    // Top-level: AuthAccounts must hold AuthAccount objects.
+    let mut auth_accounts = STArray::new(get_field_by_symbol("sfAuthAccounts"));
+    let mut wrong = STObject::make_inner_object(get_field_by_symbol("sfSignerEntry"));
+    wrong.set_account_id(get_field_by_symbol("sfAccount"), account(0x33));
+    auth_accounts.push_back(wrong);
+    let tx = STTx::new(TxType::AMM_BID, |tx| {
+        tx.set_account_id(get_field_by_symbol("sfAccount"), account(0x11));
+        tx.set_field_amount(
+            get_field_by_symbol("sfFee"),
+            STAmount::new_native(10, false),
+        );
+        tx.set_field_u32(get_field_by_symbol("sfSequence"), 1);
+        tx.set_field_array(get_field_by_symbol("sfAuthAccounts"), auth_accounts);
+    });
+    assert_eq!(
+        protocol::is_array_element_okay(&tx),
+        Err("AuthAccounts element is SignerEntry.".to_owned())
+    );
+    assert_eq!(
+        passes_local_checks(&tx),
+        Err("AuthAccounts element is SignerEntry.".to_owned())
+    );
+
+    // Nested, through an object field and a well-wrapped array element: the
+    // walk recurses into both.
+    let mut inner = STArray::new(get_field_by_symbol("sfSignerEntries"));
+    inner.push_back(STObject::new(get_field_by_symbol("sfMemo")));
+    let mut signer = STObject::new(get_field_by_symbol("sfSigner"));
+    signer.set_field_array(get_field_by_symbol("sfSignerEntries"), inner);
+    let mut signers = STArray::new(get_field_by_symbol("sfSigners"));
+    signers.push_back(signer);
+    let mut wrapper = STObject::new(get_field_by_symbol("sfTransaction"));
+    wrapper.set_field_array(get_field_by_symbol("sfSigners"), signers);
+    let mut nested = STObject::new(sf_generic());
+    nested.set_field_object(get_field_by_symbol("sfTransaction"), wrapper);
+    assert_eq!(
+        protocol::is_array_element_okay(&nested),
+        Err("SignerEntries element is Memo.".to_owned())
+    );
+
+    // The memo check runs first and keeps its own message.
+    let mut memos = STArray::new(get_field_by_symbol("sfMemos"));
+    memos.push_back(STObject::make_inner_object(get_field_by_symbol("sfSigner")));
+    let tx = payment_with_memos(memos);
+    assert_eq!(
+        passes_local_checks(&tx),
+        Err("A memo array may contain only Memo objects.".to_owned())
+    );
+    assert_eq!(
+        protocol::is_array_element_okay(&tx),
+        Err("Memos element is Signer.".to_owned())
+    );
+}
+
+/// rippled 17d7dd302c `isCanonical` and the `passesLocalChecks` path check.
+#[test]
+fn protocol_local_checks_reject_non_canonical_path_element() {
+    use protocol::{STPath, STPathElement, STPathSet};
+    let issuer = account(0x44);
+    let currency = protocol::currency_from_string("USD");
+    let good = STPathElement::from_optionals(None, Some(currency.into()), Some(issuer));
+    let mut canonical = STPathSet::new(get_field_by_symbol("sfPaths"));
+    canonical.push_back(STPath::from_vec(vec![good.clone()]));
+    assert!(canonical.is_canonical());
+
+    let mut non_canonical = STPathSet::new(get_field_by_symbol("sfPaths"));
+    non_canonical.push_back(STPath::from_vec(vec![good]));
+    non_canonical.push_back(STPath::from_vec(vec![STPathElement::new()]));
+    assert!(STPathElement::new().is_none());
+    assert!(!non_canonical.is_canonical());
+
+    let mut tx = payment_tx(1);
+    tx.set_field_path_set(get_field_by_symbol("sfPaths"), canonical);
+    assert_eq!(passes_local_checks(&tx), Ok(()));
+    tx.set_field_path_set(get_field_by_symbol("sfPaths"), non_canonical);
+    assert_eq!(
+        passes_local_checks(&tx),
+        Err("A path element is not canonical.".to_owned())
+    );
+}
