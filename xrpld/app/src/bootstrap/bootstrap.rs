@@ -1389,10 +1389,106 @@ fn charge_unawaited_ledger_data(peer: &dyn overlay::Peer, late: bool, bytes: usi
     fee.apply(peer);
 }
 
+/// A ledger replay request a peer may make of this node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LedgerReplayRequest {
+    ProofPath,
+    ReplayDelta,
+}
+
+impl LedgerReplayRequest {
+    /// The context rippled charges a failed request under.
+    const fn name(self) -> &'static str {
+        match self {
+            Self::ProofPath => "proof_path_request",
+            Self::ReplayDelta => "replay_delta_request",
+        }
+    }
+}
+
+/// The `PeerImp::onMessage` checks before a ledger replay request takes a job:
+/// a peer without ledger replay negotiated is charged `feeMalformedRequest`;
+/// otherwise the request is charged `feeModerateBurdenPeer` and refused,
+/// uncharged beyond that, while the peer's send queue is busy (rippled
+/// d160d1f9cb). Returns whether to queue the job.
+fn admit_ledger_replay_request(peer: &dyn overlay::Peer, request: LedgerReplayRequest) -> bool {
+    if !peer.supports_feature(overlay::ProtocolFeature::LedgerReplay) {
+        peer.charge(
+            (*resource::FEE_MALFORMED_REQUEST).clone(),
+            format!("{} disabled", request.name()),
+        );
+        return false;
+    }
+    let received = match request {
+        LedgerReplayRequest::ProofPath => "received a proof path request",
+        LedgerReplayRequest::ReplayDelta => "received a replay delta request",
+    };
+    peer.charge(
+        (*resource::FEE_MODERATE_BURDEN_PEER).clone(),
+        received.to_owned(),
+    );
+    if peer.is_send_queue_busy() {
+        tracing::debug!(target: "overlay", peer_id = peer.id(), ?request,
+            "ledger replay request: Large send queue");
+        return false;
+    }
+    true
+}
+
+/// Checked again in the job, since the queue may have filled while it waited.
+fn ledger_replay_job_may_serve(peer: &dyn overlay::Peer, request: LedgerReplayRequest) -> bool {
+    if peer.is_send_queue_busy() {
+        tracing::debug!(target: "overlay", peer_id = peer.id(), ?request,
+            "ledger replay job: Large send queue");
+        return false;
+    }
+    true
+}
+
+/// A reply with an error is not sent: `reBAD_REQUEST` is charged
+/// `feeMalformedRequest` and any other error `feeRequestNoReply`, as rippled's
+/// job does. A rippled requester charges an error reply as bad data.
+fn finish_ledger_replay_request(
+    peer: &dyn overlay::Peer,
+    request: LedgerReplayRequest,
+    error: Option<i32>,
+    reply: impl FnOnce() -> overlay::Message,
+) {
+    const RE_BAD_REQUEST: i32 = 3;
+    match error {
+        Some(RE_BAD_REQUEST) => peer.charge(
+            (*resource::FEE_MALFORMED_REQUEST).clone(),
+            request.name().to_owned(),
+        ),
+        Some(_) => peer.charge(
+            (*resource::FEE_REQUEST_NO_REPLY).clone(),
+            request.name().to_owned(),
+        ),
+        None => peer.send(reply()),
+    }
+}
+
+/// rippled `isSendQueueBusyFor`: whether `peer` has no room for ledger data
+/// of `itype`. A transaction set candidate (`liTS_CANDIDATE`, 3), which
+/// consensus needs promptly, is held back only by bytes (rippled d160d1f9cb).
+fn is_send_queue_busy_for(peer: &dyn overlay::Peer, itype: i32) -> bool {
+    if itype == 3 {
+        peer.is_send_queue_over_bytes()
+    } else {
+        peer.is_send_queue_busy()
+    }
+}
+
 /// Passes a reply back to the peer whose request this node relayed to its
 /// sender, charging the requester as this node was charged, up to a full-size
 /// reply's charge. A reply to no request this node relayed to the sender is
 /// dropped and charged (`PeerImp::onMessage(TMLedgerData)`, rippled 677472aa7a).
+///
+/// A reply over `MAX_RELAYED_REPLY_BYTES` is dropped and its requester charged
+/// as for a full-size reply. A reply the requester has no room for is dropped
+/// uncharged, and the requester asks again. The reply is queued with
+/// `send_relayed`, which drops it rather than fail the requester if other
+/// relays filled the queue since the check (rippled d160d1f9cb, b44db94fed).
 fn relay_ledger_data_reply(
     find_peer: impl Fn(overlay::PeerId) -> Option<Arc<dyn overlay::Peer>>,
     sender_id: overlay::PeerId,
@@ -1400,7 +1496,8 @@ fn relay_ledger_data_reply(
     message: overlay::TmLedgerData,
 ) {
     use overlay::peer_requests::{
-        Answer, SOFT_MAX_REPLY_BYTES, compute_reply_bytes_fee, message_total_size,
+        Answer, MAX_RELAYED_REPLY_BYTES, SOFT_MAX_REPLY_BYTES, compute_reply_bytes_fee,
+        message_total_size,
     };
 
     let Some(sender) = find_peer(sender_id) else {
@@ -1429,13 +1526,32 @@ fn relay_ledger_data_reply(
         tracing::info!(target: "overlay", "Unable to route TX/ledger data reply");
         return;
     };
+    // quaxar keeps no inbound frame size and does not rewrite depths as node
+    // IDs (it has no LedgerNodeDepth feature), so the size as received and as
+    // parsed are the same and one check covers both of rippled's.
+    if bytes > MAX_RELAYED_REPLY_BYTES {
+        tracing::debug!(target: "overlay", peer_id = sender_id, bytes,
+            "TMLedgerData: dropping relayed reply of {bytes} bytes before rewriting");
+        requester.charge(
+            compute_reply_bytes_fee(SOFT_MAX_REPLY_BYTES),
+            "TMLedgerData: oversized relayed reply".to_owned(),
+        );
+        return;
+    }
+    if is_send_queue_busy_for(requester.as_ref(), message.r#type) {
+        tracing::debug!(target: "overlay", peer_id = sender_id,
+            "TMLedgerData: requester's send queue is busy");
+        return;
+    }
     message.request_cookie = None;
     let relayed = overlay::Message::new(
         overlay::ProtocolMessage::new(overlay::ProtocolPayload::LedgerData(message)),
         None,
     );
     let charged_bytes = relayed.get_buffer_size().min(SOFT_MAX_REPLY_BYTES);
-    requester.send(relayed);
+    if !requester.send_relayed(relayed) {
+        return;
+    }
     let fee = compute_reply_bytes_fee(charged_bytes);
     if fee.cost() > 0 {
         requester.charge(fee, "TMLedgerData: relayed reply".to_owned());
@@ -1940,16 +2056,44 @@ fn run_start_mode_consensus_loop(
         let inbound = overlay.queued_inbound();
         let request_root = runtime.root().clone();
         let request_overlay = Arc::clone(&overlay);
+        // `PeerImp::onMessage(TMProofPathRequest)`: charged on receipt, and
+        // refused while the peer's send queue is busy, before the job and
+        // again in it (rippled d160d1f9cb).
         inbound.set_proof_path_request_router(Box::new(move |peer_id, request| {
-            let response = request_root.proof_path_response_for(&request);
-            if let Some(peer) = request_overlay.find_peer_by_short_id(peer_id) {
-                peer.send(overlay::Message::new(
-                    overlay::ProtocolMessage::new(overlay::ProtocolPayload::ProofPathResponse(
-                        response,
-                    )),
-                    None,
-                ));
+            let Some(peer) = request_overlay.find_peer_by_short_id(peer_id) else {
+                return;
+            };
+            if !admit_ledger_replay_request(peer.as_ref(), LedgerReplayRequest::ProofPath) {
+                return;
             }
+            let job_root = request_root.clone();
+            let job_overlay = Arc::clone(&request_overlay);
+            let _ = request_root.job_queue().add_job(
+                crate::job::job_types::JobType::JtReplayReq,
+                "RcvProofPReq",
+                move || {
+                    let Some(peer) = job_overlay.find_peer_by_short_id(peer_id) else {
+                        return;
+                    };
+                    if !ledger_replay_job_may_serve(peer.as_ref(), LedgerReplayRequest::ProofPath) {
+                        return;
+                    }
+                    let response = job_root.proof_path_response_for(&request);
+                    finish_ledger_replay_request(
+                        peer.as_ref(),
+                        LedgerReplayRequest::ProofPath,
+                        response.error,
+                        || {
+                            overlay::Message::new(
+                                overlay::ProtocolMessage::new(
+                                    overlay::ProtocolPayload::ProofPathResponse(response),
+                                ),
+                                None,
+                            )
+                        },
+                    );
+                },
+            );
         }));
 
         let proof_root = runtime.root().clone();
@@ -1967,16 +2111,43 @@ fn run_start_mode_consensus_loop(
 
         let delta_root = runtime.root().clone();
         let delta_overlay = Arc::clone(&overlay);
+        // `PeerImp::onMessage(TMReplayDeltaRequest)`, as for a proof path.
         inbound.set_replay_delta_request_router(Box::new(move |peer_id, request| {
-            let response = delta_root.replay_delta_response_for(&request);
-            if let Some(peer) = delta_overlay.find_peer_by_short_id(peer_id) {
-                peer.send(overlay::Message::new(
-                    overlay::ProtocolMessage::new(overlay::ProtocolPayload::ReplayDeltaResponse(
-                        response,
-                    )),
-                    None,
-                ));
+            let Some(peer) = delta_overlay.find_peer_by_short_id(peer_id) else {
+                return;
+            };
+            if !admit_ledger_replay_request(peer.as_ref(), LedgerReplayRequest::ReplayDelta) {
+                return;
             }
+            let job_root = delta_root.clone();
+            let job_overlay = Arc::clone(&delta_overlay);
+            let _ = delta_root.job_queue().add_job(
+                crate::job::job_types::JobType::JtReplayReq,
+                "RcvReplDReq",
+                move || {
+                    let Some(peer) = job_overlay.find_peer_by_short_id(peer_id) else {
+                        return;
+                    };
+                    if !ledger_replay_job_may_serve(peer.as_ref(), LedgerReplayRequest::ReplayDelta)
+                    {
+                        return;
+                    }
+                    let response = job_root.replay_delta_response_for(&request);
+                    finish_ledger_replay_request(
+                        peer.as_ref(),
+                        LedgerReplayRequest::ReplayDelta,
+                        response.error,
+                        || {
+                            overlay::Message::new(
+                                overlay::ProtocolMessage::new(
+                                    overlay::ProtocolPayload::ReplayDeltaResponse(response),
+                                ),
+                                None,
+                            )
+                        },
+                    );
+                },
+            );
         }));
     }
 
@@ -2102,10 +2273,12 @@ fn run_start_mode_consensus_loop(
                     }
                     0..=2 => {
                         // The data is used whether or not it answers a request
-                        // made of its sender (rippled e6137b4f8d).
-                        if let Some(requests) = sender.as_ref().and_then(|peer| peer.requests()) {
-                            let _requested = requests.consume_ledger_data_request(hash);
-                        }
+                        // made of its sender, but only a sender it answers is
+                        // asked for more straight away (rippled e6137b4f8d).
+                        let requested = sender
+                            .as_ref()
+                            .and_then(|peer| peer.requests())
+                            .is_some_and(|requests| requests.consume_ledger_data_request(hash));
                         // M4.2-C3: coordinator-owned sessions admit and route
                         // through the coordinator first. The coordinator
                         // enforces the bounded packet/byte budget and enqueues
@@ -2117,7 +2290,7 @@ fn run_start_mode_consensus_loop(
                         if router_shared_inbound.coordinator_installed() {
                             use crate::ledger::inbound_ledgers::CoordinatorLedgerDataDisposition;
                             let disposition = router_shared_inbound
-                                .coordinator_route_ledger_data(peer_id, &message);
+                                .coordinator_route_ledger_data(peer_id, &message, requested);
                             match disposition {
                                 // No coordinator route: fall through only to
                                 // the rippled-equivalent unmatched treatment.
@@ -2583,9 +2756,10 @@ fn run_start_mode_consensus_loop(
                         .overlay()
                         .find_peer_by_short_id(peer_id)
                         .is_some_and(|peer| {
-                            !get_object_query_send_queue_is_admissible(peer.send_queue_size())
+                            !get_object_query_send_queue_is_admissible(peer.as_ref())
                         })
                 {
+                    tracing::debug!(target: "overlay", peer_id, "GetObject: Large send queue");
                     return;
                 }
                 if !msg.query {
@@ -2751,13 +2925,8 @@ fn run_start_mode_consensus_loop(
                         );
                         return;
                     }
-                    if !transaction_object_request_is_admissible(&msg.objects) {
-                        peer.charge(
-                            (*resource::FEE_MALFORMED_REQUEST).clone(),
-                            "TMGetObjectByHash transactions malformed".to_owned(),
-                        );
-                        return;
-                    }
+                    // The batch size and hashes are checked by the job, after
+                    // this request has paid for its admission (`doTransactions`).
                     let job_root = router_root.clone();
                     let job_overlay_rt = Arc::clone(&router_overlay_rt);
                     if !router_root.job_queue().add_job(
@@ -3576,11 +3745,13 @@ fn relay_accepted_manifest(disposition: crate::state::manifest::ManifestDisposit
     disposition == crate::state::manifest::ManifestDisposition::Accepted
 }
 
-/// Matches PeerImp::processLedgerRequest: every non-candidate request is
-/// refused once the peer reaches the drop-send-queue threshold. A relay cookie
-/// bypasses resource charging only; it does not bypass this overload gate.
-fn get_ledger_send_queue_is_admissible(itype: i32, send_queue_depth: usize) -> bool {
-    itype == 3 || send_queue_depth < overlay::DROP_SEND_QUEUE
+/// Matches PeerImp::processLedgerRequest: a request is refused while the
+/// peer's send queue is busy for its type, `DROP_SEND_QUEUE` messages or
+/// `DROP_SEND_QUEUE_BYTES` bytes, and bytes alone for a candidate set
+/// (rippled d160d1f9cb). A relay cookie bypasses resource charging only; it
+/// does not bypass this overload gate.
+fn get_ledger_send_queue_is_admissible(itype: i32, peer: &dyn overlay::Peer) -> bool {
+    !is_send_queue_busy_for(peer, itype)
 }
 
 /// The node IDs a TMGetLedger request is served, as rippled 3.5.0's
@@ -3766,7 +3937,9 @@ fn serve_one_get_ledger_request(
         );
     }
 
-    if !get_ledger_send_queue_is_admissible(itype, peer.send_queue_size()) {
+    if !get_ledger_send_queue_is_admissible(itype, peer.as_ref()) {
+        tracing::debug!(target: "overlay", peer_id = req.peer_id,
+            "processLedgerRequest: Large send queue");
         return;
     }
     if itype != 3 && root.load_fee_track_loaded_local() && !peer.cluster() {
@@ -4333,6 +4506,12 @@ fn serve_fetch_pack_request(
     let Some(peer) = overlay_rt.overlay().find_peer_by_short_id(peer_id) else {
         return;
     };
+    // Checked again here, since the queue may have filled while this job
+    // waited (rippled d160d1f9cb).
+    if !get_object_query_send_queue_is_admissible(peer.as_ref()) {
+        tracing::debug!(target: "overlay", peer_id, "MakeFetchPack: Large send queue");
+        return;
+    }
     let Some(lm_rt) = root.ledger_master_runtime() else {
         return;
     };
@@ -4406,9 +4585,11 @@ enum GenericGetObjectAdmission {
 }
 
 /// All PeerImp TMGetObjectByHash query types share this overload gate before
-/// their FetchPack, transaction-reduction, or generic serving branch.
-fn get_object_query_send_queue_is_admissible(send_queue_depth: usize) -> bool {
-    send_queue_depth < overlay::DROP_SEND_QUEUE
+/// their FetchPack, transaction-reduction, or generic serving branch. Each
+/// serving job checks it again, since the queue may have filled while the job
+/// waited (rippled d160d1f9cb `isSendQueueBusy`).
+fn get_object_query_send_queue_is_admissible(peer: &dyn overlay::Peer) -> bool {
+    !peer.is_send_queue_busy()
 }
 
 /// `PeerImp::doTransactions` rejects an oversized batch or a malformed/missing
@@ -4475,12 +4656,27 @@ fn serve_requested_transactions(
     let Some(peer) = overlay_rt.overlay().find_peer_by_short_id(req.peer_id) else {
         return;
     };
-    if !peer.tx_reduce_relay_enabled()
-        || !transaction_object_request_is_admissible(&req.message.objects)
-    {
+    if req.message.objects.len() > overlay::slot::MAX_TX_QUEUE_SIZE {
+        tracing::debug!(target: "overlay", peer_id = req.peer_id,
+            "doTransactions, invalid number of hashes");
         peer.charge(
             (*resource::FEE_MALFORMED_REQUEST).clone(),
-            "TMGetObjectByHash transactions malformed".to_owned(),
+            "TMGetObjectByHash: too many transactions".to_owned(),
+        );
+        return;
+    }
+    // Checked again here, since the queue may have filled while this job
+    // waited (rippled d160d1f9cb).
+    if !get_object_query_send_queue_is_admissible(peer.as_ref()) {
+        tracing::debug!(target: "overlay", peer_id = req.peer_id,
+            "doTransactions: Large send queue");
+        return;
+    }
+    // Every hash is checked before any lookup, as for an object request.
+    if !transaction_object_request_is_admissible(&req.message.objects) {
+        peer.charge(
+            (*resource::FEE_MALFORMED_REQUEST).clone(),
+            "TMGetObjectByHash: transaction hash size".to_owned(),
         );
         return;
     }
@@ -4577,6 +4773,13 @@ fn serve_get_object_by_hash_request(
     let Some(peer) = overlay_rt.overlay().find_peer_by_short_id(req.peer_id) else {
         return;
     };
+    // Checked again here, since the queue may have filled while this job
+    // waited (rippled d160d1f9cb).
+    if !get_object_query_send_queue_is_admissible(peer.as_ref()) {
+        tracing::debug!(target: "overlay", peer_id = req.peer_id,
+            "processGetObjectByHash: Large send queue");
+        return;
+    }
 
     let node_store = root.node_store().clone();
     // Case 17: serve hot nodes from the in-memory SHAMap TreeNodeCache before
@@ -7428,20 +7631,20 @@ mod tests {
 
     use super::{
         APPLICATION_SWEEP_MALLOC_TRIM_TAG, ENDPOINT_HANDOUT_LIMIT, FetchPackAdmission,
-        GenericGetObjectAdmission, LedgerDataIngressDisposition, MainRuntime, StartUpType,
-        amendments_from_config, build_endpoint_handout, build_validator_list_collection_messages,
-        candidate_data_is_admissible, classify_fetch_pack_request,
-        classify_generic_get_object_request, configured_feature_ids, configured_sweep_interval,
-        fetch_pack_failure_charge, get_ledger_send_queue_is_admissible,
-        get_object_query_send_queue_is_admissible, ledger_data_nodes_are_admissible,
-        ledger_data_sequence_is_admissible, load_bootstrap_ledger_from_file,
-        manifest_rate_limit_policy, parse_basic_config_text, relay_accepted_manifest,
-        requested_transaction_envelope, route_bootstrap_ledger_data,
-        sequence_is_fetchable_at_floor, should_schedule_coordinator_fetch_pack_wake,
-        should_schedule_relayed_transaction, spawn_shutdown_watcher,
-        transaction_object_request_is_admissible, trim_after_application_sweep_with,
-        trusted_first_manifest_payloads, validator_list_collection_blobs,
-        validator_list_threshold_from_config,
+        GenericGetObjectAdmission, LedgerDataIngressDisposition, LedgerReplayRequest, MainRuntime,
+        StartUpType, admit_ledger_replay_request, amendments_from_config, build_endpoint_handout,
+        build_validator_list_collection_messages, candidate_data_is_admissible,
+        classify_fetch_pack_request, classify_generic_get_object_request, configured_feature_ids,
+        configured_sweep_interval, fetch_pack_failure_charge, finish_ledger_replay_request,
+        get_ledger_send_queue_is_admissible, get_object_query_send_queue_is_admissible,
+        ledger_data_nodes_are_admissible, ledger_data_sequence_is_admissible,
+        ledger_replay_job_may_serve, load_bootstrap_ledger_from_file, manifest_rate_limit_policy,
+        parse_basic_config_text, relay_accepted_manifest, requested_transaction_envelope,
+        route_bootstrap_ledger_data, sequence_is_fetchable_at_floor,
+        should_schedule_coordinator_fetch_pack_wake, should_schedule_relayed_transaction,
+        spawn_shutdown_watcher, transaction_object_request_is_admissible,
+        trim_after_application_sweep_with, trusted_first_manifest_payloads,
+        validator_list_collection_blobs, validator_list_threshold_from_config,
     };
     use super::{ApplicationSweepActions, run_application_sweep};
     use crate::state::manifest::{
@@ -7967,30 +8170,281 @@ mod tests {
         ));
     }
 
+    fn busy_test_peer(id: u32) -> Arc<overlay::PeerImp> {
+        let secret = protocol::SecretKey::from_bytes([id as u8; 32]);
+        let public =
+            protocol::derive_public_key(protocol::KeyType::Secp256k1, &secret).expect("public key");
+        overlay::PeerImp::new(
+            id,
+            std::net::SocketAddr::from(([127, 0, 0, 1], 6100 + id as u16)),
+            public,
+            format!("busy-peer-{id}"),
+        )
+    }
+
+    fn ping_message(seq: u32) -> overlay::Message {
+        overlay::Message::new(
+            overlay::ProtocolMessage::new(overlay::ProtocolPayload::Ping(overlay::TmPing {
+                r#type: 0,
+                seq: Some(seq),
+                ping_time: None,
+                net_time: None,
+            })),
+            None,
+        )
+    }
+
+    /// Queues `DROP_SEND_QUEUE` small messages: busy by count, not by bytes.
+    fn fill_send_queue_by_count(peer: &overlay::PeerImp) {
+        use overlay::Peer;
+        for seq in 0..overlay::DROP_SEND_QUEUE as u32 {
+            peer.send(ping_message(seq));
+        }
+        assert!(peer.is_send_queue_busy());
+        assert!(!peer.is_send_queue_over_bytes());
+    }
+
+    /// Queues one message of `DROP_SEND_QUEUE_BYTES`: busy by bytes.
+    fn fill_send_queue_by_bytes(peer: &overlay::PeerImp) {
+        use overlay::Peer;
+        peer.send(overlay::Message::new(
+            overlay::ProtocolMessage::new(overlay::ProtocolPayload::LedgerData(
+                overlay::TmLedgerData {
+                    ledger_hash: vec![1; 32],
+                    ledger_seq: 1,
+                    r#type: 2,
+                    nodes: vec![overlay::message::wire::TmLedgerNode {
+                        nodedata: vec![0; overlay::tuning::DROP_SEND_QUEUE_BYTES],
+                        nodeid: Some(vec![0; 33]),
+                        reference: None,
+                    }],
+                    request_cookie: None,
+                    error: None,
+                },
+            )),
+            None,
+        ));
+        assert!(peer.is_send_queue_over_bytes());
+    }
+
+    /// rippled d160d1f9cb `processLedgerRequest`: a request is refused while
+    /// the queue is busy, by messages or bytes; a candidate set only by bytes.
     #[test]
     fn get_ledger_send_queue_gate_rejects_all_normal_requests_at_drop_limit() {
-        assert!(get_ledger_send_queue_is_admissible(
-            0,
-            overlay::DROP_SEND_QUEUE - 1,
+        let idle = busy_test_peer(60);
+        for itype in 0..=3 {
+            assert!(get_ledger_send_queue_is_admissible(itype, idle.as_ref()));
+        }
+
+        let by_count = busy_test_peer(61);
+        fill_send_queue_by_count(&by_count);
+        for itype in 0..=2 {
+            // Relayed normal requests use the same overload gate; only their
+            // resource charge is cookie-exempt.
+            assert!(!get_ledger_send_queue_is_admissible(
+                itype,
+                by_count.as_ref()
+            ));
+        }
+        assert!(get_ledger_send_queue_is_admissible(3, by_count.as_ref()));
+
+        let by_bytes = busy_test_peer(62);
+        fill_send_queue_by_bytes(&by_bytes);
+        for itype in 0..=3 {
+            assert!(!get_ledger_send_queue_is_admissible(
+                itype,
+                by_bytes.as_ref()
+            ));
+        }
+    }
+
+    /// rippled d160d1f9cb: a ledger replay request is charged on receipt and
+    /// refused, with no reply and no further charge, while the queue is busy.
+    /// Without ledger replay negotiated it is malformed. An error reply is
+    /// charged and not sent.
+    #[test]
+    fn ledger_replay_requests_are_charged_then_refused_while_busy() {
+        use overlay::ProtocolFeature;
+
+        let disabled = busy_test_peer(63);
+        assert!(!admit_ledger_replay_request(
+            disabled.as_ref(),
+            LedgerReplayRequest::ProofPath
         ));
-        assert!(!get_ledger_send_queue_is_admissible(
-            0,
-            overlay::DROP_SEND_QUEUE,
+        let charges = disabled.charges();
+        assert_eq!(charges.len(), 1);
+        assert_eq!(charges[0].0, *resource::FEE_MALFORMED_REQUEST);
+        assert_eq!(charges[0].1, "proof_path_request disabled");
+
+        let idle = busy_test_peer(64);
+        idle.set_feature(ProtocolFeature::LedgerReplay, true);
+        assert!(admit_ledger_replay_request(
+            idle.as_ref(),
+            LedgerReplayRequest::ReplayDelta
         ));
-        assert!(!get_ledger_send_queue_is_admissible(
-            2,
-            overlay::DROP_SEND_QUEUE + 1,
+        assert!(ledger_replay_job_may_serve(
+            idle.as_ref(),
+            LedgerReplayRequest::ReplayDelta
         ));
-        // Relayed normal requests use the same overload gate; only their
-        // resource charge is cookie-exempt.
-        assert!(!get_ledger_send_queue_is_admissible(
-            0,
-            overlay::DROP_SEND_QUEUE,
+        assert_eq!(idle.charges().len(), 1);
+        assert_eq!(idle.charges()[0].0, *resource::FEE_MODERATE_BURDEN_PEER);
+
+        let busy = busy_test_peer(65);
+        busy.set_feature(ProtocolFeature::LedgerReplay, true);
+        fill_send_queue_by_count(&busy);
+        let queued = busy.queued_messages().len();
+        for request in [
+            LedgerReplayRequest::ProofPath,
+            LedgerReplayRequest::ReplayDelta,
+        ] {
+            assert!(!admit_ledger_replay_request(busy.as_ref(), request));
+            assert!(!ledger_replay_job_may_serve(busy.as_ref(), request));
+        }
+        let charges = busy.charges();
+        assert_eq!(charges.len(), 2, "only the receipt charge: {charges:?}");
+        assert!(
+            charges
+                .iter()
+                .all(|(fee, _)| *fee == *resource::FEE_MODERATE_BURDEN_PEER)
+        );
+        assert_eq!(busy.queued_messages().len(), queued);
+
+        let errors = busy_test_peer(66);
+        finish_ledger_replay_request(
+            errors.as_ref(),
+            LedgerReplayRequest::ProofPath,
+            Some(3),
+            || unreachable!("an error reply is not sent"),
+        );
+        finish_ledger_replay_request(
+            errors.as_ref(),
+            LedgerReplayRequest::ReplayDelta,
+            Some(1),
+            || unreachable!("an error reply is not sent"),
+        );
+        let charges = errors.charges();
+        assert_eq!(charges[0].0, *resource::FEE_MALFORMED_REQUEST);
+        assert_eq!(charges[0].1, "proof_path_request");
+        assert_eq!(charges[1].0, *resource::FEE_REQUEST_NO_REPLY);
+        assert_eq!(charges[1].1, "replay_delta_request");
+        assert!(errors.queued_messages().is_empty());
+        finish_ledger_replay_request(
+            errors.as_ref(),
+            LedgerReplayRequest::ProofPath,
+            None,
+            || ping_message(1),
+        );
+        assert_eq!(errors.queued_messages().len(), 1);
+    }
+
+    /// rippled d160d1f9cb, b44db94fed: a relayed TMLedgerData reply is dropped
+    /// if the requester is busy for its type (bytes only for a candidate set)
+    /// or if `sendRelayed` refuses it. Neither charges the requester.
+    #[test]
+    fn relayed_ledger_data_is_dropped_while_the_requester_is_busy() {
+        use overlay::Peer;
+        let hash = Uint256::from_array([0x78; 32]);
+        let reply = |itype: i32| overlay::TmLedgerData {
+            ledger_hash: hash.data().to_vec(),
+            ledger_seq: if itype == 3 { 0 } else { 5 },
+            r#type: itype,
+            nodes: vec![overlay::message::wire::TmLedgerNode {
+                nodedata: vec![1; 64],
+                nodeid: Some(vec![0; 33]),
+                reference: None,
+            }],
+            request_cookie: Some(72),
+            error: None,
+        };
+        let relay =
+            |sender: &Arc<overlay::PeerImp>, requester: &Arc<overlay::PeerImp>, itype: i32| {
+                let requests = sender.requests().expect("tracks requests");
+                assert!(requests.add_relayed_request(
+                    (requester.id(), hash, itype),
+                    &overlay::peer_requests::compute_relayed_request_fee(1)
+                ));
+                let find = |id: u32| -> Option<Arc<dyn overlay::Peer>> {
+                    if id == sender.id() {
+                        Some(sender.clone())
+                    } else if id == requester.id() {
+                        Some(requester.clone())
+                    } else {
+                        None
+                    }
+                };
+                let mut message = reply(itype);
+                message.request_cookie = Some(requester.id());
+                super::relay_ledger_data_reply(find, sender.id(), requester.id(), message);
+            };
+
+        // Busy by count: state data is dropped, a candidate set passed on.
+        let sender = busy_test_peer(70);
+        let requester = busy_test_peer(72);
+        fill_send_queue_by_count(&requester);
+        let queued = requester.queued_messages().len();
+        relay(&sender, &requester, 2);
+        assert_eq!(requester.queued_messages().len(), queued);
+        relay(&sender, &requester, 3);
+        assert_eq!(requester.queued_messages().len(), queued + 1);
+        assert!(requester.charges().is_empty(), "small replies are free");
+        assert!(sender.charges().is_empty(), "both replies were awaited");
+
+        // Busy by bytes: a candidate set is dropped too.
+        let sender = busy_test_peer(73);
+        let requester = busy_test_peer(74);
+        fill_send_queue_by_bytes(&requester);
+        let queued = requester.queued_messages().len();
+        relay(&sender, &requester, 3);
+        relay(&sender, &requester, 1);
+        assert_eq!(requester.queued_messages().len(), queued);
+        assert!(requester.charges().is_empty());
+        assert!(!requester.disconnect_requested());
+    }
+
+    /// rippled b44db94fed: a relayed reply over `kMaxRelayedReplyBytes` is not
+    /// passed on; its requester is charged as for a full-size reply and its
+    /// sender is not charged.
+    #[test]
+    fn an_oversized_relayed_reply_is_dropped_and_its_requester_charged() {
+        use overlay::Peer;
+        use overlay::peer_requests::{
+            MAX_RELAYED_REPLY_BYTES, SOFT_MAX_REPLY_BYTES, compute_reply_bytes_fee,
+        };
+        assert_eq!(MAX_RELAYED_REPLY_BYTES, 10 * 1024 * 1024);
+        let sender = busy_test_peer(75);
+        let requester = busy_test_peer(76);
+        let hash = Uint256::from_array([0x79; 32]);
+        let requests = sender.requests().expect("tracks requests");
+        assert!(requests.add_relayed_request(
+            (76, hash, 2),
+            &overlay::peer_requests::compute_relayed_request_fee(1)
         ));
-        assert!(get_ledger_send_queue_is_admissible(
-            3,
-            overlay::DROP_SEND_QUEUE + 1,
-        ));
+        let message = overlay::TmLedgerData {
+            ledger_hash: hash.data().to_vec(),
+            ledger_seq: 5,
+            r#type: 2,
+            nodes: vec![overlay::message::wire::TmLedgerNode {
+                nodedata: vec![1; MAX_RELAYED_REPLY_BYTES],
+                nodeid: Some(vec![0; 33]),
+                reference: None,
+            }],
+            request_cookie: Some(76),
+            error: None,
+        };
+        let find = |id: u32| -> Option<Arc<dyn overlay::Peer>> {
+            match id {
+                75 => Some(sender.clone()),
+                76 => Some(requester.clone()),
+                _ => None,
+            }
+        };
+        super::relay_ledger_data_reply(find, 75, 76, message);
+        assert!(requester.queued_messages().is_empty());
+        let charges = requester.charges();
+        assert_eq!(charges.len(), 1);
+        assert_eq!(charges[0].0, compute_reply_bytes_fee(SOFT_MAX_REPLY_BYTES));
+        assert_eq!(charges[0].1, "TMLedgerData: oversized relayed reply");
+        assert!(sender.charges().is_empty());
     }
 
     #[test]
@@ -8027,13 +8481,22 @@ mod tests {
         ));
     }
 
+    /// rippled d160d1f9cb `isSendQueueBusy`: every TMGetObjectByHash query
+    /// type, and each serving job, is refused at `kDropSendQueue` messages or
+    /// `kDropSendQueueBytes` bytes.
     #[test]
     fn get_object_query_send_queue_gate_applies_to_every_query_type() {
-        assert!(get_object_query_send_queue_is_admissible(
-            overlay::DROP_SEND_QUEUE - 1,
-        ));
+        let idle = busy_test_peer(67);
+        assert!(get_object_query_send_queue_is_admissible(idle.as_ref()));
+        let by_count = busy_test_peer(68);
+        fill_send_queue_by_count(&by_count);
         assert!(!get_object_query_send_queue_is_admissible(
-            overlay::DROP_SEND_QUEUE,
+            by_count.as_ref()
+        ));
+        let by_bytes = busy_test_peer(69);
+        fill_send_queue_by_bytes(&by_bytes);
+        assert!(!get_object_query_send_queue_is_admissible(
+            by_bytes.as_ref()
         ));
     }
 

@@ -335,6 +335,18 @@ impl CoordinatorIngress {
         peer_id: OverlayPeerId,
         message: &overlay::TmLedgerData,
     ) -> LedgerDataIngressDisposition {
+        self.route_ledger_data_requested(peer_id, message, true)
+    }
+
+    /// As `route_ledger_data`, saying whether the data answers a request this
+    /// node made of `peer_id` (rippled 3.5.0 `InboundLedgers::gotLedgerData`
+    /// passes `consumeLedgerDataRequest`'s answer to `gotData`, e6137b4f8d).
+    pub(crate) fn route_ledger_data_requested(
+        &self,
+        peer_id: OverlayPeerId,
+        message: &overlay::TmLedgerData,
+        requested: bool,
+    ) -> LedgerDataIngressDisposition {
         let Some(packet_type) = map_wire_ledger_type(message.r#type) else {
             return LedgerDataIngressDisposition::Invalid;
         };
@@ -360,7 +372,12 @@ impl CoordinatorIngress {
                 )
             })
         });
-        let disposition = self.admit(hash, InboundLedgerPacket::new(packet_type, nodes), peer_id);
+        let disposition = self.admit(
+            hash,
+            InboundLedgerPacket::new(packet_type, nodes),
+            peer_id,
+            requested,
+        );
         if disposition == LedgerDataIngressDisposition::Delivered
             && let Some((warmer, raw)) = warm
         {
@@ -374,6 +391,7 @@ impl CoordinatorIngress {
         hash: Uint256,
         packet: InboundLedgerPacket,
         peer_id: OverlayPeerId,
+        requested: bool,
     ) -> LedgerDataIngressDisposition {
         let snapshot = Arc::clone(
             &self
@@ -404,7 +422,7 @@ impl CoordinatorIngress {
                     PeerId::new(u64::from(peer_id)),
                     packet,
                 ) {
-                    Ok(packet) => packet,
+                    Ok(packet) => packet.with_requested(requested),
                     Err(_) => return LedgerDataIngressDisposition::Invalid,
                 };
                 match self
@@ -2978,6 +2996,40 @@ mod tests {
             0,
             "terminal cleanup settles the retained lease"
         );
+    }
+
+    // rippled 3.5.0 e6137b4f8d: `gotLedgerData` passes whether the data
+    // answers a request made of its sender into the acquisition.
+    #[test]
+    fn wire_ledger_data_carries_whether_it_was_requested() {
+        let (mut adapter, _cache) = adapter();
+        acquired(&mut adapter);
+        let node_id = SHAMapNodeId::default().get_raw_string().to_vec();
+        let message = wire_ledger_data(
+            Uint256::from(9),
+            2, // liAS_NODE
+            vec![(Some(node_id), valid_inner_wire())],
+        );
+        for requested in [false, true] {
+            assert_eq!(
+                adapter
+                    .ingress
+                    .route_ledger_data_requested(1, &message, requested),
+                LedgerDataIngressDisposition::Delivered
+            );
+            let packet = match adapter.pending_events().remove(0) {
+                AcquisitionEvent::PacketAdmitted(packet) => packet,
+                other => panic!("expected an admitted packet, got {other:?}"),
+            };
+            assert_eq!(packet.requested(), requested);
+        }
+        let default_route = adapter.route_ledger_data(1, &message);
+        assert_eq!(default_route, LedgerDataIngressDisposition::Delivered);
+        let packet = match adapter.pending_events().remove(0) {
+            AcquisitionEvent::PacketAdmitted(packet) => packet,
+            other => panic!("expected an admitted packet, got {other:?}"),
+        };
+        assert!(packet.requested(), "the untagged route keeps its behaviour");
     }
 
     #[test]

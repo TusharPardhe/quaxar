@@ -751,9 +751,11 @@ fn duplicate_deferred_ledger_data_is_dropped_without_replacing_the_retained_fram
 }
 
 #[test]
-fn reply_traffic_is_shed_at_drop_send_queue_without_disconnect() {
+fn reply_traffic_is_refused_by_the_busy_check_at_drop_send_queue_without_disconnect() {
     // rippled does not serve TMGetLedger/TMGetObjectByHash once
     // sendQueue_.size() >= kDropSendQueue (192); the peer stays connected.
+    // The refusal is the serving side's `isSendQueueBusy` check (rippled
+    // d160d1f9cb). `send` itself queues a reply, as rippled's does.
     let peer = peer(126, 126);
     let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
     let (stop, _stop_rx) = tokio::sync::watch::channel(false);
@@ -768,12 +770,19 @@ fn reply_traffic_is_shed_at_drop_send_queue_without_disconnect() {
             None,
         )
     };
-    for _ in 0..192 {
+    for _ in 0..191 {
         peer.send(reply());
     }
-    assert_eq!(depth.load(Ordering::Acquire), 192);
+    assert!(!peer.is_send_queue_busy());
     peer.send(reply());
-    assert_eq!(depth.load(Ordering::Acquire), 192, "reply at kDropSendQueue is shed");
+    assert_eq!(depth.load(Ordering::Acquire), 192);
+    assert!(peer.is_send_queue_busy(), "kDropSendQueue messages is busy");
+    assert!(
+        !peer.is_send_queue_over_bytes(),
+        "a candidate set is still served"
+    );
+    peer.send(reply());
+    assert_eq!(depth.load(Ordering::Acquire), 193, "send does not shed");
     assert!(!peer.disconnect_requested());
 }
 

@@ -41,6 +41,13 @@ pub const MAX_AWAITED_REPLIES_PER_HASH: u32 = 4;
 /// reply stops taking entries once it reaches this.
 pub const SOFT_MAX_REPLY_BYTES: usize = megabytes(8);
 
+/// The largest TMLedgerData reply passed on for another peer
+/// (`tuning::kMaxRelayedReplyBytes`, rippled b44db94fed). A larger one is not
+/// passed on, so it never fills the requester's queue, and its requester is
+/// charged as for a full-size reply. Its sender is not charged: a 3.4.1 server
+/// caps replies by node count and can honestly build one over this size.
+pub const MAX_RELAYED_REPLY_BYTES: usize = SOFT_MAX_REPLY_BYTES + megabytes(2);
+
 /// Bytes of reply served before a reply is charged by its size
 /// (`tuning::kFreeReplyBytes`).
 pub const FREE_REPLY_BYTES: usize = megabytes(1);

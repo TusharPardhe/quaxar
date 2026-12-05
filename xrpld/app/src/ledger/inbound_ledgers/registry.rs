@@ -1961,10 +1961,13 @@ impl InboundLedgers {
     /// immutable routing snapshot and the per-session admission gate. The
     /// overlay never mutates coordinator state; a deferred or unmatched reply
     /// has no session-side effect.
+    /// `requested` says whether the data answers a request this node made
+    /// of `peer_id`; only then is the peer asked for more straight away.
     pub(crate) fn coordinator_route_ledger_data(
         &self,
         peer_id: overlay::PeerId,
         message: &overlay::TmLedgerData,
+        requested: bool,
     ) -> LedgerDataIngressDisposition {
         let ingress = self
             .coordinator_ingress
@@ -1974,7 +1977,7 @@ impl InboundLedgers {
         let Some(ingress) = ingress else {
             return LedgerDataIngressDisposition::Unmatched;
         };
-        ingress.route_ledger_data(peer_id, message)
+        ingress.route_ledger_data_requested(peer_id, message, requested)
     }
 
     /// Terminalize every coordinator session, drain its cancellation effects,

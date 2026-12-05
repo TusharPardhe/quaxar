@@ -35,8 +35,9 @@ use basics::intrusive_pointer::SharedIntrusive;
 use basics::random::rand_int_to;
 use basics::sha_map_hash::SHAMapHash;
 use ledger::{
-    InboundLedgerDataType, InboundLedgerNodeData, InboundLedgerPacket, InboundLedgerPeerScore,
-    Ledger, TreeAdvance, TreeKind, TreePlan, TreePlanId, select_inbound_ledger_reply_peers,
+    INBOUND_LEDGER_REQ_NODES, InboundLedgerDataType, InboundLedgerNodeData, InboundLedgerPacket,
+    InboundLedgerPeerScore, Ledger, TreeAdvance, TreeKind, TreePlan, TreePlanId,
+    select_inbound_ledger_reply_peers, select_inbound_ledger_useful_peers,
 };
 use shamap::node_id::{SHAMapNodeId, deserialize_shamap_node_id};
 use shamap::sync::{MissingNodeReadApply, MissingNodeReadOutcome, MissingNodeResidentLookup};
@@ -615,6 +616,24 @@ pub enum NetworkLane {
     Reply(PeerId),
     Added(PeerId),
     Timeout(Vec<PeerId>),
+    /// One blind request, sized as for a newly added peer, sent to every peer
+    /// in the set: rippled `trigger(nullptr, TriggerReason::Added)` on a
+    /// timer tick after unrequested data made progress (e6137b4f8d).
+    Broadcast(Vec<PeerId>),
+    /// Not a request. Reached after the timer's useful-peer asks, it clears
+    /// `recent_nodes`, so the nodes those peers were asked for stay open to
+    /// the requests that follow (rippled `askUsefulPeers`). Never the front
+    /// lane: `finish_network_lane` applies it as soon as it is reached.
+    ClearRecent,
+}
+
+/// What a timer tick after progress asks (rippled 3.5.0 `onTimer`,
+/// e6137b4f8d): the most useful peers whose unrequested data made progress,
+/// and whether to ask every peer for a few nodes.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct TimerAsks {
+    pub useful_peers: Vec<PeerId>,
+    pub ask_every_peer: bool,
 }
 
 /// Packet-level application summary. Attachment controls whether another
@@ -626,6 +645,9 @@ struct PacketFeed {
     nodes_seen: u32,
     malformed_nodes: u32,
     useful_peer_counts: BTreeMap<PeerId, i32>,
+    /// Useful nodes each peer sent that answer no request made of it, summed
+    /// over packets (rippled `askOnTimerPeers_[peer] += san.getGood()`).
+    unrequested_useful_counts: BTreeMap<PeerId, i32>,
     /// Exact retained needs attached by this packet. These are the only
     /// network results allowed to retire retained needs.
     resolved_network: Vec<PlanNetworkNeed>,
@@ -642,6 +664,9 @@ impl PacketFeed {
                 .entry(peer)
                 .and_modify(|current| *current = (*current).max(count))
                 .or_insert(count);
+        }
+        for (peer, count) in other.unrequested_useful_counts {
+            *self.unrequested_useful_counts.entry(peer).or_insert(0) += count;
         }
         self.resolved_network.append(&mut other.resolved_network);
     }
@@ -686,6 +711,19 @@ pub struct SessionPlan {
     /// peer resends cover the same exact needs.
     retained_network_cursor: usize,
     useful_peer_scores: BTreeMap<PeerId, i32>,
+    /// Whether data no peer was asked for made progress since the last timer
+    /// tick, so that tick asks every peer for a few nodes (rippled
+    /// `askOnTimer_`).
+    ask_on_timer: bool,
+    /// The useful nodes each peer sent unrequested since the last timer tick,
+    /// which asks the most useful of them. A peer a reply asks for more is
+    /// removed (rippled `askOnTimerPeers_`).
+    ask_on_timer_peers: BTreeMap<PeerId, i32>,
+    /// Set when unrequested data made progress while no lane was queued: the
+    /// frontier it opened is not sent to every peer at once, but waits for a
+    /// lane (rippled sends nothing after data no peer was asked for until the
+    /// next timer tick).
+    hold_unlaned_network: bool,
     network_lanes: VecDeque<NetworkLane>,
     recent_nodes: BTreeSet<Uint256>,
     persistence: SessionPersistence,
@@ -712,6 +750,9 @@ impl SessionPlan {
             unemitted_network: VecDeque::new(),
             retained_network_cursor: 0,
             useful_peer_scores: BTreeMap::new(),
+            ask_on_timer: false,
+            ask_on_timer_peers: BTreeMap::new(),
+            hold_unlaned_network: false,
             network_lanes: VecDeque::new(),
             recent_nodes: BTreeSet::new(),
             persistence: SessionPersistence::None,
@@ -772,9 +813,22 @@ impl SessionPlan {
             && !self.has_runnable_frontier()
     }
 
-    pub fn finish_network_lane(&mut self) {
-        if self.network_lanes.pop_front().is_some() {
+    /// Pops the front lane. `sent_nothing` says the lane ended without a
+    /// request: after a useful peer is sent nothing, the rest of its sample
+    /// would be too, so the following useful-peer lanes are dropped (rippled
+    /// `askSample` stops once `trigger` returns false).
+    pub fn finish_network_lane(&mut self, sent_nothing: bool) {
+        if let Some(finished) = self.network_lanes.pop_front() {
             self.discard_unrequested_network_tail();
+            if sent_nothing && matches!(finished, NetworkLane::Reply(_)) {
+                while matches!(self.network_lanes.front(), Some(NetworkLane::Reply(_))) {
+                    self.network_lanes.pop_front();
+                }
+            }
+        }
+        while matches!(self.network_lanes.front(), Some(NetworkLane::ClearRecent)) {
+            self.network_lanes.pop_front();
+            self.recent_nodes.clear();
         }
         // Each queued useful peer gets an independent getMissingNodes-style
         // scan. After the final lane, however, rippled waits for a peer/timer
@@ -807,6 +861,78 @@ impl SessionPlan {
         }
     }
 
+    /// Credits useful data its peer was not asked for. That peer is not asked
+    /// for more now; the next timer tick asks it, and every peer (rippled
+    /// 3.5.0 `InboundLedger::noteProgress`, e6137b4f8d).
+    pub fn note_unrequested_useful_peer(&mut self, peer: PeerId, count: i32) {
+        if count <= 0 {
+            return;
+        }
+        self.ask_on_timer = true;
+        *self.ask_on_timer_peers.entry(peer).or_insert(0) += count;
+        if self.network_lanes.is_empty() {
+            self.hold_unlaned_network = true;
+        }
+    }
+
+    /// Whether a plan turn with no lane must not send its frontier to every
+    /// peer, because only unrequested data opened it.
+    pub const fn holds_unlaned_network(&self) -> bool {
+        self.hold_unlaned_network
+    }
+
+    /// Takes what the timer tick asks, clearing it whether or not the tick
+    /// made progress (rippled `std::exchange(askOnTimer_, false)` and
+    /// `std::exchange(askOnTimerPeers_, {})`). The useful peers are pruned
+    /// with `prune(kReqNodes / 2)` and sampled the most useful first.
+    pub fn take_timer_asks(&mut self) -> TimerAsks {
+        let ask_every_peer = std::mem::replace(&mut self.ask_on_timer, false);
+        let peers = std::mem::take(&mut self.ask_on_timer_peers);
+        let scores = peers
+            .iter()
+            .map(|(peer, count)| InboundLedgerPeerScore {
+                peer_id: peer.get(),
+                useful_count: *count,
+            })
+            .collect::<Vec<_>>();
+        TimerAsks {
+            useful_peers: select_inbound_ledger_useful_peers(&scores, INBOUND_LEDGER_REQ_NODES / 2)
+                .into_iter()
+                .map(PeerId::new)
+                .collect(),
+            ask_every_peer,
+        }
+    }
+
+    /// Queues a progress tick's asks: each useful peer with Reply semantics,
+    /// then, if any, a `ClearRecent` so their nodes stay open, then one blind
+    /// request to `every_peer` if unrequested data made progress.
+    pub fn begin_timer_asks(&mut self, useful_peers: Vec<PeerId>, every_peer: Option<Vec<PeerId>>) {
+        let was_empty = self.network_lanes.is_empty();
+        let asked_useful = !useful_peers.is_empty();
+        self.hold_unlaned_network = false;
+        self.network_lanes
+            .extend(useful_peers.into_iter().map(NetworkLane::Reply));
+        if asked_useful {
+            self.network_lanes.push_back(NetworkLane::ClearRecent);
+        }
+        if let Some(peers) = every_peer.filter(|peers| !peers.is_empty()) {
+            self.network_lanes.push_back(NetworkLane::Broadcast(peers));
+        }
+        // A lane that would start with the marker has nothing to clear: the
+        // tick cleared `recent_nodes` already.
+        while matches!(self.network_lanes.front(), Some(NetworkLane::ClearRecent)) {
+            self.network_lanes.pop_front();
+        }
+        if was_empty && !self.network_lanes.is_empty() && self.engine.is_some() {
+            self.reset_network_epoch();
+            self.engine
+                .as_mut()
+                .expect("engine presence checked before epoch reset")
+                .begin_reply_scan();
+        }
+    }
+
     /// Credits a verified Base/header reply to its responder. The header is
     /// useful acquisition data in rippled and therefore receives Reply
     /// trigger semantics after any asynchronous local reads finish.
@@ -823,6 +949,7 @@ impl SessionPlan {
         added_peers: impl IntoIterator<Item = PeerId>,
     ) {
         self.recent_nodes.clear();
+        self.hold_unlaned_network = false;
         let was_empty = self.network_lanes.is_empty();
         self.network_lanes
             .push_back(NetworkLane::Timeout(existing_peers));
@@ -1003,6 +1130,9 @@ impl SessionPlan {
         self.unemitted_network.clear();
         self.retained_network_cursor = 0;
         self.useful_peer_scores.clear();
+        self.ask_on_timer = false;
+        self.ask_on_timer_peers.clear();
+        self.hold_unlaned_network = false;
         self.network_lanes.clear();
         self.recent_nodes.clear();
         self.engine = None;
@@ -1023,6 +1153,9 @@ impl SessionPlan {
         self.unemitted_network.clear();
         self.retained_network_cursor = 0;
         self.useful_peer_scores.clear();
+        self.ask_on_timer = false;
+        self.ask_on_timer_peers.clear();
+        self.hold_unlaned_network = false;
         self.network_lanes.clear();
         self.recent_nodes.clear();
         self.persistence = SessionPersistence::None;
@@ -1199,6 +1332,9 @@ impl SessionPlan {
                     .and_modify(|current| *current = (*current).max(*count))
                     .or_insert(*count);
             }
+            for (peer, count) in &fed.unrequested_useful_counts {
+                self.note_unrequested_useful_peer(*peer, *count);
+            }
             if self.mailbox.is_empty() && !self.useful_peer_scores.is_empty() {
                 let scores = self
                     .useful_peer_scores
@@ -1209,9 +1345,14 @@ impl SessionPlan {
                     })
                     .collect::<Vec<_>>();
                 self.useful_peer_scores.clear();
+                // A peer asked for the rest here leaves the next tick nothing
+                // to ask for every peer, and is not asked again on it.
+                self.ask_on_timer = false;
+                self.hold_unlaned_network = false;
                 let was_empty = self.network_lanes.is_empty();
                 for peer in select_inbound_ledger_reply_peers(&scores) {
                     let peer = PeerId::new(peer);
+                    self.ask_on_timer_peers.remove(&peer);
                     self.network_lanes.push_back(NetworkLane::Reply(peer));
                 }
                 if was_empty && !self.network_lanes.is_empty() && self.engine.is_some() {
@@ -1563,6 +1704,7 @@ impl SessionPlan {
     /// former resets the inbound timeout, matching rippled.
     fn feed_packet(mut packet: AdmittedLedgerPacket, engine: &mut dyn TreeEngine) -> PacketFeed {
         let peer = packet.peer_id();
+        let requested = packet.requested();
         let kind = match packet.packet().packet_type {
             InboundLedgerDataType::StateNode => TreeKind::State,
             InboundLedgerDataType::TransactionNode => TreeKind::Transaction,
@@ -1610,7 +1752,14 @@ impl SessionPlan {
             fed.attached |= applied.attached();
             fed.useful |= applied.is_useful();
             if applied.is_useful() {
-                fed.useful_peer_counts
+                // Only a peer whose data answers a request is asked for more
+                // after this batch (rippled 3.5.0 `runData`, e6137b4f8d).
+                let counts = if requested {
+                    &mut fed.useful_peer_counts
+                } else {
+                    &mut fed.unrequested_useful_counts
+                };
+                counts
                     .entry(peer)
                     .and_modify(|count| *count = count.saturating_add(1))
                     .or_insert(1);
@@ -1919,6 +2068,12 @@ impl ScriptedEngine {
 impl TreeEngine for ScriptedEngine {
     fn plan_id(&self) -> TreePlanId {
         self.plan_id
+    }
+
+    /// A fresh scan has work while scripted steps remain, as a tree with
+    /// missing nodes does.
+    fn begin_reply_scan(&mut self) {
+        self.runnable_frontier = !self.steps.is_empty();
     }
 
     fn advance(&mut self, _max_new_reads: usize) -> PlanStepOutcome {
@@ -3235,6 +3390,86 @@ mod tests {
         let mut plan = scripted(1, vec![ScriptedStep::Invalid]);
         let turn = plan.run_turn(&mut ctx(s, &mut ids));
         assert_eq!(turn, PlanTurn::Invalid);
+    }
+
+    // rippled 3.5.0 e6137b4f8d `askUsefulPeers`: the timer asks the peers
+    // whose unrequested data made progress, pruned with `prune(kReqNodes / 2)`
+    // and the most useful first; a peer that sent nothing useful is not asked.
+    // The asks are taken once.
+    #[test]
+    fn timer_asks_prune_below_half_the_best_or_six_nodes() {
+        let mut plan = SessionPlan::new(AdmissionBudget::default());
+        assert_eq!(plan.take_timer_asks(), TimerAsks::default());
+
+        plan.note_unrequested_useful_peer(PeerId::new(1), 4);
+        plan.note_unrequested_useful_peer(PeerId::new(1), 8);
+        plan.note_unrequested_useful_peer(PeerId::new(2), 6);
+        plan.note_unrequested_useful_peer(PeerId::new(3), 5);
+        plan.note_unrequested_useful_peer(PeerId::new(4), 0);
+        assert!(plan.holds_unlaned_network());
+        assert_eq!(
+            plan.take_timer_asks(),
+            TimerAsks {
+                useful_peers: vec![PeerId::new(1), PeerId::new(2)],
+                ask_every_peer: true,
+            }
+        );
+        assert_eq!(plan.take_timer_asks(), TimerAsks::default());
+
+        // Below six nodes, half the best decides.
+        plan.note_unrequested_useful_peer(PeerId::new(5), 4);
+        plan.note_unrequested_useful_peer(PeerId::new(6), 2);
+        plan.note_unrequested_useful_peer(PeerId::new(7), 1);
+        assert_eq!(
+            plan.take_timer_asks().useful_peers,
+            vec![PeerId::new(5), PeerId::new(6)]
+        );
+    }
+
+    // rippled `askSample` stops once a useful peer is sent nothing; the
+    // timer's `recentNodes_.clear()` and its ask of every peer still follow.
+    #[test]
+    fn a_useful_peer_sent_nothing_ends_its_sample_but_not_the_broadcast() {
+        let mut plan = SessionPlan::new(AdmissionBudget::default());
+        plan.note_unrequested_useful_peer(PeerId::new(9), 1);
+        let every = vec![PeerId::new(1), PeerId::new(2)];
+        plan.begin_timer_asks(
+            vec![PeerId::new(1), PeerId::new(2), PeerId::new(3)],
+            Some(every.clone()),
+        );
+        assert!(!plan.holds_unlaned_network(), "a lane takes the frontier");
+        assert_eq!(
+            plan.network_lane(),
+            Some(NetworkLane::Reply(PeerId::new(1)))
+        );
+
+        plan.recent_nodes.insert(Uint256::from(1));
+        plan.finish_network_lane(false);
+        assert_eq!(
+            plan.network_lane(),
+            Some(NetworkLane::Reply(PeerId::new(2)))
+        );
+        assert_eq!(
+            plan.recent_nodes.len(),
+            1,
+            "useful peers share recent nodes"
+        );
+
+        plan.finish_network_lane(true);
+        assert_eq!(plan.network_lane(), Some(NetworkLane::Broadcast(every)));
+        assert!(
+            plan.recent_nodes.is_empty(),
+            "the nodes the useful peers were asked for stay open"
+        );
+        plan.finish_network_lane(true);
+        assert_eq!(plan.network_lane(), None);
+
+        // Without useful peers there is no marker to clear.
+        plan.begin_timer_asks(Vec::new(), Some(vec![PeerId::new(4)]));
+        assert_eq!(
+            plan.network_lane(),
+            Some(NetworkLane::Broadcast(vec![PeerId::new(4)]))
+        );
     }
 
     #[test]

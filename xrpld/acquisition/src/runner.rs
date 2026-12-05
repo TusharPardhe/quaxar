@@ -51,7 +51,8 @@ use crate::peer::{
 use crate::phase::{SyncPhase, TransitionFact};
 use crate::plan::{
     MAX_TIMEOUT_REPROBES, NetworkLane, NullPlanSeed, PlanDurabilityOutcome, PlanNetworkNeed,
-    PlanReadOutcome, PlanSeed, PlanTimeout, PlanTurn, PlanWriteOutcome, SessionPlan, TurnContext,
+    PlanReadOutcome, PlanSeed, PlanTimeout, PlanTurn, PlanWriteOutcome, SessionPlan, TimerAsks,
+    TurnContext,
 };
 use crate::session::{CancelReason, FailureReason, SessionPhase, session_phase_transition};
 use crate::target::{AcquireReason, LedgerIdentity, LedgerTarget};
@@ -2457,6 +2458,7 @@ impl CoordinatorRunner {
         // A header packet seeds the uniquely owned engine once. The seed runs
         // outside state mutation and returns an engine or nothing.
         let packet_peer = packet.peer_id();
+        let packet_requested = packet.requested();
         let header = packet.packet().clone();
         let needs_seed = packet.packet().packet_type == ledger::InboundLedgerDataType::Base
             && session_state.plan.engine().is_none();
@@ -2508,7 +2510,16 @@ impl CoordinatorRunner {
         // only when the engine reports a useful SHAMap addition.
         if seeded {
             session_state.plan.note_progress();
-            session_state.plan.note_useful_peer(packet_peer, 1);
+            // rippled 3.5.0 `noteProgress` (e6137b4f8d): only a peer whose
+            // data answers a request is asked for more now; another's useful
+            // data is asked about on the next timer tick.
+            if packet_requested {
+                session_state.plan.note_useful_peer(packet_peer, 1);
+            } else {
+                session_state
+                    .plan
+                    .note_unrequested_useful_peer(packet_peer, 1);
+            }
         }
         // XRPL ledger-data replies do not echo our OperationRef. After the
         // packet has passed exact SessionRef routing and entered this live
@@ -2691,6 +2702,9 @@ impl CoordinatorRunner {
         };
         let timeout_before = session_state.plan.timeouts();
         let no_progress_interval = session_state.plan.take_no_progress_interval();
+        // Taken on every tick, and used only after progress (rippled 3.5.0
+        // `onTimer`, e6137b4f8d).
+        let timer_asks = session_state.plan.take_timer_asks();
         // rippled clears recentNodes_ on every timer tick, including a tick
         // that observed progress. This permits a later trigger to rescan the
         // current tree without retaining a lifetime request-suppression set.
@@ -2729,6 +2743,9 @@ impl CoordinatorRunner {
                 // rebuilding the active traversal. The coordinator does the
                 // same through brokered reprobes plus fresh exact effects.
                 let mut effects = effects;
+                if !no_progress_interval {
+                    self.begin_progress_timer_asks(session, timer_asks);
+                }
                 if no_progress_interval {
                     let reason = self.state.sessions.get(&session).map(|state| state.reason);
                     let peers_before_add = self
@@ -3949,22 +3966,34 @@ impl CoordinatorRunner {
                 let (lane_peers, reply_semantics) = match retained_reply_peer.as_ref() {
                     Some(NetworkLane::Reply(peer)) => (Some(vec![*peer]), true),
                     Some(NetworkLane::Added(peer)) => (Some(vec![*peer]), false),
-                    Some(NetworkLane::Timeout(peers)) => (Some(peers.clone()), false),
-                    None => (None, false),
+                    Some(NetworkLane::Timeout(peers) | NetworkLane::Broadcast(peers)) => {
+                        (Some(peers.clone()), false)
+                    }
+                    Some(NetworkLane::ClearRecent) | None => (None, false),
                 };
                 let request_peers = reply_peer.map(|peer| vec![peer]).or(lane_peers);
+                // With no lane, a frontier only unrequested data opened waits
+                // for the next timer tick's asks (rippled 3.5.0, e6137b4f8d).
+                let held = request_peers.is_none()
+                    && self
+                        .state
+                        .sessions
+                        .get(&session)
+                        .is_some_and(|state| state.plan.holds_unlaned_network());
                 let lane_undeliverable = retained_reply_peer.as_ref().is_some_and(|lane| {
                     let available = self.state.peer_view.peers();
                     match lane {
                         NetworkLane::Reply(peer) | NetworkLane::Added(peer) => {
                             !available.contains(peer)
                         }
-                        NetworkLane::Timeout(peers) => {
+                        NetworkLane::Timeout(peers) | NetworkLane::Broadcast(peers) => {
                             !peers.iter().any(|peer| available.contains(peer))
                         }
+                        NetworkLane::ClearRecent => false,
                     }
                 });
                 let emitted = !lane_undeliverable
+                    && !held
                     && self.emit_next_normal_network_request(
                         session,
                         request_peers,
@@ -3977,12 +4006,14 @@ impl CoordinatorRunner {
                     .get(&session)
                     .is_some_and(|state| state.plan.network_lane_exhausted());
                 if emitted || lane_undeliverable || exhausted {
+                    // rippled `trigger` returned false: nothing was sent.
+                    let sent_nothing = !emitted && !lane_undeliverable;
                     let continue_reply_lanes =
                         self.state
                             .sessions
                             .get_mut(&session)
                             .is_some_and(|session_state| {
-                                session_state.plan.finish_network_lane();
+                                session_state.plan.finish_network_lane(sent_nothing);
                                 session_state.plan.network_lane().is_some()
                                     && session_state.plan.has_runnable_frontier()
                             });
@@ -4880,6 +4911,35 @@ impl CoordinatorRunner {
             TimerKind::AcquireTimeout,
             self.state.budgets.acquire_timeout,
         )));
+    }
+
+    /// rippled 3.5.0 `InboundLedger::onTimer` after progress (e6137b4f8d):
+    /// ask the peers whose unrequested data made the most of it for more
+    /// (`askUsefulPeers`), then, if unrequested data made progress, ask every
+    /// peer being tracked for a few nodes (`trigger(nullptr, Added)`). The
+    /// asks are queued as lanes, which the tick's plan turn sends.
+    fn begin_progress_timer_asks(&mut self, session: SessionRef, asks: TimerAsks) {
+        let Some(state) = self.state.sessions.get_mut(&session) else {
+            return;
+        };
+        // Without a header there is no tree to ask about; the no-progress
+        // tick that follows asks for the header.
+        if state.plan.engine().is_none() || (asks.useful_peers.is_empty() && !asks.ask_every_peer) {
+            return;
+        }
+        let every_peer = asks
+            .ask_every_peer
+            .then(|| state.sent_peers.iter().copied().collect::<Vec<_>>());
+        tracing::debug!(
+            target: "acquisition_trace",
+            event = "progress_timer_asks",
+            session_id = session.session_id().get(),
+            target_hash = %session.target_hash(),
+            useful_peers = asks.useful_peers.len(),
+            ask_every_peer = asks.ask_every_peer,
+            "acquisition trace: progress tick asks peers whose unrequested data was useful"
+        );
+        state.plan.begin_timer_asks(asks.useful_peers, every_peer);
     }
 
     /// Adds at most `TIMEOUT_PEER_ESCALATION` currently available, previously
@@ -9536,6 +9596,142 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// The node requests in `effects`, with each request's query depth: 1 or
+    /// 2 for a Reply ask, 0 for a blind one.
+    fn node_requests_with_depth(effects: &[AcquisitionEffect]) -> Vec<(PeerId, u32)> {
+        effects
+            .iter()
+            .filter_map(|effect| match effect {
+                AcquisitionEffect::SendLedgerRequest(request) => match request.request() {
+                    LedgerDataRequest::GetLedgerNodes { query_depth, .. } => {
+                        Some((request.peer_id(), *query_depth))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn three_step_runner() -> CoordinatorRunner {
+        let budget = BudgetState::new(8, AdmissionBudget::new(4, 1024), Duration::from_secs(1));
+        CoordinatorRunner::with_plan_seed(
+            RunEpoch::new(1),
+            budget,
+            Box::new(ScriptedSeed::new(
+                [3u64, 4, 5]
+                    .map(|hash| {
+                        ScriptedStep::NeedsNetwork(vec![(
+                            SHAMapNodeId::default(),
+                            Uint256::from(hash),
+                        )])
+                    })
+                    .to_vec(),
+            )),
+        )
+    }
+
+    // rippled 3.5.0 e6137b4f8d `noteProgress` and `onTimer`: data a peer was
+    // not asked for is used, but no peer is asked for more until the next
+    // timer tick. That tick, after progress, asks the sender with Reply
+    // semantics, then every peer for a few nodes (`trigger(nullptr, Added)`).
+    #[test]
+    fn unrequested_useful_data_is_asked_about_on_the_progress_tick() {
+        let mut runner = three_step_runner();
+        let _ = runner.handle_event(AcquisitionEvent::Connectivity(
+            PeerAvailabilitySnapshot::new(vec![PeerId::new(1), PeerId::new(2), PeerId::new(3)]),
+        ));
+        let initial = acquire_with_effects(&mut runner, 10);
+        let session = peer_request_session(&initial);
+
+        let effects = runner.handle_event(AcquisitionEvent::PacketAdmitted(
+            admitted_packet_from_peer(session, PeerId::new(3), AdmissionBudget::new(1, 256), 8)
+                .with_requested(false),
+        ));
+        assert!(
+            node_requests_with_depth(&effects).is_empty(),
+            "unrequested data asks no peer at once: {effects:?}"
+        );
+
+        let tick = runner.handle_event(AcquisitionEvent::TimerFired {
+            operation: timer_operation(&initial),
+            timer: TimerKind::AcquireTimeout,
+        });
+        assert_eq!(
+            runner
+                .session(session)
+                .expect("live session")
+                .plan()
+                .timeouts(),
+            0,
+            "the header made progress"
+        );
+        let asks = node_requests_with_depth(&tick);
+        assert_eq!(
+            asks.first(),
+            Some(&(PeerId::new(3), 1)),
+            "the useful sender is asked first, with Reply semantics: {asks:?}"
+        );
+        let blind = asks[1..]
+            .iter()
+            .filter(|(_, depth)| *depth == 0)
+            .map(|(peer, _)| *peer)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            blind,
+            BTreeSet::from([PeerId::new(1), PeerId::new(2), PeerId::new(3)]),
+            "then every peer is asked for a few nodes: {asks:?}"
+        );
+
+        // The asks are taken by the tick: the next one has none to make.
+        let next = runner.handle_event(AcquisitionEvent::TimerFired {
+            operation: timer_operation(&tick),
+            timer: TimerKind::AcquireTimeout,
+        });
+        assert!(
+            !node_requests_with_depth(&next).contains(&(PeerId::new(3), 1)),
+            "{next:?}"
+        );
+    }
+
+    // rippled 3.5.0 e6137b4f8d `runData`: a peer whose data answers a request
+    // is asked for more straight away, and is not asked again on the tick.
+    #[test]
+    fn requested_useful_data_is_asked_about_at_once_and_not_on_the_tick() {
+        let budget = BudgetState::new(8, AdmissionBudget::new(4, 1024), Duration::from_secs(1));
+        let mut runner = CoordinatorRunner::with_plan_seed(
+            RunEpoch::new(1),
+            budget,
+            Box::new(ScriptedSeed::new(vec![ScriptedStep::NeedsNetwork(vec![(
+                SHAMapNodeId::default(),
+                Uint256::from(3),
+            )])])),
+        );
+        let _ = runner.handle_event(AcquisitionEvent::Connectivity(
+            PeerAvailabilitySnapshot::new(vec![PeerId::new(1), PeerId::new(2), PeerId::new(3)]),
+        ));
+        let initial = acquire_with_effects(&mut runner, 10);
+        let session = peer_request_session(&initial);
+
+        let effects = runner.handle_event(AcquisitionEvent::PacketAdmitted(
+            admitted_packet_from_peer(session, PeerId::new(3), AdmissionBudget::new(1, 256), 8)
+                .with_requested(true),
+        ));
+        assert_eq!(
+            node_requests_with_depth(&effects),
+            vec![(PeerId::new(3), 1)]
+        );
+
+        let tick = runner.handle_event(AcquisitionEvent::TimerFired {
+            operation: timer_operation(&initial),
+            timer: TimerKind::AcquireTimeout,
+        });
+        assert!(
+            node_requests_with_depth(&tick).is_empty(),
+            "nothing is left to ask about: {tick:?}"
+        );
     }
 
     #[test]
