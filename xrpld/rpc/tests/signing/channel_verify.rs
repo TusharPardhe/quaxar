@@ -237,3 +237,27 @@ fn channel_verify_rejects_non_string_channel_id_and_signature() {
         "non-string signature must be rejected"
     );
 }
+
+/// rippled 3.5.0 (166263dfb7): a weak (small-order) Ed25519 key is
+/// `publicMalformed`, checked right after the key parses and before the
+/// other fields.
+#[test]
+fn channel_verify_rejects_a_weak_ed25519_key() {
+    let mut weak = vec![0xED, 0x01];
+    weak.extend([0u8; 31]);
+    for public_key in [str_hex(&weak), encode_account_public_base58(&weak)] {
+        let result = do_channel_verify(&object([
+            ("public_key", JsonValue::String(public_key)),
+            ("channel_id", JsonValue::Unsigned(7)),
+            ("amount", JsonValue::String("1".to_owned())),
+            ("signature", JsonValue::String("00".to_owned())),
+        ]));
+        let JsonValue::Object(result) = result else {
+            panic!("expected object");
+        };
+        assert_eq!(
+            result.get("error"),
+            Some(&JsonValue::String("publicMalformed".to_owned()))
+        );
+    }
+}
