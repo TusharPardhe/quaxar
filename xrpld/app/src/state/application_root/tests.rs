@@ -7065,3 +7065,54 @@ fn closed_ledger_fee_sample_uses_parent_batch_fee_level_for_inners() {
         "the outer Batch and its four inners are sampled at the Batch level"
     );
 }
+
+/// rippled 3.5.0 cddc9cef27 `collectFeeLevels`: a transaction whose Fee is not
+/// XRP (temBAD_FEE) is left out of the sample instead of throwing out of the
+/// whole update, and inners whose outer Batch was left out are skipped too.
+#[test]
+fn closed_ledger_fee_sample_skips_a_non_native_fee_and_its_inners() {
+    let alice = AccountID::from_array([0x6E; 20]);
+    let bob = AccountID::from_array([0x6F; 20]);
+    let ledger = ledger_view(10, alice, 1, &[]);
+    let seq = ledger.header().seq;
+    let iou_fee = STAmount::from_iou_amount(
+        get_field_by_symbol("sfFee"),
+        protocol::IOUAmount::from_parts(10, 0).expect("iou"),
+        protocol::Issue::new(protocol::currency_from_string("USD"), bob),
+    );
+    let bad_fee = Arc::new(STTx::new(TxType::ACCOUNT_SET, |tx| {
+        tx.set_account_id(get_field_by_symbol("sfAccount"), bob);
+        tx.set_field_amount(get_field_by_symbol("sfFee"), iou_fee.clone());
+        tx.set_field_u32(get_field_by_symbol("sfSequence"), 1);
+    }));
+    let good = Arc::new(STTx::new(TxType::ACCOUNT_SET, |tx| {
+        tx.set_account_id(get_field_by_symbol("sfAccount"), bob);
+        tx.set_field_amount(
+            get_field_by_symbol("sfFee"),
+            STAmount::new_native(10, false),
+        );
+        tx.set_field_u32(get_field_by_symbol("sfSequence"), 2);
+    }));
+    let inners = (2..4)
+        .map(|sequence| batch_policy_inner(alice, sequence))
+        .collect::<Vec<_>>();
+    let mut batch = batch_policy_batch(alice, &inners);
+    batch.set_field_amount(get_field_by_symbol("sfFee"), iou_fee);
+    let batch = Arc::new(batch);
+    let batch_id = batch.get_transaction_id();
+
+    let mut entries = vec![
+        (bad_fee, protocol::TxMeta::new(Uint256::from_u64(1), seq)),
+        (good, protocol::TxMeta::new(Uint256::from_u64(2), seq)),
+        (Arc::clone(&batch), protocol::TxMeta::new(batch_id, seq)),
+    ];
+    for inner in inners {
+        let mut meta = protocol::TxMeta::new(inner.get_transaction_id(), seq);
+        meta.set_parent_batch_id(Some(batch_id));
+        entries.push((Arc::new(inner), meta));
+    }
+
+    let (count, levels) = super::closed_ledger_fee_sample_from_entries(&ledger, entries);
+    assert_eq!(count, 5);
+    assert_eq!(levels.len(), 1, "only the XRP-fee transaction is sampled");
+}

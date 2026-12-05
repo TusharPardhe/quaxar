@@ -1476,6 +1476,39 @@ impl Ledger {
         Ok(snapshot)
     }
 
+    /// rippled 3.5.0 `collectFeeLevels` (cddc9cef27) walks the transaction
+    /// map and parses each leaf under its own `try`, so one leaf that does
+    /// not parse is left out instead of aborting the walk. This returns one
+    /// entry per leaf: the decoded transaction or why it did not decode. A
+    /// traversal failure (a missing node) still fails the whole walk.
+    pub fn tx_snapshot_per_leaf(
+        &self,
+    ) -> Result<Vec<Result<LedgerTxRead, LedgerTxReadError>>, TraversalError> {
+        let mut stack: Vec<NodePathEntry> = Vec::new();
+        let mut snapshot = Vec::new();
+        let mut current = self.tx_map.peek_first_item(&mut stack, &mut |_| None)?;
+
+        while let Some(node) = current {
+            if !node.is_leaf() {
+                break;
+            }
+
+            let item = node
+                .peek_item()
+                .expect("ledger tx snapshot leaf nodes should carry an item");
+            match decode_tx_node(self.header.seq, &node) {
+                Ok(Some(decoded)) => snapshot.push(Ok(decoded)),
+                Ok(None) => {}
+                Err(error) => snapshot.push(Err(error)),
+            }
+            current = self
+                .tx_map
+                .peek_next_item(item.key(), &mut stack, &mut |_| None)?;
+        }
+
+        Ok(snapshot)
+    }
+
     pub fn tx_snapshot_with_family<CLOCK, S, FB, F, MR, NS>(
         &self,
         family: &SHAMapFamily<CLOCK, S, FB, F, MR, NS>,
