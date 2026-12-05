@@ -21,7 +21,8 @@ use super::{
     InboundLedgerDataType, InboundLedgerLocal, InboundLedgerNodeData, InboundLedgerPacket,
     InboundLedgerPacketShape, InboundLedgerPeerScore, InboundLedgerPlannerState, Ledger,
     NullInboundLedgerJournal, ProtocolPayload, SyncTree, TM_GET_OBJECT_BY_HASH_STATE_NODE,
-    TreeKind, sample_peer_ids, sample_peer_ids_with,
+    TreeKind, sample_peer_ids, sample_peer_ids_with, select_inbound_ledger_reply_peers,
+    select_inbound_ledger_useful_peers,
 };
 use crate::LedgerHeader;
 use protocol::XRP_LEDGER_EARLIEST_FEES;
@@ -102,6 +103,47 @@ fn sample_peer_ids_returns_all_candidates_when_limit_covers_them() {
     ];
 
     assert_eq!(sample_peer_ids(&scores, 6), vec![11, 22]);
+}
+
+fn scores(counts: &[(u64, i32)]) -> Vec<InboundLedgerPeerScore> {
+    counts
+        .iter()
+        .map(|&(peer_id, useful_count)| InboundLedgerPeerScore {
+            peer_id,
+            useful_count,
+        })
+        .collect()
+}
+
+/// rippled 3.5.0 `askSample` (e6137b4f8d): the sampled peers are asked the
+/// most useful first, equally useful peers in sampled order.
+#[test]
+fn sampled_peers_are_asked_the_most_useful_first() {
+    let sampled = sample_peer_ids(&scores(&[(11, 3), (22, 9), (33, 5), (44, 9)]), 6);
+    assert_eq!(sampled, vec![22, 44, 33, 11]);
+
+    let mut picks = [0usize, 0, 0].into_iter();
+    let sampled = sample_peer_ids_with(&scores(&[(1, 2), (2, 7), (3, 4), (4, 8)]), 3, &mut |_| {
+        picks.next().expect("enough draws")
+    });
+    // Draws 1, then 4 (swapped into 0), then 3: asked as 4, 3, 1.
+    assert_eq!(sampled, vec![4, 3, 1]);
+}
+
+/// rippled `PeerDataCounts::prune()`: a peer that sent less than half as many
+/// useful nodes as the best is not asked for more; `prune(kReqNodes / 2)`, as
+/// the timer uses, keeps a peer that sent half a blind request's nodes.
+#[test]
+fn useful_peers_are_pruned_below_half_the_best_or_the_threshold() {
+    let counts = scores(&[(1, 100), (2, 50), (3, 49), (4, 6), (5, 5)]);
+    assert_eq!(select_inbound_ledger_reply_peers(&counts), vec![1, 2]);
+    assert_eq!(
+        select_inbound_ledger_useful_peers(&counts, super::INBOUND_LEDGER_REQ_NODES / 2),
+        vec![1, 2, 3, 4]
+    );
+    assert_eq!(super::INBOUND_LEDGER_REQ_NODES, 12);
+    // A peer that sent nothing useful is never asked.
+    assert!(select_inbound_ledger_reply_peers(&scores(&[(9, 0)])).is_empty());
 }
 
 #[test]

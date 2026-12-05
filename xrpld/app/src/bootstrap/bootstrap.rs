@@ -2273,10 +2273,12 @@ fn run_start_mode_consensus_loop(
                     }
                     0..=2 => {
                         // The data is used whether or not it answers a request
-                        // made of its sender (rippled e6137b4f8d).
-                        if let Some(requests) = sender.as_ref().and_then(|peer| peer.requests()) {
-                            let _requested = requests.consume_ledger_data_request(hash);
-                        }
+                        // made of its sender, but only a sender it answers is
+                        // asked for more straight away (rippled e6137b4f8d).
+                        let requested = sender
+                            .as_ref()
+                            .and_then(|peer| peer.requests())
+                            .is_some_and(|requests| requests.consume_ledger_data_request(hash));
                         // M4.2-C3: coordinator-owned sessions admit and route
                         // through the coordinator first. The coordinator
                         // enforces the bounded packet/byte budget and enqueues
@@ -2288,7 +2290,7 @@ fn run_start_mode_consensus_loop(
                         if router_shared_inbound.coordinator_installed() {
                             use crate::ledger::inbound_ledgers::CoordinatorLedgerDataDisposition;
                             let disposition = router_shared_inbound
-                                .coordinator_route_ledger_data(peer_id, &message);
+                                .coordinator_route_ledger_data(peer_id, &message, requested);
                             match disposition {
                                 // No coordinator route: fall through only to
                                 // the rippled-equivalent unmatched treatment.
@@ -8371,7 +8373,7 @@ mod tests {
                     }
                 };
                 let mut message = reply(itype);
-                message.request_cookie = Some(requester.id().into());
+                message.request_cookie = Some(requester.id());
                 super::relay_ledger_data_reply(find, sender.id(), requester.id(), message);
             };
 

@@ -236,11 +236,17 @@ pub struct AdmittedLedgerPacket {
     lease: AdmissionLease,
     peer_id: PeerId,
     packet: InboundLedgerPacket,
+    /// Whether the packet answers a request this node made of `peer_id`
+    /// (rippled 3.5.0 `InboundLedger::gotData(.., requested)`, e6137b4f8d).
+    requested: bool,
 }
 
 impl PartialEq for AdmittedLedgerPacket {
     fn eq(&self, other: &Self) -> bool {
-        self.lease == other.lease && self.peer_id == other.peer_id && self.packet == other.packet
+        self.lease == other.lease
+            && self.peer_id == other.peer_id
+            && self.packet == other.packet
+            && self.requested == other.requested
     }
 }
 
@@ -266,7 +272,23 @@ impl AdmittedLedgerPacket {
             lease,
             peer_id,
             packet,
+            requested: true,
         })
+    }
+
+    /// Marks whether the packet answers a request made of its peer. A packet
+    /// is taken as requested unless this says otherwise.
+    #[must_use]
+    pub fn with_requested(mut self, requested: bool) -> Self {
+        self.requested = requested;
+        self
+    }
+
+    /// Whether the packet answers a request this node made of its peer. Only
+    /// such a packet's peer is asked for more as soon as it is processed; a
+    /// peer whose unrequested data was useful is asked on the next timer tick.
+    pub const fn requested(&self) -> bool {
+        self.requested
     }
 
     /// Settles the consumed reservation exactly once. This is the only public
