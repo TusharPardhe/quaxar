@@ -509,3 +509,19 @@ fn sweep_bounds_built_and_validated_bookkeeping_like_rippled() {
     assert!(history.consensus_entry(1_000).is_some());
     assert!(history.consensus_entry(1).is_none());
 }
+
+/// rippled 3.5.0 599c4f6582 hardened mismatch logging against transactions
+/// whose metadata cannot be parsed. quaxar's mismatch analysis reads the
+/// maps through `decode_transaction_md_item`, which returns an error for an
+/// unparsable leaf instead of unwinding, and `handle_mismatch` logs
+/// "MISMATCH transaction maps unreadable".
+#[test]
+fn an_unparsable_transaction_leaf_is_an_error_not_a_panic() {
+    for payload in [vec![0xFF; 3], vec![0x02, 0x12, 0x00, 0x05, 0x00]] {
+        let item = SHAMapItem::new(Uint256::from_array([0x5A; 32]), payload);
+        let decoded = catch_unwind(AssertUnwindSafe(|| {
+            ledger::decode_transaction_md_item(7, &item)
+        }));
+        assert!(matches!(decoded, Ok(Err(_))), "{decoded:?}");
+    }
+}
