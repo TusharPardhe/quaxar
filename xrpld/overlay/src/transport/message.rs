@@ -16,9 +16,6 @@ use crate::traffic_count::TrafficCategory;
 
 pub const MAXIMUM_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 
-/// The largest payload a frame header can describe (`compression::kMaxPayloadBytes`).
-pub const MAX_PAYLOAD_BYTES: usize = 0x03FF_FFFF;
-const _: () = assert!(MAXIMUM_MESSAGE_SIZE == MAX_PAYLOAD_BYTES + 1);
 
 // A TMManifests frame carries every trusted manifest plus the bounded
 // untrusted tail. Bound it before decompression and protobuf decoding so an
@@ -271,7 +268,7 @@ impl Message {
 
         // A payload larger than the header can describe is not serialized,
         // and the message is not sent.
-        if message_bytes > MAX_PAYLOAD_BYTES {
+        if message_bytes > MAX_PAYLOAD_BYTES as usize {
             return Self {
                 inner: Arc::new(MessageInner {
                     category: TrafficCategory::categorize(&protocol, false),
@@ -911,8 +908,8 @@ mod tests {
     // describe is not serialized, rather than framed with a masked size.
     #[test]
     fn payload_too_large_to_frame_is_not_serialized() {
-        let message = ledger_data_with_node_bytes(super::MAX_PAYLOAD_BYTES);
-        assert!(message.protocol().payload.encoded_len() > super::MAX_PAYLOAD_BYTES);
+        let message = ledger_data_with_node_bytes(super::MAX_PAYLOAD_BYTES as usize);
+        assert!(message.protocol().payload.encoded_len() > super::MAX_PAYLOAD_BYTES as usize);
         assert!(message.oversized());
         assert_eq!(message.get_buffer_size(), 0);
         assert!(message.get_buffer(Compressed::On).is_empty());
