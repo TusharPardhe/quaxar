@@ -1914,9 +1914,11 @@ fn validate_loan_set_preflight(tx: &STTx, rules: &Rules) -> NotTec {
             // together take 100% or more of every overpayment. Both rates are
             // range-checked, so the sum cannot overflow.
             let rate = |name: &'static str| {
-                present(name)
-                    .then(|| u64::from(tx.get_field_u32(field(name))))
-                    .unwrap_or(0)
+                if present(name) {
+                    u64::from(tx.get_field_u32(field(name)))
+                } else {
+                    0
+                }
             };
             rate_valid("sfOverpaymentInterestRate")
                 && !(rules.enabled(&protocol::fix_cleanup_3_5_0())

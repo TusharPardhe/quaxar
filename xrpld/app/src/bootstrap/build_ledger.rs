@@ -1395,7 +1395,7 @@ pub fn build_ledger_from_consensus_with_network_id(
                 let committed = match commit_closed_transaction_metadata(
                     view,
                     &mut outcome,
-                    &sttx,
+                    sttx,
                     txn_type,
                     apply_flags,
                     node_network_id,
