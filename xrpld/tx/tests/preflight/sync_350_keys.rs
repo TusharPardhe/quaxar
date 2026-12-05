@@ -471,3 +471,67 @@ fn escrow_finish_malformed_fulfillment_is_malformed_with_cleanup() {
         Ter::TEM_MALFORMED
     );
 }
+
+/// rippled cea79d0174 LoanValidation_test
+/// testOverpaymentChargesConsumeOverpayment: with tfLoanOverpayment,
+/// OverpaymentInterestRate + OverpaymentFee >= 100% is temINVALID under
+/// fixCleanup3_5_0.
+#[test]
+fn loan_set_rejects_overpayment_charges_of_100_percent_or_more() {
+    let base = [
+        protocol::feature_id("LendingProtocol"),
+        protocol::feature_id("SingleAssetVault"),
+        protocol::feature_id("MPTokensV1"),
+    ];
+    let with_fix = Rules::new(base.iter().copied().chain([fix_cleanup_3_5_0()]));
+    let without_fix = Rules::new(base);
+    let loan_set = |flags: u32, interest: u32, fee: u32| {
+        ordinary_tx(TxType::LOAN_SET, move |tx| {
+            tx.set_field_u32(sf("sfFlags"), flags);
+            tx.set_field_h256(
+                sf("sfLoanBrokerID"),
+                basics::base_uint::Uint256::from_array([0x42; 32]),
+            );
+            tx.set_field_number(
+                sf("sfPrincipalRequested"),
+                protocol::STNumber::from(basics::number::NumberParts::from_i64(100_000_000)),
+            );
+            tx.set_field_u32(sf("sfOverpaymentInterestRate"), interest);
+            tx.set_field_u32(sf("sfOverpaymentFee"), fee);
+            let mut signature = STObject::new(sf("sfCounterpartySignature"));
+            signature.set_field_vl(sf("sfSigningPubKey"), &good_ed25519());
+            signature.set_field_vl(sf("sfTxnSignature"), &[1; 64]);
+            tx.set_field_object(sf("sfCounterpartySignature"), signature);
+        })
+    };
+    let overpayment = protocol::LOAN_OVERPAYMENT_FLAG;
+    for (interest, fee) in [
+        (50_000, 50_000),
+        (0, 100_000),
+        (100_000, 0),
+        (100_000, 100_000),
+    ] {
+        let tx = loan_set(overpayment, interest, fee);
+        assert_eq!(
+            validate_sttx_transaction_preflight_with_rules(&tx, &with_fix),
+            Ter::TEM_INVALID,
+            "{interest} + {fee}"
+        );
+        assert_eq!(
+            validate_sttx_transaction_preflight_with_rules(&tx, &without_fix),
+            Ter::TES_SUCCESS
+        );
+    }
+    // Just below 100%, and without tfLoanOverpayment the rates are unused.
+    assert_eq!(
+        validate_sttx_transaction_preflight_with_rules(
+            &loan_set(overpayment, 50_000, 49_999),
+            &with_fix
+        ),
+        Ter::TES_SUCCESS
+    );
+    assert_eq!(
+        validate_sttx_transaction_preflight_with_rules(&loan_set(0, 100_000, 100_000), &with_fix),
+        Ter::TES_SUCCESS
+    );
+}

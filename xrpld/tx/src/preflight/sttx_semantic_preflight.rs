@@ -1892,7 +1892,22 @@ fn validate_loan_set_preflight(tx: &STTx, rules: &Rules) -> NotTec {
         || rate_valid("sfOverpaymentFee"),
         || rate_valid("sfLateInterestRate"),
         || rate_valid("sfCloseInterestRate"),
-        || rate_valid("sfOverpaymentInterestRate"),
+        || {
+            // rippled cea79d0174: right after the OverpaymentInterestRate range
+            // check, and with the same temINVALID, fixCleanup3_5_0 rejects a
+            // tfLoanOverpayment loan whose overpayment interest and fee
+            // together take 100% or more of every overpayment. Both rates are
+            // range-checked, so the sum cannot overflow.
+            let rate = |name: &'static str| {
+                present(name)
+                    .then(|| u64::from(tx.get_field_u32(field(name))))
+                    .unwrap_or(0)
+            };
+            rate_valid("sfOverpaymentInterestRate")
+                && !(rules.enabled(&protocol::fix_cleanup_3_5_0())
+                    && tx.get_flags() & protocol::LOAN_OVERPAYMENT_FLAG != 0
+                    && rate("sfOverpaymentInterestRate") + rate("sfOverpaymentFee") >= 100_000)
+        },
         || !present("sfPaymentTotal") || tx.get_field_u32(field("sfPaymentTotal")) > 0,
         || interval.is_none_or(|value| value >= 60),
         || {
