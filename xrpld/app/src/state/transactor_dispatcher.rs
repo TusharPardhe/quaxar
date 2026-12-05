@@ -225,7 +225,7 @@ fn check_amm_mptokens_v2_gate<V: ledger::ApplyView>(view: &V, assets: &[Asset]) 
     Ter::TES_SUCCESS
 }
 
-fn account_holds_amm_asset<V: ledger::ApplyView>(
+pub(crate) fn account_holds_amm_asset<V: ledger::ApplyView>(
     view: &V,
     account: &AccountID,
     asset: Asset,

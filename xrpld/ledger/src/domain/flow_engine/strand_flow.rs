@@ -8,7 +8,7 @@
 use super::steps::{FlowStep, StepAmount, StepAmounts, StepContext};
 use super::{AmmContext, FlowResult, SelfCrossCancellation, Strand};
 use crate::domain::ripple_calc::OfferCrossing;
-use crate::{ApplyView, FlowSandbox, ViewError};
+use crate::{ApplyView, FlowSandbox, ReadView, ViewError};
 use protocol::{AccountID, Quality, STAmount, Ter};
 use std::{cell::Cell, rc::Rc};
 
@@ -28,6 +28,11 @@ struct ReverseProbe {
 struct SingleStrandResult {
     amounts: Option<(STAmount, STAmount, bool)>,
     offers_used: u32,
+    /// rippled 7307ec8041: a failed strand still reports inactive steps.
+    failed_inactive: bool,
+    /// The strand filled, but below the quality limit (rippled "Path
+    /// rejected by limitQuality"), which is not a failed strand.
+    rejected_by_quality: bool,
 }
 
 /// Execute strands to deliver the requested amount.
@@ -63,6 +68,10 @@ pub fn execute_strands<V: ApplyView>(
     // The aggregate flow is also transactional. Individual chosen strands
     // apply only to this sandbox; an overall PATH_PARTIAL/PATH_DRY drops all
     // of them exactly as rippled's finishFlow drops its returned sandbox.
+    // rippled 5bdfe63291: the pass sums check issued overflow only under
+    // fixCleanup3_5_0.
+    let fix_cleanup_3_5_0 = view.rules().enabled(&protocol::fix_cleanup_3_5_0());
+    let check_iou = fix_cleanup_3_5_0;
     let mut aggregate = FlowSandbox::new(view);
     let mut remaining_out = deliver.clone();
     let mut remaining_in = send_max.cloned();
@@ -127,6 +136,7 @@ pub fn execute_strands<V: ApplyView>(
             self_cross_cancellation: self_cross_cancellation.clone(),
             amm_context: amm_context.clone(),
             offer_usage: Rc::new(Cell::new(0)),
+            step_inactive: Rc::new(Cell::new(false)),
             previous_redeems: Rc::new(Cell::new(false)),
             previous_line_quality_in: Rc::new(Cell::new(protocol::QUALITY_ONE)),
             has_previous_step: Rc::new(Cell::new(false)),
@@ -159,6 +169,16 @@ pub fn execute_strands<V: ApplyView>(
         amm_context.set_multi_path(candidates.len() > 1);
 
         let mut applied = false;
+        // rippled 4f1af6369d `checkFunds`: whether a pass before this one was
+        // taken, so the flow sandbox no longer holds the starting balances.
+        let had_prior_pass = !saved_outs.is_empty();
+        // rippled 7307ec8041: a strand ranked by unusable offers at a book
+        // tip consumes nothing. The pass ends without a fill, those offers are
+        // removed, and the next pass ranks the strands again. A pass that
+        // starts over the offer budget may still fill but does not rank the
+        // strands again, so at most one pass runs over budget.
+        let budget_left = offers_considered < MAX_OFFERS_TO_CONSIDER;
+        let mut retried = false;
         // rippled builds the next iteration's `next_` ordering from the
         // selection: dry/zero strands are dropped, and on a successful pick
         // the order becomes [selected (unless inactive), then the remaining
@@ -219,6 +239,9 @@ pub fn execute_strands<V: ApplyView>(
             // No mutation reaches `view` unless this candidate produced a
             // valid amount and was selected below.
             amm_context.clear();
+            if let Some(cancellation) = self_cross_cancellation.as_ref() {
+                cancellation.begin_strand();
+            }
             let result = match execute_single_strand(
                 &mut aggregate,
                 strand,
@@ -243,6 +266,30 @@ pub fn execute_strands<V: ApplyView>(
             };
 
             offers_considered = offers_considered.saturating_add(result.offers_used);
+            // rippled 7307ec8041: with more than one strand, a strand that
+            // removed offers but filled nothing may have been ranked by a tip
+            // it could not fill. Rank again before treating it as dry. Every
+            // such pass removes an offer, so this terminates.
+            let failed = match &result.amounts {
+                None => !result.rejected_by_quality,
+                Some((_, amount_out, _)) => amount_out.signum() <= 0,
+            };
+            if failed
+                && fix_cleanup_3_5_0
+                && amm_context.multi_path()
+                && budget_left
+                && !result.failed_inactive
+                && self_cross_cancellation
+                    .as_ref()
+                    .is_some_and(SelfCrossCancellation::strand_recorded)
+            {
+                tracing::trace!(target: "ledger", "Unusable tip, strands ranked again next pass");
+                for (remaining_index, _) in candidates.iter().skip(candidate_position) {
+                    next_order.push(*remaining_index);
+                }
+                retried = true;
+                break;
+            }
             let Some((amount_in, amount_out, inactive)) = result.amounts else {
                 // Dry strand: rippled drops it from `next_` (not carried).
                 continue;
@@ -255,8 +302,8 @@ pub fn execute_strands<V: ApplyView>(
             insert_sorted(&mut saved_ins, amount_in);
             insert_sorted(&mut saved_outs, amount_out);
             let (Some(sum_in), Some(sum_out)) = (
-                sum_sorted(&saved_ins, &total_in),
-                sum_sorted(&saved_outs, &total_out),
+                sum_sorted(&saved_ins, &total_in, check_iou),
+                sum_sorted(&saved_outs, &total_out, check_iou),
             ) else {
                 return FlowResult {
                     ter: Ter::TEC_PATH_DRY,
@@ -288,19 +335,41 @@ pub fn execute_strands<V: ApplyView>(
 
         // rippled StrandFlow: once the pass is applied, delete every offer
         // the pass marked for removal (`ofrsToRm`) from the flow sandbox,
-        // even when the strand that found it was dry.
+        // even when the strand that found it was dry. rippled 4f1af6369d:
+        // once an earlier pass was taken (`checkFunds`), an offer whose
+        // removal may be caused by those passes is removed only on success.
         if let Some(cancellation) = self_cross_cancellation.as_ref() {
-            let ter = cancellation.delete_iteration_offers(&mut aggregate);
-            if ter != Ter::TES_SUCCESS {
-                return FlowResult {
-                    ter,
-                    actual_in: total_in.zeroed(),
-                    actual_out: total_out.zeroed(),
-                };
+            let check_funds = had_prior_pass && fix_cleanup_3_5_0;
+            for offer_key in cancellation.take_iteration_keys() {
+                if check_funds {
+                    match removal_caused_by_prior_passes(&mut aggregate, offer_key) {
+                        Ok(true) => cancellation.keep_only_on_success(offer_key),
+                        Ok(false) => {}
+                        Err(_) => {
+                            return FlowResult {
+                                ter: Ter::TEF_BAD_LEDGER,
+                                actual_in: total_in.zeroed(),
+                                actual_out: total_out.zeroed(),
+                            };
+                        }
+                    }
+                }
+                let ter = delete_offer_if_present(&mut aggregate, offer_key);
+                if ter != Ter::TES_SUCCESS {
+                    return FlowResult {
+                        ter,
+                        actual_in: total_in.zeroed(),
+                        actual_out: total_out.zeroed(),
+                    };
+                }
             }
+            cancellation.end_pass();
         }
 
-        if !applied || offers_considered >= MAX_OFFERS_TO_CONSIDER {
+        // rippled 7307ec8041: a retried pass fills nothing, so neither the
+        // dry check nor the offer cap ends the payment on it. The next pass
+        // cannot retry once the budget is spent.
+        if !retried && (!applied || offers_considered >= MAX_OFFERS_TO_CONSIDER) {
             break;
         }
     }
@@ -369,6 +438,70 @@ fn finish_flow_assets(
     result
 }
 
+/// `offerDelete(sb, ...)` for an offer still in the flow sandbox.
+fn delete_offer_if_present<V: ApplyView>(
+    view: &mut V,
+    offer_key: basics::base_uint::Uint256,
+) -> Ter {
+    match view.peek(protocol::offer_keylet_from_key(offer_key)) {
+        Ok(Some(offer)) => match crate::offer_helpers::offer_delete(view, offer) {
+            Ok(ter) => ter,
+            Err(_) => Ter::TEF_BAD_LEDGER,
+        },
+        Ok(None) => Ter::TES_SUCCESS,
+        Err(_) => Ter::TEF_BAD_LEDGER,
+    }
+}
+
+/// rippled `isRemovalCausedByPriorPasses` (4f1af6369d, 0641a6607a): whether
+/// an offer a strand marked for removal may be removable only because of the
+/// passes already taken, which are in the flow sandbox and not in its base
+/// view: the owner's funds for the offer's TakerGets differ between the two
+/// (read the way OfferStream reads them), or the owner is authorized for an
+/// LPToken's pool assets in the base view and not in the sandbox. An expired
+/// offer, or one not in the base view, reports false.
+fn removal_caused_by_prior_passes<V: ApplyView>(
+    sandbox: &mut FlowSandbox<'_, V>,
+    offer_key: basics::base_uint::Uint256,
+) -> Result<bool, ViewError> {
+    if !sandbox.rules().enabled(&protocol::fix_cleanup_3_5_0()) {
+        return Ok(false);
+    }
+    let base = sandbox.parent_mut();
+    let Some(offer) = base.read(protocol::offer_keylet_from_key(offer_key))? else {
+        return Ok(false);
+    };
+    let expiration = protocol::get_field_by_symbol("sfExpiration");
+    if offer.is_field_present(expiration)
+        && base.parent_close_time().as_seconds() >= offer.get_field_u32(expiration)
+    {
+        return Ok(false);
+    }
+    let owner = offer.get_account_id(protocol::get_field_by_symbol("sfAccount"));
+    let taker_gets = offer.get_field_amount(protocol::get_field_by_symbol("sfTakerGets"));
+    let taker_pays = offer.get_field_amount(protocol::get_field_by_symbol("sfTakerPays"));
+    let base_funds =
+        crate::domain::ripple_calc::book_step::get_owner_funds(base, &owner, &taker_gets)?;
+    let lp_token_authorized = |view: &dyn ReadView, amount: &STAmount| match amount.asset() {
+        protocol::Asset::Issue(issue) if !issue.native() => Ok(
+            crate::mptoken_helpers::check_lp_token_authorization(view, &owner, &issue)?
+                == Ter::TES_SUCCESS,
+        ),
+        _ => Ok::<bool, ViewError>(true),
+    };
+    let base_authorized = [
+        lp_token_authorized(&*base, &taker_gets)?,
+        lp_token_authorized(&*base, &taker_pays)?,
+    ];
+    let funds =
+        crate::domain::ripple_calc::book_step::get_owner_funds(sandbox, &owner, &taker_gets)?;
+    if base_funds != funds {
+        return Ok(true);
+    }
+    Ok((base_authorized[0] && !lp_token_authorized(&*sandbox, &taker_gets)?)
+        || (base_authorized[1] && !lp_token_authorized(&*sandbox, &taker_pays)?))
+}
+
 fn insert_sorted(amounts: &mut Vec<STAmount>, amount: STAmount) {
     let index = amounts.partition_point(|saved| saved <= &amount);
     amounts.insert(index, amount);
@@ -376,12 +509,15 @@ fn insert_sorted(amounts: &mut Vec<STAmount>, amount: STAmount) {
 
 /// Sum the retained pass amounts smallest-first. rippled 578224f2e6: `None`
 /// when an integral aggregate overflows; callers treat that as a dry path.
-fn sum_sorted(amounts: &[STAmount], zero: &STAmount) -> Option<STAmount> {
+/// rippled 5bdfe63291: an issued aggregate overflow is also `None` when
+/// `check_iou` (fixCleanup3_5_0) is set; otherwise it panics as before.
+fn sum_sorted(amounts: &[STAmount], zero: &STAmount, check_iou: bool) -> Option<STAmount> {
     let Some((first, rest)) = amounts.split_first() else {
         return Some(zero.zeroed());
     };
-    rest.iter()
-        .try_fold(first.clone(), |sum, amount| protocol::checked_step_add(&sum, amount))
+    rest.iter().try_fold(first.clone(), |sum, amount| {
+        protocol::checked_step_add(&sum, amount, check_iou)
+    })
 }
 
 fn incomplete_offer_crossing_result(
@@ -415,9 +551,12 @@ fn incomplete_offer_crossing_result(
     None
 }
 
-/// Run one strand against two nested sandboxes: a discarded reverse probe and
-/// a fresh final sandbox.  This reset is the Rust equivalent of rippled's
-/// `sb.emplace(&baseView)` when a limiting step is discovered.
+/// Run one strand. rippled's single-strand `flow()` catches a
+/// `FlowException` (a step's `tec` failure such as `tecPATH_DRY` from
+/// `checkedStepAdd`, or `tecINTERNAL`) and returns a failed `StrandResult`
+/// that keeps the strand's `ofrsToRm`: the strand is dry and the other
+/// strands of the pass still run. Ledger read failures still abort the flow.
+#[allow(clippy::too_many_arguments)]
 fn execute_single_strand<V: ApplyView>(
     parent: &mut V,
     strand: &Strand,
@@ -432,6 +571,60 @@ fn execute_single_strand<V: ApplyView>(
     adjusted_remaining_out: bool,
 ) -> Result<SingleStrandResult, Ter> {
     let offer_usage = Rc::new(Cell::new(0));
+    let step_inactive = Rc::new(Cell::new(false));
+    match execute_single_strand_inner(
+        parent,
+        strand,
+        max_in,
+        requested_out,
+        strand_src,
+        strand_dst,
+        offer_crossing,
+        quality_threshold,
+        self_cross_cancellation.clone(),
+        amm_context,
+        adjusted_remaining_out,
+        &offer_usage,
+        &step_inactive,
+    ) {
+        Err(ter) if protocol::is_tec_claim(ter) => {
+            // Offers the stream judged before the exception stay marked.
+            if let Some(cancellation) = self_cross_cancellation.as_ref() {
+                let resolved = cancellation.resolve_funding_against(parent);
+                if resolved != Ter::TES_SUCCESS {
+                    return Err(resolved);
+                }
+            }
+            Ok(SingleStrandResult {
+                amounts: None,
+                offers_used: offer_usage.get(),
+                failed_inactive: step_inactive.get(),
+                rejected_by_quality: false,
+            })
+        }
+        result => result,
+    }
+}
+
+/// Run one strand against two nested sandboxes: a discarded reverse probe and
+/// a fresh final sandbox.  This reset is the Rust equivalent of rippled's
+/// `sb.emplace(&baseView)` when a limiting step is discovered.
+#[allow(clippy::too_many_arguments)]
+fn execute_single_strand_inner<V: ApplyView>(
+    parent: &mut V,
+    strand: &Strand,
+    max_in: Option<&STAmount>,
+    requested_out: &STAmount,
+    strand_src: &AccountID,
+    strand_dst: &AccountID,
+    offer_crossing: OfferCrossing,
+    quality_threshold: Option<Quality>,
+    self_cross_cancellation: Option<SelfCrossCancellation>,
+    amm_context: AmmContext,
+    adjusted_remaining_out: bool,
+    offer_usage: &Rc<Cell<u32>>,
+    step_inactive: &Rc<Cell<bool>>,
+) -> Result<SingleStrandResult, Ter> {
     let preceding_contexts =
         preceding_step_contexts(parent, strand, offer_crossing).map_err(|_| Ter::TEF_BAD_LEDGER)?;
     let context = StepContext {
@@ -443,6 +636,7 @@ fn execute_single_strand<V: ApplyView>(
         self_cross_cancellation,
         amm_context,
         offer_usage: offer_usage.clone(),
+        step_inactive: step_inactive.clone(),
         previous_redeems: Rc::new(Cell::new(false)),
         previous_line_quality_in: Rc::new(Cell::new(protocol::QUALITY_ONE)),
         has_previous_step: Rc::new(Cell::new(false)),
@@ -452,7 +646,9 @@ fn execute_single_strand<V: ApplyView>(
     };
 
     let probe = {
-        let mut dry_sandbox = FlowSandbox::new(parent);
+        // rippled 0641a6607a: OfferStream's cancelView_ is this strand's
+        // base view; nested views read it through `strand_base_read`.
+        let mut dry_sandbox = FlowSandbox::new_strand_root(parent);
         reverse_probe(
             &mut dry_sandbox,
             strand,
@@ -478,6 +674,8 @@ fn execute_single_strand<V: ApplyView>(
         return Ok(SingleStrandResult {
             amounts: None,
             offers_used: offer_usage.get(),
+            failed_inactive: step_inactive.get(),
+            rejected_by_quality: false,
         });
     };
     // The replay steps the same offers; its observations were resolved above.
@@ -492,7 +690,7 @@ fn execute_single_strand<V: ApplyView>(
     let _clear_replay_observations = ClearOnExit(context.self_cross_cancellation.clone());
 
     offer_usage.set(0);
-    let mut final_sandbox = FlowSandbox::new(parent);
+    let mut final_sandbox = FlowSandbox::new_strand_root(parent);
     let Some(final_cache) = replay_probe(
         &mut final_sandbox,
         strand,
@@ -506,6 +704,8 @@ fn execute_single_strand<V: ApplyView>(
         return Ok(SingleStrandResult {
             amounts: None,
             offers_used: offer_usage.get(),
+            failed_inactive: step_inactive.get(),
+            rejected_by_quality: false,
         });
     };
 
@@ -513,18 +713,24 @@ fn execute_single_strand<V: ApplyView>(
         return Ok(SingleStrandResult {
             amounts: None,
             offers_used: offer_usage.get(),
+            failed_inactive: step_inactive.get(),
+            rejected_by_quality: false,
         });
     };
     let Some(last) = final_cache.last().and_then(Option::as_ref) else {
         return Ok(SingleStrandResult {
             amounts: None,
             offers_used: offer_usage.get(),
+            failed_inactive: step_inactive.get(),
+            rejected_by_quality: false,
         });
     };
     if first.input.is_zero() || last.output.is_zero() {
         return Ok(SingleStrandResult {
             amounts: None,
             offers_used: offer_usage.get(),
+            failed_inactive: step_inactive.get(),
+            rejected_by_quality: false,
         });
     }
 
@@ -546,6 +752,8 @@ fn execute_single_strand<V: ApplyView>(
             return Ok(SingleStrandResult {
                 amounts: None,
                 offers_used: offer_usage.get(),
+                failed_inactive: false,
+                rejected_by_quality: true,
             });
         }
     }
@@ -559,6 +767,8 @@ fn execute_single_strand<V: ApplyView>(
     Ok(SingleStrandResult {
         amounts: Some((amount_in, amount_out, inactive)),
         offers_used: offer_usage.get(),
+        failed_inactive: inactive,
+        rejected_by_quality: false,
     })
 }
 
@@ -1058,16 +1268,39 @@ mod tests {
             STAmount::from_mpt_amount(sf("sfAmount"), protocol::MPTAmount::from_value(value), issue)
         };
         let near_max = mpt(i64::MAX - 1);
-        assert!(sum_sorted(&[mpt(1), near_max.clone()], &mpt(0)).is_some());
-        assert!(sum_sorted(&[mpt(2), near_max.clone()], &mpt(0)).is_none());
-        assert!(protocol::checked_step_add(&near_max, &mpt(2)).is_none());
+        for check_iou in [false, true] {
+            assert!(sum_sorted(&[mpt(1), near_max.clone()], &mpt(0), check_iou).is_some());
+            assert!(sum_sorted(&[mpt(2), near_max.clone()], &mpt(0), check_iou).is_none());
+            assert!(protocol::checked_step_add(&near_max, &mpt(2), check_iou).is_none());
+            assert_eq!(
+                protocol::checked_step_add(&mpt(3), &mpt(4), check_iou),
+                Some(mpt(7))
+            );
+            // Issued amounts are Number-backed and never report integral overflow.
+            let big = iou(9_999_999_999_999_999, -5);
+            assert!(protocol::checked_step_add(&big, &big, check_iou).is_some());
+        }
+    }
+
+    #[test]
+    fn sorted_pass_accumulation_iou_overflow_is_gated_on_fix_cleanup_3_5_0() {
+        // rippled 5bdfe63291: an issued aggregate above the IOU exponent range
+        // is a dry path (None) under fixCleanup3_5_0. Without the amendment
+        // std::overflow_error propagates exactly as before.
+        let max = iou(9_999_999_999_999_999, 80);
+        assert!(sum_sorted(&[max.clone(), max.clone()], &max.zeroed(), true).is_none());
+        assert!(protocol::checked_step_add(&max, &max, true).is_none());
+        let payload = basics::contract::try_catch(|| {
+            sum_sorted(&[max.clone(), max.clone()], &max.zeroed(), false)
+        })
+        .expect_err("pre-amendment IOU overflow must still throw");
+        assert!(basics::contract::exception_kind(payload.as_ref()).is_overflow());
+        // A representable issued sum is unchanged by the flag.
+        let small = iou(1_000_000_000_000_000, -15);
         assert_eq!(
-            protocol::checked_step_add(&mpt(3), &mpt(4)),
-            Some(mpt(7))
+            protocol::checked_step_add(&small, &small, true),
+            protocol::checked_step_add(&small, &small, false)
         );
-        // Issued amounts are Number-backed and never report integral overflow.
-        let big = iou(9_999_999_999_999_999, -5);
-        assert!(protocol::checked_step_add(&big, &big).is_some());
     }
 
     #[test]
@@ -1083,7 +1316,7 @@ mod tests {
         insert_sorted(&mut passes, large.clone());
         insert_sorted(&mut passes, dust.clone());
         insert_sorted(&mut passes, dust);
-        let canonical = sum_sorted(&passes, &large.zeroed()).expect("no overflow");
+        let canonical = sum_sorted(&passes, &large.zeroed(), true).expect("no overflow");
 
         assert_eq!(processing_order, iou(1_000_000_000_000_002, -15));
         assert_eq!(canonical, iou(1_000_000_000_000_001, -15));
@@ -1107,8 +1340,8 @@ mod tests {
 
         assert_eq!(forward, reverse);
         assert_eq!(
-            sum_sorted(&forward, &amounts[0].zeroed()).expect("no overflow"),
-            sum_sorted(&reverse, &amounts[0].zeroed()).expect("no overflow")
+            sum_sorted(&forward, &amounts[0].zeroed(), true).expect("no overflow"),
+            sum_sorted(&reverse, &amounts[0].zeroed(), true).expect("no overflow")
         );
     }
 

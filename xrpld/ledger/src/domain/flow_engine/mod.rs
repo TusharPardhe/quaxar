@@ -113,12 +113,54 @@ pub struct SelfCrossCancellation {
     /// `ofrsToRm` from the flow sandbox after every pass, so later passes do
     /// not see them.
     iteration_keys: Rc<RefCell<BTreeSet<Uint256>>>,
+    /// Offers this pass added to the permanent set (rippled
+    /// `ofrsToRmOnFail`). rippled 4f1af6369d adds a pass's offers to that
+    /// set only at the end of the pass, and leaves out those whose removal
+    /// may be caused by earlier passes (see `keep_only_on_success`).
+    pass_new_keys: Rc<RefCell<BTreeSet<Uint256>>>,
+    /// Whether the strand being executed marked any offer for removal
+    /// (rippled: its `StrandResult::ofrsToRm` is not empty).
+    strand_recorded: Rc<std::cell::Cell<bool>>,
 }
 
 impl SelfCrossCancellation {
     pub fn record(&self, offer_key: Uint256) {
-        self.offer_keys.borrow_mut().insert(offer_key);
+        self.strand_recorded.set(true);
+        if self.offer_keys.borrow_mut().insert(offer_key) {
+            self.pass_new_keys.borrow_mut().insert(offer_key);
+        }
         self.iteration_keys.borrow_mut().insert(offer_key);
+    }
+
+    /// The offers the current liquidity pass marked for removal (rippled
+    /// `ofrsToRm`), in key order, clearing the pass's set.
+    pub fn take_iteration_keys(&self) -> BTreeSet<Uint256> {
+        std::mem::take(&mut *self.iteration_keys.borrow_mut())
+    }
+
+    /// rippled 4f1af6369d: an offer this pass marked whose removal may be
+    /// caused only by earlier passes is removed only if the flow succeeds,
+    /// so it does not join `ofrsToRmOnFail`. An offer an earlier pass
+    /// already put there stays.
+    pub fn keep_only_on_success(&self, offer_key: Uint256) {
+        if self.pass_new_keys.borrow().contains(&offer_key) {
+            self.offer_keys.borrow_mut().remove(&offer_key);
+        }
+    }
+
+    /// Start tracking the removals of one strand execution.
+    pub fn begin_strand(&self) {
+        self.strand_recorded.set(false);
+    }
+
+    /// Whether the strand since `begin_strand` marked any offer for removal.
+    pub fn strand_recorded(&self) -> bool {
+        self.strand_recorded.get()
+    }
+
+    /// Close the current liquidity pass.
+    pub fn end_pass(&self) {
+        self.pass_new_keys.borrow_mut().clear();
     }
 
     /// Decide funding-sensitive candidates against `view`, the flow sandbox

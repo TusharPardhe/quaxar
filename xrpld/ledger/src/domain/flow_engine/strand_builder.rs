@@ -820,6 +820,23 @@ fn validate_strand<V: ApplyView>(
                 seen_direct_src.push(src_issue);
                 seen_direct_dst.push(dst_issue);
 
+                // rippled 9660c6069a DirectStepI::check: as in the offer
+                // stream, an unauthorized holder may neither receive the
+                // LPToken from the AMM nor give it back through the AMM.
+                if view.rules().enabled(&protocol::fix_cleanup_3_5_0()) {
+                    let from_amm = src_root.is_field_present(sf("sfAMMID"));
+                    let (holder, lp_token_issuer) = if from_amm { (dst, src) } else { (src, dst) };
+                    match crate::mptoken_helpers::check_lp_token_authorization(
+                        view,
+                        holder,
+                        &Issue::new(*currency, *lp_token_issuer),
+                    ) {
+                        Ok(Ter::TES_SUCCESS) => {}
+                        Ok(ter) => return ter,
+                        Err(_) => return Ter::TEF_BAD_LEDGER,
+                    }
+                }
+
                 if !offer_crossing {
                     let line = match read_sle(view, protocol::line(*src, *dst, *currency)) {
                         Ok(Some(line)) => line,

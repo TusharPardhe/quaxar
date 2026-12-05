@@ -155,6 +155,15 @@ fn validate_sttx_transaction_preflight_with_rules_inner(
         return sponsor;
     }
 
+    // rippled d7560e2c23: the last check of Transactor::preflight1. Every
+    // array element must be wrapped in the element field its array declares.
+    if rules.enabled(&protocol::fix_cleanup_3_5_0())
+        && let Err(reason) = protocol::is_array_element_okay(tx)
+    {
+        tracing::debug!(target: "tx", %reason, "preflight1");
+        return Ter::TEM_MALFORMED;
+    }
+
     // Transactor::invokePreflight runs the universal amount walk after
     // preflight1 and before the concrete transaction preflight.
     if rules.enabled(&protocol::fix_cleanup_3_2_0())
@@ -2685,7 +2694,17 @@ fn validate_payment_preflight_with_rules(tx: &STTx, rules: &Rules) -> NotTec {
                 .is_none_or(|value| value <= &amount),
         },
         || Ter::TES_SUCCESS,
-        || ledger::credential_helpers::check_fields(tx, rules),
+        || {
+            // rippled 17d7dd302c: after the DeliverMin checks and before
+            // credentials::checkFields.
+            if rules.enabled(&protocol::fix_cleanup_3_5_0())
+                && has_paths
+                && !tx.get_field_path_set(paths_field).is_canonical()
+            {
+                return Ter::TEM_BAD_PATH;
+            }
+            ledger::credential_helpers::check_fields(tx, rules)
+        },
         || Ter::TES_SUCCESS,
     )
 }
@@ -4485,6 +4504,151 @@ mod escrow_finish_cleanup_3_5_tests {
             ),
             Ter::TES_SUCCESS,
             "rippled checks the condition only alongside a fulfillment"
+        );
+    }
+}
+
+/// rippled 3.5.0 17d7dd302c (Payment temBAD_PATH) and d7560e2c23
+/// (preflight1 temMALFORMED), both gated on fixCleanup3_5_0.
+#[cfg(test)]
+mod cleanup_3_5_0_array_and_path_tests {
+    use super::validate_sttx_transaction_preflight_with_rules;
+    use protocol::{
+        AccountID, Currency, IOUAmount, Issue, Rules, STAmount, STArray, STObject, STPath,
+        STPathElement, STPathSet, STTx, Ter, TxType, XRPAmount, get_field_by_symbol,
+    };
+
+    fn sf(name: &str) -> &'static protocol::SField {
+        get_field_by_symbol(name)
+    }
+
+    fn rules(fix: bool) -> Rules {
+        if fix {
+            Rules::new([protocol::fix_cleanup_3_5_0()])
+        } else {
+            Rules::new(std::iter::empty())
+        }
+    }
+
+    fn payment(init: impl FnOnce(&mut STObject)) -> STTx {
+        STTx::new(TxType::PAYMENT, |tx| {
+            tx.set_account_id(sf("sfAccount"), AccountID::from_array([0xA1; 20]));
+            tx.set_account_id(sf("sfDestination"), AccountID::from_array([0xA2; 20]));
+            tx.set_field_amount(
+                sf("sfFee"),
+                STAmount::from_xrp_amount(XRPAmount::from_drops(10)),
+            );
+            tx.set_field_u32(sf("sfSequence"), 1);
+            init(tx);
+        })
+    }
+
+    fn usd(field: &'static protocol::SField) -> STAmount {
+        STAmount::from_iou_amount(
+            field,
+            IOUAmount::from_parts(1, 0).expect("IOU"),
+            Issue::new(
+                Currency::from_array([0x55; 20]),
+                AccountID::from_array([0xB3; 20]),
+            ),
+        )
+    }
+
+    fn iou_payment_with_paths(paths: STPathSet) -> STTx {
+        payment(|tx| {
+            tx.set_field_amount(sf("sfAmount"), usd(sf("sfAmount")));
+            tx.set_field_amount(
+                sf("sfSendMax"),
+                STAmount::from_xrp_amount(XRPAmount::from_drops(100)),
+            );
+            tx.set_field_path_set(sf("sfPaths"), paths);
+        })
+    }
+
+    #[test]
+    fn payment_non_canonical_path_is_tem_bad_path_only_with_fix_cleanup_3_5_0() {
+        let hop = STPathElement::from_optionals(
+            None,
+            Some(Currency::from_array([0x55; 20]).into()),
+            Some(AccountID::from_array([0xB3; 20])),
+        );
+        let mut canonical = STPathSet::new(sf("sfPaths"));
+        canonical.push_back(STPath::from_vec(vec![hop.clone()]));
+        let mut non_canonical = STPathSet::new(sf("sfPaths"));
+        non_canonical.push_back(STPath::from_vec(vec![hop, STPathElement::new()]));
+
+        for fix in [false, true] {
+            assert_eq!(
+                validate_sttx_transaction_preflight_with_rules(
+                    &iou_payment_with_paths(canonical.clone()),
+                    &rules(fix)
+                ),
+                Ter::TES_SUCCESS
+            );
+        }
+        assert_eq!(
+            validate_sttx_transaction_preflight_with_rules(
+                &iou_payment_with_paths(non_canonical.clone()),
+                &rules(false)
+            ),
+            Ter::TES_SUCCESS,
+            "pre-amendment preflight admits a TypeNone path element"
+        );
+        assert_eq!(
+            validate_sttx_transaction_preflight_with_rules(
+                &iou_payment_with_paths(non_canonical),
+                &rules(true)
+            ),
+            Ter::TEM_BAD_PATH
+        );
+    }
+
+    #[test]
+    fn preflight1_wrong_array_element_is_tem_malformed_only_with_fix_cleanup_3_5_0() {
+        let xrp_payment = |memos: Option<STArray>| {
+            payment(|tx| {
+                tx.set_field_amount(
+                    sf("sfAmount"),
+                    STAmount::from_xrp_amount(XRPAmount::from_drops(1)),
+                );
+                if let Some(memos) = memos {
+                    tx.set_field_array(sf("sfMemos"), memos);
+                }
+            })
+        };
+        let mut good = STArray::new(sf("sfMemos"));
+        let mut memo = STObject::make_inner_object(sf("sfMemo"));
+        memo.set_field_vl(sf("sfMemoData"), &[0x01]);
+        good.push_back(memo);
+        let mut bad = STArray::new(sf("sfMemos"));
+        let mut signer = STObject::make_inner_object(sf("sfSigner"));
+        signer.set_account_id(sf("sfAccount"), AccountID::from_array([0xC1; 20]));
+        bad.push_back(signer);
+
+        for fix in [false, true] {
+            assert_eq!(
+                validate_sttx_transaction_preflight_with_rules(&xrp_payment(None), &rules(fix)),
+                Ter::TES_SUCCESS
+            );
+            assert_eq!(
+                validate_sttx_transaction_preflight_with_rules(
+                    &xrp_payment(Some(good.clone())),
+                    &rules(fix)
+                ),
+                Ter::TES_SUCCESS
+            );
+        }
+        assert_eq!(
+            validate_sttx_transaction_preflight_with_rules(
+                &xrp_payment(Some(bad.clone())),
+                &rules(false)
+            ),
+            Ter::TES_SUCCESS,
+            "pre-amendment preflight does not look at array elements"
+        );
+        assert_eq!(
+            validate_sttx_transaction_preflight_with_rules(&xrp_payment(Some(bad)), &rules(true)),
+            Ter::TEM_MALFORMED
         );
     }
 }

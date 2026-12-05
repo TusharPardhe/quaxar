@@ -834,6 +834,9 @@ pub fn sterilize(stx: &STTx) -> std::sync::Arc<STTx> {
 pub fn passes_local_checks(st: &STObject) -> Result<(), String> {
     is_memo_okay(st)?;
 
+    // rippled d7560e2c23: ungated, right after the memo check.
+    is_array_element_okay(st)?;
+
     if !is_account_field_okay(st) {
         return Err("An account field is invalid.".to_owned());
     }
@@ -846,7 +849,50 @@ pub fn passes_local_checks(st: &STObject) -> Result<(), String> {
         return Err("Amount can not be MPT.".to_owned());
     }
 
-    is_raw_transaction_okay(st)
+    is_raw_transaction_okay(st)?;
+
+    // rippled 17d7dd302c: ungated, after the Batch raw-transaction check.
+    is_path_set_okay(st)
+}
+
+/// rippled `isPathSetOkay` (17d7dd302c).
+fn is_path_set_okay(st: &STObject) -> Result<(), String> {
+    let paths = get_field_by_symbol("sfPaths");
+    if st.is_field_present(paths) && !st.get_field_path_set(paths).is_canonical() {
+        return Err("A path element is not canonical.".to_owned());
+    }
+    Ok(())
+}
+
+/// rippled `isArrayElementOkay` (d7560e2c23): every element of each array in
+/// `st`, at any depth, is wrapped in the element field its array declares
+/// (`SField::element_field`). Arrays declared without an element field accept
+/// any element but are still searched. On failure the error is
+/// `"<Array> element is <Field>."`.
+pub fn is_array_element_okay(st: &STObject) -> Result<(), String> {
+    for field in st.iter() {
+        if let Some(object) = field.as_any().downcast_ref::<STObject>() {
+            is_array_element_okay(object)?;
+            continue;
+        }
+        let Some(array) = field.as_any().downcast_ref::<crate::STArray>() else {
+            continue;
+        };
+        let element = array.fname().element_field();
+        for entry in array.iter() {
+            if let Some(element) = element
+                && entry.fname() != element
+            {
+                return Err(format!(
+                    "{} element is {}.",
+                    array.fname().name(),
+                    entry.fname().name()
+                ));
+            }
+            is_array_element_okay(entry)?;
+        }
+    }
+    Ok(())
 }
 
 fn is_memo_okay(st: &STObject) -> Result<(), String> {

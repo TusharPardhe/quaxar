@@ -17,6 +17,10 @@ pub const AUCTION_SLOT_DISCOUNTED_FEE_FRACTION: u32 = 10;
 pub const AUCTION_SLOT_MIN_FEE_FRACTION: u32 = 25;
 pub const AUCTION_SLOT_INTERVAL_DURATION: u32 =
     TOTAL_TIME_SLOT_SECS / AUCTION_SLOT_TIME_INTERVALS as u32;
+/// rippled `kLPTokenFloorDivisor` (291be0270e): a bid can't leave the
+/// LPToken balance below `sqrt(amount * amount2) / LP_TOKEN_FLOOR_DIVISOR`. At
+/// AMM creation the LPToken balance equals `sqrt(amount * amount2)`.
+pub const LP_TOKEN_FLOOR_DIVISOR: u32 = 10_000;
 pub const VOTE_MAX_SLOTS: u16 = 8;
 pub const VOTE_WEIGHT_SCALE_FACTOR: u32 = 100_000;
 

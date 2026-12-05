@@ -128,6 +128,7 @@ pub fn apply_amm_bid<V: ApplyView>(view: &mut V, sttx: &protocol::STTx) -> Ter {
 
     let lpt_amm_balance = amm_sle.get_field_amount(sf("sfLPTokenBalance"));
     let lp_issue = lpt_amm_balance.issue();
+    let fix_cleanup_3_5_0 = view.rules().enabled(&protocol::fix_cleanup_3_5_0());
 
     // Get account's LP token holdings from trust line
     let lp_tokens = match read_lp_balance(view, account, &amm_sle) {
@@ -255,6 +256,7 @@ pub fn apply_amm_bid<V: ApplyView>(view: &mut V, sttx: &protocol::STTx) -> Ter {
     }
 
     // Burn LP tokens (pay_price - refund)
+    let price_st = ledger::amm_helpers::to_st_amount(lp_issue, pay_price);
     let burn_amount = pay_price - refund_amount;
     let burn_st = ledger::amm_helpers::to_st_amount(lp_issue, burn_amount);
     let adjusted_burn = ledger::amm_helpers::adjust_lp_tokens(
@@ -263,8 +265,50 @@ pub fn apply_amm_bid<V: ApplyView>(view: &mut V, sttx: &protocol::STTx) -> Ter {
         ledger::amm_helpers::IsDeposit::No,
     );
 
+    // rippled f342fbfbf6: neither the price nor the burn may round to zero
+    // LPTokens. Pre-fixCleanup3_5_0 the bidder gets the slot for free and
+    // nothing is burned; post-fixCleanup3_5_0 the bid is refused.
+    if fix_cleanup_3_5_0 && (price_st.signum() == 0 || adjusted_burn.signum() == 0) {
+        return Ter::TEC_PRECISION_LOSS;
+    }
+
     if adjusted_burn >= lpt_amm_balance {
         return Ter::TEC_INTERNAL;
+    }
+
+    // rippled 291be0270e: the burn can't take the LPToken balance below the
+    // floor relative to the pool (`checkLPTokenFloor`).
+    if fix_cleanup_3_5_0 {
+        let amm_account = amm_sle.get_account_id(sf("sfAccount"));
+        let pool_asset = amm_sle.get_field_issue(sf("sfAsset")).asset();
+        let pool_asset2 = amm_sle.get_field_issue(sf("sfAsset2")).asset();
+        let pool = crate::state::transactor_dispatcher::account_holds_amm_asset(
+            view,
+            &amm_account,
+            pool_asset,
+            sf("sfAmount"),
+        )
+        .and_then(|amount| {
+            crate::state::transactor_dispatcher::account_holds_amm_asset(
+                view,
+                &amm_account,
+                pool_asset2,
+                sf("sfAmount2"),
+            )
+            .map(|amount2| (amount, amount2))
+        });
+        let (amount, amount2) = match pool {
+            Ok(pool) => pool,
+            Err(ter) => return ter,
+        };
+        let floor = ledger::check_lp_token_floor(
+            &amount,
+            &amount2,
+            &(lpt_amm_balance.clone() - adjusted_burn.clone()),
+        );
+        if floor != Ter::TES_SUCCESS {
+            return floor;
+        }
     }
 
     // Redeem (burn) LP tokens from bidder
@@ -284,10 +328,7 @@ pub fn apply_amm_bid<V: ApplyView>(view: &mut V, sttx: &protocol::STTx) -> Ter {
     if discounted_fee != 0 {
         slot.set_field_u16(sf("sfDiscountedFee"), discounted_fee);
     }
-    slot.set_field_amount(
-        sf("sfPrice"),
-        ledger::amm_helpers::to_st_amount(lp_issue, pay_price),
-    );
+    slot.set_field_amount(sf("sfPrice"), price_st);
     if sttx.is_field_present(sf("sfAuthAccounts")) {
         slot.set_field_array(
             sf("sfAuthAccounts"),

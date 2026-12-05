@@ -170,6 +170,7 @@ fn reverse_book_step_usdc_to_xrp_consumes_amm_liquidity() {
             strand_dst: Some(&taker),
             strand_deliver: Some(xrp_asset),
             enforce_quality_threshold: false,
+            reverse_input_unbounded: true,
         },
     );
 

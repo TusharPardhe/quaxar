@@ -167,6 +167,9 @@ pub struct StepContext<'a> {
     /// Sum of each BookStep's offers-used value for the current strand run.
     /// The runner resets this between the discarded reverse probe and replay.
     pub offer_usage: Rc<Cell<u32>>,
+    /// Set when a book step of the strand consumed the per-step offer cap,
+    /// which makes the strand inactive (rippled `BookStep::inactive_`).
+    pub step_inactive: Rc<Cell<bool>>,
     /// Debt direction immediately before the currently executing step.
     pub previous_redeems: Rc<Cell<bool>>,
     /// `lineQualityIn()` of the immediately preceding step.
@@ -317,6 +320,7 @@ impl FlowStep for StepKind {
                         strand_dst: Some(context.strand_dst),
                         strand_deliver: Some(context.strand_deliver),
                         enforce_quality_threshold: *remove_self_crossing,
+                        reverse_input_unbounded: true,
                     },
                 );
                 context.offer_usage.set(
@@ -325,6 +329,11 @@ impl FlowStep for StepKind {
                         .get()
                         .saturating_add(result.offers_consumed),
                 );
+                if result.offers_consumed
+                    >= crate::domain::ripple_calc::book_step::MAX_OFFERS_TO_CONSUME
+                {
+                    context.step_inactive.set(true);
+                }
                 if result.ter != Ter::TES_SUCCESS {
                     return Err(result.ter);
                 }
@@ -456,6 +465,7 @@ impl FlowStep for StepKind {
                         strand_dst: Some(context.strand_dst),
                         strand_deliver: Some(context.strand_deliver),
                         enforce_quality_threshold: *remove_self_crossing,
+                        reverse_input_unbounded: true,
                     },
                 );
                 context.offer_usage.set(
@@ -464,6 +474,11 @@ impl FlowStep for StepKind {
                         .get()
                         .saturating_add(result.offers_consumed),
                 );
+                if result.offers_consumed
+                    >= crate::domain::ripple_calc::book_step::MAX_OFFERS_TO_CONSUME
+                {
+                    context.step_inactive.set(true);
+                }
                 if result.ter != Ter::TES_SUCCESS {
                     return Err(result.ter);
                 }
@@ -1435,6 +1450,7 @@ mod tests {
             self_cross_cancellation: None,
             amm_context: AmmContext::new(src, false),
             offer_usage: Rc::new(Cell::new(0)),
+            step_inactive: Rc::new(Cell::new(false)),
             previous_redeems: Rc::new(Cell::new(false)),
             previous_line_quality_in: Rc::new(Cell::new(protocol::QUALITY_ONE)),
             has_previous_step: Rc::new(Cell::new(false)),

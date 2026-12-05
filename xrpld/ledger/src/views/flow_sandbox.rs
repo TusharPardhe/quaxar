@@ -79,6 +79,9 @@ pub struct FlowSandbox<'a, V: ApplyView + ?Sized> {
     /// rippled 7b22c26670 `erasedRuns_`: this sandbox plays the per-transaction
     /// ApplyStateTable.
     erased_runs: super::erased_runs::ErasedRuns,
+    /// Set on the sandbox a payment-engine strand runs in: its parent is the
+    /// strand's base view, which `ReadView::strand_base_read` exposes.
+    strand_root: bool,
 }
 
 impl<'a, V: ApplyView + ?Sized> FlowSandbox<'a, V> {
@@ -92,6 +95,7 @@ impl<'a, V: ApplyView + ?Sized> FlowSandbox<'a, V> {
             deferred_credit_events: Vec::new(),
             deferred_owner_count_events: Vec::new(),
             erased_runs: Default::default(),
+            strand_root: false,
         }
     }
 
@@ -108,7 +112,22 @@ impl<'a, V: ApplyView + ?Sized> FlowSandbox<'a, V> {
             deferred_credit_events: Vec::new(),
             deferred_owner_count_events: Vec::new(),
             erased_runs: Default::default(),
+            strand_root: false,
         }
+    }
+
+    /// A sandbox for one payment-engine strand over `parent`, the strand's
+    /// base view. Views nested in it answer `strand_base_read` from
+    /// `parent` (rippled OfferStream `cancelView_`).
+    pub fn new_strand_root(parent: &'a mut V) -> Self {
+        let mut sandbox = Self::new(parent);
+        sandbox.strand_root = true;
+        sandbox
+    }
+
+    /// The view this sandbox was created over.
+    pub fn parent_mut(&mut self) -> &mut V {
+        self.parent
     }
 
     pub fn item_count(&self) -> usize {
@@ -774,6 +793,73 @@ impl<'a, V: ApplyView + ?Sized> std::fmt::Debug for FlowSandbox<'a, V> {
 impl<'a, V: ApplyView + ?Sized> ReadView for FlowSandbox<'a, V> {
     fn open(&self) -> bool {
         self.parent.open()
+    }
+
+    fn strand_base_read(
+        &self,
+        keylet: Keylet,
+    ) -> Option<Result<Option<Arc<STLedgerEntry>>, ViewError>> {
+        if self.strand_root {
+            Some(self.parent.read(keylet))
+        } else {
+            self.parent.strand_base_read(keylet)
+        }
+    }
+
+    fn strand_base_balance_hook_iou(
+        &self,
+        account: AccountID,
+        issuer: AccountID,
+        amount: &STAmount,
+    ) -> Option<STAmount> {
+        if self.strand_root {
+            Some(
+                self.parent
+                    .balance_hook_iou(account, issuer, amount.clone()),
+            )
+        } else {
+            self.parent
+                .strand_base_balance_hook_iou(account, issuer, amount)
+        }
+    }
+
+    fn strand_base_balance_hook_mpt(
+        &self,
+        account: AccountID,
+        issue: MPTIssue,
+        amount: i64,
+    ) -> Option<STAmount> {
+        if self.strand_root {
+            Some(self.parent.balance_hook_mpt(account, issue, amount))
+        } else {
+            self.parent
+                .strand_base_balance_hook_mpt(account, issue, amount)
+        }
+    }
+
+    fn strand_base_balance_hook_self_issue_mpt(
+        &self,
+        issue: MPTIssue,
+        amount: i64,
+    ) -> Option<STAmount> {
+        if self.strand_root {
+            Some(self.parent.balance_hook_self_issue_mpt(issue, amount))
+        } else {
+            self.parent
+                .strand_base_balance_hook_self_issue_mpt(issue, amount)
+        }
+    }
+
+    fn strand_base_owner_count_hook(
+        &self,
+        account: AccountID,
+        count: crate::OwnerCounts,
+    ) -> Option<crate::OwnerCounts> {
+        if self.strand_root {
+            Some(self.parent.owner_count_hook(account, count))
+        } else {
+            self.parent.strand_base_owner_count_hook(account, count)
+        }
     }
     fn header(&self) -> LedgerHeader {
         self.parent.header()
@@ -2218,5 +2304,131 @@ mod tests {
         }
 
         assert!(!parent.exists(keylet).expect("parent stays unchanged"));
+    }
+}
+
+/// A read-only view of the base of the payment-engine strand that `view` is
+/// nested in (rippled OfferStream `cancelView_`). Reads and balance hooks
+/// fall back to `view` itself outside a strand. Its `ApplyView` side only
+/// serves reads (`peek`); every mutation fails.
+#[derive(Debug)]
+pub struct StrandBaseView<'a, V: ReadView + ?Sized> {
+    view: &'a V,
+}
+
+impl<'a, V: ReadView + ?Sized> StrandBaseView<'a, V> {
+    pub fn new(view: &'a V) -> Self {
+        Self { view }
+    }
+}
+
+impl<V: ReadView + ?Sized> ReadView for StrandBaseView<'_, V> {
+    fn open(&self) -> bool {
+        self.view.open()
+    }
+    fn header(&self) -> LedgerHeader {
+        self.view.header()
+    }
+    fn fees(&self) -> Fees {
+        self.view.fees()
+    }
+    fn rules(&self) -> Rules {
+        self.view.rules()
+    }
+    fn exists(&self, keylet: Keylet) -> Result<bool, ViewError> {
+        Ok(self.read(keylet)?.is_some())
+    }
+    fn succ(&self, key: Uint256, last: Option<Uint256>) -> Result<Option<Uint256>, ViewError> {
+        self.view.succ(key, last)
+    }
+    fn read(&self, keylet: Keylet) -> Result<Option<Arc<STLedgerEntry>>, ViewError> {
+        self.view
+            .strand_base_read(keylet)
+            .unwrap_or_else(|| self.view.read(keylet))
+    }
+    fn sles(&self) -> Result<Vec<Arc<STLedgerEntry>>, ViewError> {
+        self.view.sles()
+    }
+    fn tx_exists(&self, key: Uint256) -> Result<bool, ViewError> {
+        self.view.tx_exists(key)
+    }
+    fn tx_read(&self, key: Uint256) -> Result<Option<ReadViewTx>, ViewError> {
+        self.view.tx_read(key)
+    }
+    fn txs(&self) -> Result<Vec<ReadViewTx>, ViewError> {
+        self.view.txs()
+    }
+    fn balance_hook_iou(
+        &self,
+        account: AccountID,
+        issuer: AccountID,
+        amount: STAmount,
+    ) -> STAmount {
+        match self
+            .view
+            .strand_base_balance_hook_iou(account, issuer, &amount)
+        {
+            Some(balance) => balance,
+            None => self.view.balance_hook_iou(account, issuer, amount),
+        }
+    }
+    fn balance_hook_mpt(&self, account: AccountID, issue: MPTIssue, amount: i64) -> STAmount {
+        self.view
+            .strand_base_balance_hook_mpt(account, issue, amount)
+            .unwrap_or_else(|| self.view.balance_hook_mpt(account, issue, amount))
+    }
+    fn balance_hook_self_issue_mpt(&self, issue: MPTIssue, amount: i64) -> STAmount {
+        self.view
+            .strand_base_balance_hook_self_issue_mpt(issue, amount)
+            .unwrap_or_else(|| self.view.balance_hook_self_issue_mpt(issue, amount))
+    }
+    fn owner_count_hook(
+        &self,
+        account: AccountID,
+        count: crate::OwnerCounts,
+    ) -> crate::OwnerCounts {
+        self.view
+            .strand_base_owner_count_hook(account, count)
+            .unwrap_or_else(|| self.view.owner_count_hook(account, count))
+    }
+}
+
+fn strand_base_view_is_read_only() -> ViewError {
+    ViewError::Conversion("the strand base view is read-only".to_owned())
+}
+
+impl<V: ReadView + ?Sized> RawView for StrandBaseView<'_, V> {
+    fn raw_erase(&mut self, _sle: Arc<STLedgerEntry>) -> Result<(), ViewError> {
+        Err(strand_base_view_is_read_only())
+    }
+    fn raw_insert(&mut self, _sle: Arc<STLedgerEntry>) -> Result<(), ViewError> {
+        Err(strand_base_view_is_read_only())
+    }
+    fn raw_replace(&mut self, _sle: Arc<STLedgerEntry>) -> Result<(), ViewError> {
+        Err(strand_base_view_is_read_only())
+    }
+    fn raw_destroy_xrp(&mut self, _fee: XRPAmount) -> Result<(), ViewError> {
+        Err(strand_base_view_is_read_only())
+    }
+}
+
+impl<V: ReadView + ?Sized> ApplyView for StrandBaseView<'_, V> {
+    fn flags(&self) -> ApplyFlags {
+        ApplyFlags::NONE
+    }
+    fn peek(&mut self, k: Keylet) -> Result<Option<Arc<STLedgerEntry>>, ViewError> {
+        self.read(k)
+    }
+    fn insert(&mut self, _sle: Arc<STLedgerEntry>) -> Result<(), ViewError> {
+        Err(strand_base_view_is_read_only())
+    }
+    fn update(&mut self, _sle: Arc<STLedgerEntry>) -> Result<(), ViewError> {
+        Err(strand_base_view_is_read_only())
+    }
+    fn erase(&mut self, _sle: Arc<STLedgerEntry>) -> Result<(), ViewError> {
+        Err(strand_base_view_is_read_only())
+    }
+    fn destroy_xrp(&mut self, _fee: XRPAmount) -> Result<(), ViewError> {
+        Err(strand_base_view_is_read_only())
     }
 }

@@ -4560,3 +4560,78 @@ fn clawback_invariant_accepts_an_iou_balance_change_lost_to_rounding() {
         Ter::TES_SUCCESS
     );
 }
+
+/// rippled 291be0270e InvariantsAMM_test `testAMMBidLPTokenFloor`: the pool
+/// is XRP(100)/USD(100), sqrt(1e8 drops * 100) = 100'000, so the floor is
+/// 100'000 / kLPTokenFloorDivisor = 10 LPTokens. Only fixCleanup3_5_0
+/// enforces it.
+#[test]
+fn invariant_amm_bid_lp_token_floor_is_gated_on_fix_cleanup_3_5_0() {
+    let issuer = acct(0xA0);
+    let amm_account = acct(0xA1);
+    let usd = Issue {
+        currency: iou_currency(b"USD"),
+        account: issuer,
+    };
+    for fix in [false, true] {
+        for (lp_tokens, below_floor) in [(10, false), (9, true)] {
+            let mut ledger = amm_invariant_ledger();
+            let mut features = vec![feature_id("fixCleanup3_2_0"), feature_id("fixAMMv1_3")];
+            if fix {
+                features.push(feature_id("fixCleanup3_5_0"));
+            }
+            ledger.set_rules(Rules::new(features));
+            let mut parent = Sandbox::new(Arc::new(ledger), ApplyFlags::default());
+            let mut pool_root = account_root(amm_account);
+            pool_root.set_field_amount(
+                sf("sfBalance"),
+                STAmount::from_xrp_amount(XRPAmount::from_drops(100_000_000)),
+            );
+            parent
+                .insert(Arc::new(pool_root))
+                .expect("insert pool root");
+            parent
+                .insert(Arc::new(ripple_state_balance_entry(
+                    amm_account,
+                    issuer,
+                    100,
+                )))
+                .expect("insert pool line");
+            parent
+                .insert(Arc::new(amm_entry(
+                    21,
+                    amm_account,
+                    protocol::xrp_issue(),
+                    usd,
+                    100_000,
+                )))
+                .expect("insert amm");
+
+            let mut flow = FlowSandbox::new(&mut parent);
+            flow.update(Arc::new(amm_entry(
+                21,
+                amm_account,
+                protocol::xrp_issue(),
+                usd,
+                lp_tokens,
+            )))
+            .expect("burn lp tokens");
+
+            let expected = if fix && below_floor {
+                Ter::TEC_INVARIANT_FAILED
+            } else {
+                Ter::TES_SUCCESS
+            };
+            assert_eq!(
+                check_invariants(
+                    &flow,
+                    TxType::AMM_BID,
+                    Ter::TES_SUCCESS,
+                    XRPAmount::from_drops(0)
+                ),
+                expected,
+                "lp_tokens={lp_tokens} fixCleanup3_5_0={fix}"
+            );
+        }
+    }
+}

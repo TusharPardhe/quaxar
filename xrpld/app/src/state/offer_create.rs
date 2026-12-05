@@ -306,16 +306,83 @@ pub fn do_offer_create<V: ledger::ApplyView>(
         }
         _ => 1_000_000_000u32,
     };
-    let send_max = gateway_adjusted_send_max(&taker_gets, gateway_rate);
-    let mut quality_threshold =
-        Quality::from_amounts(&Amounts::new(send_max.clone(), taker_pays.clone()));
-    if is_passive {
-        // offers do not cross. Quality::increment preserves stored XRPL
-        // quality ordering instead of approximating with floating point.
-        quality_threshold.increment();
-    }
+    // rippled 2e915e0476: the grossed-up input can overflow (an IOU amount
+    // at the limit of the representable range). The overflow is decided
+    // inside flowCross's try block, after the unfunded check below.
+    let gross_send_max =
+        basics::contract::try_catch(|| gateway_adjusted_send_max(&taker_gets, gateway_rate));
+    let fix_cleanup_3_5_0 = view.rules().enabled(&protocol::fix_cleanup_3_5_0());
 
     let (remaining_gets, remaining_pays) = 'cross: {
+        // rippled OfferCreate::flowCross checks the taker's funds before
+        // anything else, and returns tecUNFUNDED_OFFER ahead of the
+        // transfer-fee arithmetic and of toStrands.
+        let (in_start_balance, disallow_unfunded) =
+            match crossing_account_funds(view, &account, &taker_gets) {
+                Ok(value) => value,
+                Err(ter) => return ter,
+            };
+        if disallow_unfunded && in_start_balance.signum() <= 0 {
+            return Ter::TEC_UNFUNDED_OFFER;
+        }
+
+        // `None`: the grossed-up input is not representable, so the taker
+        // sends at most its balance.
+        let (send_max, mut quality_threshold) = match gross_send_max {
+            Ok(send_max) => {
+                let threshold =
+                    Quality::from_amounts(&Amounts::new(send_max.clone(), taker_pays.clone()));
+                (Some(send_max), threshold)
+            }
+            Err(payload) => {
+                // Legacy behavior: the exception escapes flowCross's
+                // computation and the transaction fails with tecINTERNAL.
+                if !fix_cleanup_3_5_0
+                    || !basics::contract::exception_kind(payload.as_ref()).is_overflow()
+                {
+                    tracing::error!(
+                        target: "tx",
+                        message = %basics::contract::exception_message(payload.as_ref()),
+                        "Exception during offer crossing"
+                    );
+                    return Ter::TEC_INTERNAL;
+                }
+                // The fee-adjusted price usually fits: compose the taker's own
+                // quality with the transfer rate, as BookStep does for offers.
+                // If that overflows too, or the taker's own price is not
+                // representable (its rate is zero), the threshold stays at the
+                // taker's own price, which is stricter.
+                let own_quality =
+                    Quality::from_amounts(&Amounts::new(taker_gets.clone(), taker_pays.clone()));
+                let fee_adjusted = if own_quality.rate().signum() == 0 {
+                    None
+                } else {
+                    basics::contract::try_catch(|| {
+                        let fee_quality = Quality::from_value(protocol::get_rate(
+                            &STAmount::new_native(u64::from(protocol::QUALITY_ONE), false),
+                            &STAmount::new_native(u64::from(gateway_rate), false),
+                        ));
+                        protocol::composed_quality(fee_quality, own_quality)
+                    })
+                    .ok()
+                };
+                (None, fee_adjusted.unwrap_or(own_quality))
+            }
+        };
+        if is_passive {
+            // Only cross offers strictly better than this one. Quality
+            // increment preserves stored XRPL quality ordering. rippled
+            // 2e915e0476: under fixCleanup3_5_0 a zero threshold (the
+            // taker's price is not representable) already admits no offer
+            // and is left alone; before it, rippled's `++threshold` wraps
+            // the zero value around to the worst quality.
+            if quality_threshold.value() != 0 {
+                quality_threshold.increment();
+            } else if !fix_cleanup_3_5_0 {
+                quality_threshold = Quality::from_value(u64::MAX);
+            }
+        }
+
         // Cross as a payment from the offer creator back to themselves.
         // rippled's takerAmount.in is TakerGets (what the creator supplies)
         // and takerAmount.out is TakerPays (what the creator receives).
@@ -369,18 +436,9 @@ pub fn do_offer_create<V: ledger::ApplyView>(
 
         let self_cross_cancellations = ledger::flow_engine::SelfCrossCancellation::default();
 
-        let (in_start_balance, disallow_unfunded) =
-            match crossing_account_funds(view, &account, &taker_gets) {
-                Ok(value) => value,
-                Err(ter) => return ter,
-            };
-        if disallow_unfunded && in_start_balance.signum() <= 0 {
-            return Ter::TEC_UNFUNDED_OFFER;
-        }
-        let effective_send_max = if send_max > in_start_balance {
-            in_start_balance
-        } else {
-            send_max.clone()
+        let effective_send_max = match send_max {
+            Some(send_max) if send_max <= in_start_balance => send_max,
+            _ => in_start_balance,
         };
         let cross_deliver = if is_sell {
             sell_cross_deliver_limit(&taker_pays)

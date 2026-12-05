@@ -130,7 +130,8 @@ pub use account_id::{
 pub use amm_core::{
     AUCTION_SLOT_DISCOUNTED_FEE_FRACTION, AUCTION_SLOT_FEE_SCALE_FACTOR,
     AUCTION_SLOT_INTERVAL_DURATION, AUCTION_SLOT_MAX_AUTH_ACCOUNTS, AUCTION_SLOT_MIN_FEE_FRACTION,
-    AUCTION_SLOT_TIME_INTERVALS, TOTAL_TIME_SLOT_SECS, TRADING_FEE_THRESHOLD, VOTE_MAX_SLOTS,
+    AUCTION_SLOT_TIME_INTERVALS, LP_TOKEN_FLOOR_DIVISOR, TOTAL_TIME_SLOT_SECS,
+    TRADING_FEE_THRESHOLD, VOTE_MAX_SLOTS,
     VOTE_WEIGHT_SCALE_FACTOR, amm_auction_min_slot_price, amm_auction_time_slot,
     amm_lpt_currency, amm_lpt_currency_from_assets, amm_lpt_issue, amm_lpt_issue_from_assets,
     fee_mult, fee_mult_half, get_fee, invalid_amm_amount, invalid_amm_asset,
@@ -426,8 +427,8 @@ pub use st_takes_asset::{StTakesAsset, associate_asset};
 pub use st_tx::{
     MAX_BATCH_SIGNER_COUNT, MAX_BATCH_TX_COUNT, STTx, SignatureRole, TxnSql,
     build_multi_signing_data as build_sttx_multi_signing_data,
-    finish_multi_signing_data as finish_sttx_multi_signing_data, is_pseudo_tx, passes_local_checks,
-    signature_field, signature_role, signing_prefix,
+    finish_multi_signing_data as finish_sttx_multi_signing_data, is_array_element_okay,
+    is_pseudo_tx, passes_local_checks, signature_field, signature_role, signing_prefix,
     start_multi_signing_data as start_sttx_multi_signing_data, sterilize,
 };
 pub use st_validation::{

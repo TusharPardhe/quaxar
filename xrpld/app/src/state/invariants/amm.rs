@@ -200,6 +200,28 @@ pub(super) fn validates_amm_state<V: ApplyView + ?Sized>(
             {
                 return Ok(false);
             }
+            // rippled 291be0270e: the burn can't leave the LPToken balance
+            // below the floor relative to the pool. rippled reads the pool
+            // with the transaction's Asset/Asset2; they name the same AMM as
+            // the entry's sfAsset/sfAsset2 and the floor product is symmetric.
+            if sandbox.rules().enabled(&protocol::fix_cleanup_3_5_0())
+                && let (Some(account), Some(asset), Some(asset2), Some(after)) = (
+                    state.amm_account,
+                    state.asset,
+                    state.asset2,
+                    &state.lpt_balance_after,
+                )
+            {
+                let (Some(amount), Some(amount2)) = (
+                    account_holds_asset_amount(sandbox, account, asset, sf("sfAmount"))?,
+                    account_holds_asset_amount(sandbox, account, asset2, sf("sfAmount2"))?,
+                ) else {
+                    return Ok(false);
+                };
+                if ledger::check_lp_token_floor(&amount, &amount2, after) != Ter::TES_SUCCESS {
+                    return Ok(false);
+                }
+            }
             Ok(true)
         }
         protocol::TxType::AMM_VOTE => {
