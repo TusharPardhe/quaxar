@@ -1614,6 +1614,15 @@ impl consensus::algorithm::ConsensusAdaptor for AppRclConsensusAdaptor {
         self.is_validator()
     }
 
+    /// As `RCLConsensus::getJson`: rippled `NodeID`s in hex.
+    fn json_node_key(&self, node: &PublicKey) -> String {
+        protocol::calc_node_id(node).to_string()
+    }
+
+    fn json_peer_position(&self, position: &RclCxPeerPos) -> protocol::JsonValue {
+        rcl_peer_pos_json(position)
+    }
+
     fn have_validated(&self) -> bool {
         self.ledger_master_runtime.ledger_master().have_validated()
     }
@@ -1758,6 +1767,10 @@ impl AppConsensus {
         now: NetClockTimePoint,
         work: &PendingAcceptWork,
     ) -> bool {
+        // rippled 3.5.0 aea0c6284e: buildLCL logged why the build failed.
+        // Clear the building marker here, as consensusBuilt would have;
+        // LedgerMaster::checkAccept reads it.
+        self.adaptor.ledger_master_runtime.set_building_ledger(0);
         if self.state.phase() != consensus::algorithm::ConsensusPhase::Accepted {
             tracing::warn!(
                 target: "consensus",
@@ -2437,8 +2450,13 @@ mod tests {
             .lock()
             .expect("pending accept lock") = Some(failed_candidate_work(Arc::clone(&parent)));
 
+        // on_close marked the next ledger as being built.
+        runner.adaptor.ledger_master_runtime.set_building_ledger(11);
+
         let work = failed_candidate_work(Arc::clone(&parent));
         assert!(runner.restart_after_failed_candidate_build(NetClockTimePoint::new(1_020), &work,));
+        // rippled 3.5.0 aea0c6284e: the failure clears the building marker.
+        assert_eq!(runner.adaptor.ledger_master_runtime.building_ledger(), None);
 
         let after = root
             .closed_ledger()

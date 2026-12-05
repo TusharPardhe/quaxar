@@ -257,6 +257,17 @@ pub trait ConsensusAdaptor {
         false
     }
 
+    /// Render a node id as `getJson` does, for the round-failure log.
+    fn json_node_key(&self, node: &Self::NodeId) -> String {
+        node.to_string()
+    }
+
+    /// Render a peer position as `PeerPosition::getJson` does, for the
+    /// round-failure log.
+    fn json_peer_position(&self, position: &Self::PeerPos) -> protocol::JsonValue {
+        protocol::JsonValue::Object(position.proposal().get_json())
+    }
+
     /// Whether the local node has ever completed a validation. Matches
     /// rippled's `Adaptor::haveValidated` predicate used by `shouldPause`.
     fn have_validated(&self) -> bool {
@@ -333,6 +344,9 @@ pub struct Consensus<A: ConsensusAdaptor, C: ConsensusClock = SystemConsensusClo
     mode: MonitoredMode,
     first_round: bool,
     have_close_time_consensus: bool,
+    /// Whether this round has logged its full state (rippled 3.5.0
+    /// `loggedFullState_`, b541c1728c).
+    logged_full_state: bool,
 
     converge_percent: i64,
     open_time: ConsensusTimer,
@@ -385,6 +399,7 @@ impl<A: ConsensusAdaptor, C: ConsensusClock> Consensus<A, C> {
             mode: MonitoredMode::new(ConsensusMode::Observing),
             first_round: true,
             have_close_time_consensus: false,
+            logged_full_state: false,
             converge_percent: 0,
             open_time: ConsensusTimer::default(),
             close_resolution: Duration::from_secs(30),
@@ -604,6 +619,7 @@ impl<A: ConsensusAdaptor, C: ConsensusClock> Consensus<A, C> {
         self.converge_percent = 0;
         self.close_time_avalanche_state = crate::algorithm::params::AvalancheState::Init;
         self.have_close_time_consensus = false;
+        self.logged_full_state = false;
         self.open_time.reset(self.clock.now());
         self.curr_peer_positions.clear();
         self.acquired.clear();
@@ -1309,10 +1325,73 @@ impl<A: ConsensusAdaptor, C: ConsensusClock> Consensus<A, C> {
             if self.establish_counter < minimum_counter {
                 return false;
             }
+            self.log_round_failure(adaptor, "Consensus expired");
             self.leave_consensus(adaptor);
+        }
+        // There is consensus, but the network moved on without us.
+        if state == ConsensusState::MovedOn {
+            self.log_round_failure(adaptor, "Unable to reach consensus");
         }
 
         true
+    }
+
+    /// rippled 3.5.0 `Consensus::logRoundFailure` (b541c1728c): log why the
+    /// round failed with a short summary on each call, and the full state once
+    /// per round. The full state goes out as one line per peer position,
+    /// acquired set and dispute, each starting with "Consensus state for
+    /// ledger", so the per-message size limit does not cut off the
+    /// per-validator votes.
+    fn log_round_failure(&mut self, adaptor: &A, reason: &str) {
+        for line in self.round_failure_lines(adaptor, reason) {
+            tracing::error!(target: "consensus", "{line}");
+        }
+    }
+
+    /// The lines `log_round_failure` writes, in order.
+    fn round_failure_lines(&mut self, adaptor: &A, reason: &str) -> Vec<String> {
+        let compact = |value: &protocol::JsonValue| serde_json::to_string(value).unwrap_or_default();
+        let node_key = |node: &A::NodeId| adaptor.json_node_key(node);
+        let peer_json = |position: &A::PeerPos| adaptor.json_peer_position(position);
+        let seq = Into::<u64>::into(self.previous_ledger.seq()) + 1;
+
+        let brief = protocol::JsonValue::Object(self.get_json(false, &node_key, &peer_json));
+        let mut lines = vec![format!("{reason} for ledger {seq}. {}", compact(&brief))];
+        if std::mem::replace(&mut self.logged_full_state, true) {
+            return lines;
+        }
+
+        let header = format!("Consensus state for ledger {seq}");
+        let mut summary = self.get_json(true, &node_key, &peer_json);
+        summary.remove("peer_positions");
+        summary.remove("acquired");
+        summary.remove("disputes");
+        lines.push(format!(
+            "{header} summary {}",
+            compact(&protocol::JsonValue::Object(summary))
+        ));
+        for (node, position) in &self.curr_peer_positions {
+            lines.push(format!(
+                "{header} peer_position {} {}",
+                node_key(node),
+                compact(&peer_json(position))
+            ));
+        }
+        let mut acquired = self.acquired.keys().map(ToString::to_string).collect::<Vec<_>>();
+        acquired.sort();
+        for id in acquired {
+            lines.push(format!("{header} acquired {id}"));
+        }
+        if let Some(result) = &self.result {
+            for (id, dispute) in &result.disputes {
+                lines.push(format!(
+                    "{header} dispute {} {}",
+                    id.to_string(),
+                    compact(&dispute.get_json(&node_key))
+                ));
+            }
+        }
+        lines
     }
 
     /// Revoke our outstanding proposal, if any, and cease proposing until
@@ -2246,4 +2325,57 @@ mod tests {
         assert!(!brief.contains_key("peer_positions"));
         assert!(!brief.contains_key("current_ms"));
     }
+
+    /// rippled 3.5.0 b541c1728c (ConsensusTest.failed_round_log): each call
+    /// logs the reason and a compact summary; the first call in a round also
+    /// logs the full state, one entry per line, each under the 12 KB limit.
+    #[test]
+    fn round_failure_logs_the_full_state_once_per_round() {
+        let adaptor = MockAdaptor::new();
+        let mut c: Consensus<MockAdaptor> = Consensus::new();
+        let start = NetClockTimePoint::new(1000);
+        c.start_round(&adaptor, start, 0, genesis_ledger(), &HashSet::default(), true);
+        let effective_idle = adaptor
+            .parms
+            .ledger_idle_interval
+            .max(Duration::from_secs(10) * 2);
+        let closed_at = start + time::Duration::seconds(effective_idle.as_secs() as i64 + 1);
+        c.timer_entry(&adaptor, closed_at);
+        let peer_set = MockTxSet::with(&[7, 8]);
+        let peer_set_id = peer_set.id();
+        adaptor.state.borrow_mut().tx_sets.insert(peer_set_id, peer_set);
+        for node in [98, 99] {
+            let proposal = ConsensusProposal::new(0, 1, peer_set_id, closed_at, closed_at, node);
+            assert!(c.peer_proposal(&adaptor, closed_at, &MockPeerPos { proposal }));
+        }
+
+        let next_seq = u64::from(genesis_ledger().seq()) + 1;
+        let header = format!("Consensus state for ledger {next_seq}");
+        let lines = c.round_failure_lines(&adaptor, "Consensus expired");
+        assert!(lines[0].starts_with(&format!("Consensus expired for ledger {next_seq}. {{")));
+        assert!(lines[1].starts_with(&format!("{header} summary {{")));
+        assert!(!lines[1].contains("\"disputes\""));
+        assert!(!lines[1].contains("\"peer_positions\""));
+        assert!(!lines[1].contains("\"acquired\""));
+        let count = |kind: &str| {
+            lines
+                .iter()
+                .filter(|line| line.starts_with(&format!("{header} {kind} ")))
+                .count()
+        };
+        assert_eq!(count("peer_position"), 2);
+        assert!(count("acquired") >= 1);
+        assert_eq!(count("dispute"), 2);
+        assert!(lines.iter().all(|line| line.len() < 12 * 1024));
+
+        // A later failure in the same round logs only the reason.
+        let again = c.round_failure_lines(&adaptor, "Unable to reach consensus");
+        assert_eq!(again.len(), 1);
+        assert!(again[0].starts_with(&format!("Unable to reach consensus for ledger {next_seq}. ")));
+
+        // The next round logs its full state again.
+        c.start_round(&adaptor, closed_at, 0, genesis_ledger(), &HashSet::default(), true);
+        assert!(c.round_failure_lines(&adaptor, "Consensus expired").len() > 1);
+    }
+
 }
