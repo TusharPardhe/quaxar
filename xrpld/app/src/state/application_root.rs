@@ -8732,8 +8732,12 @@ impl ApplicationRoot {
             .validators
             .apply_lists(manifest, version, blobs, site_uri, Some(hash));
 
-        if result.best_disposition() <= ListDisposition::KnownSequence {
-            self.broadcast_v1_validator_list(&result, hash);
+        // rippled applyListsAndBroadcast: relay a new, expired, pending or
+        // already-known list while its publisher is available or expired.
+        if result.best_disposition() <= ListDisposition::KnownSequence
+            && result.status <= crate::validator::validator_list::PublisherStatus::Expired
+        {
+            self.broadcast_validator_lists(&result, hash);
         }
         if result.publisher_key.is_some()
             && let Err(error) = self.persist_manifest_caches()
@@ -8747,49 +8751,84 @@ impl ApplicationRoot {
         result
     }
 
-    /// Apply a v1 list received from a peer. The source peer is installed in
-    /// HashRouter before rebroadcast selection, preventing an accepted list
-    /// from being echoed straight back to its sender.
-    pub fn apply_validator_lists_from_peer(
+    /// rippled `PeerImp::onValidatorListMessage`: admit, hash, deduplicate,
+    /// apply and relay a validator list received from a peer, then record the
+    /// peer's publisher sequence and charge it for the worst disposition.
+    /// `intake` carries the message's text fields unchanged.
+    pub fn on_peer_validator_list(
         &self,
         peer_id: overlay::PeerId,
-        manifest: &str,
-        version: u32,
-        blobs: &[ValidatorBlobInfo],
-        site_uri: String,
-        hash: Uint256,
-    ) -> PublisherListStats {
-        self.registry
+        message_type: &str,
+        intake: crate::validator::list_relay::PeerListIntake,
+    ) -> Option<PublisherListStats> {
+        use crate::validator::list_relay::{PeerListIntake, disposition_charge};
+        use overlay::Overlay;
+
+        let peer = self
+            .overlay_runtime()
+            .and_then(|overlay_rt| overlay_rt.overlay().find_peer_by_short_id(peer_id));
+        let charge = |fee: &resource::Charge, reason: &str| {
+            if let Some(peer) = &peer {
+                peer.charge(fee.clone(), reason.to_owned());
+            }
+        };
+        let (manifest, version, blobs) = match intake {
+            PeerListIntake::NoBlobs => {
+                tracing::warn!(target: "overlay", peer_id, "Ignored malformed {message_type}");
+                charge(&resource::FEE_HEAVY_BURDEN_PEER, "no blobs");
+                return None;
+            }
+            PeerListIntake::OversizedManifest => {
+                tracing::warn!(target: "overlay", peer_id,
+                    "Ignored {message_type} with oversized manifest");
+                charge(&resource::FEE_MALFORMED_DATA, "oversized manifest");
+                return None;
+            }
+            PeerListIntake::Ready {
+                manifest,
+                version,
+                blobs,
+            } => (manifest, version, blobs),
+        };
+        let hash = crate::validator::validator_list::validator_list_collection_hash(
+            &manifest, version, &blobs,
+        );
+        if !self
+            .registry
             .hash_router
-            .add_suppression_peer(hash, peer_id);
-        self.apply_validator_lists(manifest, version, blobs, site_uri, hash)
+            .add_suppression_peer(hash, peer_id)
+        {
+            tracing::debug!(target: "overlay", peer_id,
+                "{message_type}: received duplicate {message_type}");
+            charge(&resource::FEE_USELESS_DATA, "duplicate");
+            return None;
+        }
+        let site_uri = peer
+            .as_ref()
+            .map(|peer| peer.remote_address().to_string())
+            .unwrap_or_default();
+        let result = self.apply_validator_lists(&manifest, version, &blobs, site_uri, hash);
+        if matches!(
+            result.best_disposition(),
+            ListDisposition::Accepted | ListDisposition::Expired | ListDisposition::Pending
+        ) && let (Some(peer), Some(publisher)) = (&peer, result.publisher_key)
+        {
+            peer.set_publisher_list_sequence(publisher, result.sequence);
+        }
+        if let Some((fee, reason)) = disposition_charge(result.worst_disposition()) {
+            charge(fee, reason);
+        }
+        tracing::debug!(target: "overlay", peer_id, version,
+            best = ?result.best_disposition(), "Processed {message_type}");
+        Some(result)
     }
 
     pub(crate) fn shared_hash_router(&self) -> Arc<xrpl_core::HashRouter> {
         Arc::clone(&self.registry.hash_router)
     }
 
-    pub(crate) fn validator_list_relay_skip(
-        &self,
-        hash: Uint256,
-    ) -> Option<std::collections::BTreeSet<overlay::PeerId>> {
-        self.registry.hash_router.should_relay(hash)
-    }
-
-    pub(crate) fn add_validator_list_suppression_peer(
-        &self,
-        hash: Uint256,
-        peer_id: overlay::PeerId,
-    ) -> bool {
-        self.registry
-            .hash_router
-            .add_suppression_peer(hash, peer_id)
-    }
-
     /// rippled `broadcastBlobs` for lists `update_trusted` rotated in to
-    /// current. quaxar's list relay sends the current list to every peer
-    /// that negotiated validator-list propagation, as it does after a site
-    /// or peer list is applied.
+    /// current, sent the same way as after a site or peer list is applied.
     fn broadcast_rotated_validator_lists(
         &self,
         rotated: &[crate::validator::validator_list::RotatedPublisherList],
@@ -8804,62 +8843,32 @@ impl ApplicationRoot {
                 crate::validator::validator_list::PublisherStatus::Available,
                 list.sequence,
             );
-            self.broadcast_v1_validator_list(&stats, hash);
+            self.broadcast_validator_lists(&stats, hash);
         }
     }
 
-    fn broadcast_v1_validator_list(&self, result: &PublisherListStats, hash: Uint256) {
-        use overlay::{Overlay, ProtocolFeature};
+    /// rippled `ValidatorList::broadcastBlobs`: one relay decision for the
+    /// list hash, then v2 collections to peers on protocol 2.2 and later and
+    /// the v1 current list to peers on 2.1. Fields are the site's text.
+    fn broadcast_validator_lists(&self, result: &PublisherListStats, hash: Uint256) {
+        use overlay::Overlay;
 
         let Some(publisher) = result.publisher_key else {
             return;
         };
-        let Some(to_skip) = self.registry.hash_router.should_relay(hash) else {
+        let Some(collection) = self.validators.collection_for_broadcast(publisher) else {
             return;
         };
-        let Some(serde_json::Value::Object(body)) =
-            self.validators.get_available(&publisher.to_hex(), Some(1))
-        else {
-            return;
-        };
-        let Some(manifest) = body.get("manifest").and_then(serde_json::Value::as_str) else {
-            return;
-        };
-        let Some(blob) = body.get("blob").and_then(serde_json::Value::as_str) else {
-            return;
-        };
-        let Some(signature) = body.get("signature").and_then(serde_json::Value::as_str) else {
-            return;
-        };
-        let Some(signature) = basics::string_utilities::str_unhex(signature) else {
-            return;
-        };
-        let protocol = overlay::ProtocolMessage::new(overlay::ProtocolPayload::ValidatorList(
-            overlay::TmValidatorList {
-                manifest: basics::base64::base64_decode(manifest),
-                blob: basics::base64::base64_decode(blob),
-                signature,
-                version: 1,
-            },
-        ));
         let Some(overlay_rt) = self.overlay_runtime() else {
             return;
         };
-        for peer in overlay_rt.overlay().active_peers() {
-            if to_skip.contains(&peer.id())
-                || !peer.supports_feature(ProtocolFeature::ValidatorListPropagation)
-                || peer.publisher_list_sequence(publisher).unwrap_or_default() >= result.sequence
-            {
-                continue;
-            }
-            peer.set_publisher_list_sequence(publisher, result.sequence);
-            peer.send(overlay::Message::new(protocol.clone(), None));
-            // Match v1 sendValidatorList: each successful outbound message is
-            // recorded as a suppression peer before future rebroadcasts.
-            self.registry
-                .hash_router
-                .add_suppression_peer(hash, peer.id());
-        }
+        let peers = overlay_rt.overlay().active_peers();
+        crate::validator::list_relay::broadcast_blobs(
+            &peers,
+            &collection,
+            hash,
+            &self.registry.hash_router,
+        );
     }
 
     pub fn validator_sites(&self) -> Arc<ValidatorSite> {

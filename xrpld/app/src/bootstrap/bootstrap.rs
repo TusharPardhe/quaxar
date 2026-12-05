@@ -468,7 +468,6 @@ impl crate::ValidatorSiteSink for BootstrapValidatorSiteSink {
             .0
             .apply_validator_lists(manifest, version, blobs, site_uri, hash);
         synchronize_unl_blocked(&self.0);
-        broadcast_validator_list_collection(&self.0, &stats, hash);
         stats
     }
 
@@ -3265,58 +3264,24 @@ fn run_start_mode_consensus_loop(
                     let (validator_lists, validator_list_collections) =
                         take_validator_list_inbound(&overlay_rt.overlay());
 
-                    // Drain validator list messages and apply them to the local UNL
-                    let messages = validator_lists;
-                    if !messages.is_empty() {
-                        for msg in messages {
-                            let tm = &msg.message;
-                            if validator_list_manifest_oversized(&tm.manifest, std::iter::empty()) {
-                                charge_oversized_validator_list_manifest(
-                                    root,
-                                    msg.peer_id,
-                                    "ValidatorList",
-                                );
-                                continue;
-                            }
-                            let manifest_b64 = basics::base64::base64_encode(&tm.manifest);
-                            let blob_info = crate::validator::validator_list::ValidatorBlobInfo {
-                                blob: basics::base64::base64_encode(&tm.blob),
-                                signature: basics::str_hex::str_hex(&tm.signature),
-                                manifest: None,
-                            };
-                            let hash = crate::validator::validator_list::validator_list_collection_hash(
-                                &manifest_b64,
-                                tm.version,
-                                std::slice::from_ref(&blob_info),
-                            );
-                            let stats = root.apply_validator_lists_from_peer(
-                                msg.peer_id,
-                                &manifest_b64,
-                                tm.version,
-                                &[blob_info],
-                                String::new(),
-                                hash,
-                            );
-                            synchronize_unl_blocked(root);
-                            broadcast_validator_list_collection(root, &stats, hash);
-                            tracing::trace!(
-                                target: "overlay",
-                                version = tm.version,
-                                ?stats,
-                                "applied TMValidatorList from peer"
-                            );
-                        }
-                    }
-
-                    // v2 validator-list collections use the same application
-                    // and replay semantics as v1, but preserve all current and
-                    // pending blobs for peers that negotiated the v2 feature.
-                    for collection in validator_list_collections {
-                        apply_validator_list_collection_from_peer(
-                            root,
-                            collection.peer_id,
-                            &collection.message,
+                    // Apply peer validator lists with rippled's
+                    // onValidatorListMessage rules. The fields are the
+                    // publisher site's text, carried unchanged.
+                    for msg in validator_lists {
+                        root.on_peer_validator_list(
+                            msg.peer_id,
+                            "ValidatorList",
+                            crate::validator::list_relay::intake_v1(&msg.message),
                         );
+                        synchronize_unl_blocked(root);
+                    }
+                    for collection in validator_list_collections {
+                        root.on_peer_validator_list(
+                            collection.peer_id,
+                            "ValidatorListCollection",
+                            crate::validator::list_relay::intake_collection(&collection.message),
+                        );
+                        synchronize_unl_blocked(root);
                     }
                 }
             })
@@ -3524,240 +3489,6 @@ fn validator_list_threshold_from_config(
         _ => Err(
             "Config section [validator_list_threshold] should contain single value only".to_owned(),
         ),
-    }
-}
-
-/// Convert a peer collection only after the same bounded manifest admission
-/// used by `Manifest.cpp`; version and blob-count checks mirror PeerImp.
-fn validator_list_collection_blobs(
-    collection: &overlay::TmValidatorListCollection,
-) -> Option<(String, u32, Vec<crate::ValidatorBlobInfo>)> {
-    if collection.version < 2
-        || collection.manifest.is_empty()
-        || collection.manifest.len() > crate::validator::validator_list::MAX_MANIFEST_BYTES
-        || collection.blobs.is_empty()
-        || collection.blobs.len() > crate::validator::validator_list::MAX_SUPPORTED_BLOBS
-    {
-        return None;
-    }
-    let mut blobs = Vec::with_capacity(collection.blobs.len());
-    for blob in &collection.blobs {
-        if blob.manifest.as_ref().is_some_and(|manifest| {
-            manifest.len() > crate::validator::validator_list::MAX_MANIFEST_BYTES
-        }) {
-            return None;
-        }
-        blobs.push(crate::ValidatorBlobInfo {
-            blob: basics::base64::base64_encode(&blob.blob),
-            signature: basics::str_hex::str_hex(&blob.signature),
-            manifest: blob
-                .manifest
-                .as_ref()
-                .map(|manifest| basics::base64::base64_encode(manifest)),
-        });
-    }
-    Some((
-        basics::base64::base64_encode(&collection.manifest),
-        collection.version,
-        blobs,
-    ))
-}
-
-#[derive(Debug)]
-struct ValidatorListCollectionMessage {
-    message: overlay::Message,
-    hash: Uint256,
-}
-
-fn build_validator_list_collection_messages(
-    collection: &crate::ValidatorListCollectionForBroadcast,
-    peer_sequence: usize,
-    max_message_size: usize,
-) -> Vec<ValidatorListCollectionMessage> {
-    let blobs = collection
-        .blobs
-        .iter()
-        .filter(|entry| entry.sequence > peer_sequence)
-        .filter_map(|entry| {
-            Some(overlay::message::wire::ValidatorBlobInfo {
-                manifest: entry
-                    .blob
-                    .manifest
-                    .as_ref()
-                    .map(|manifest| basics::base64::base64_decode(manifest)),
-                blob: basics::base64::base64_decode(&entry.blob.blob),
-                signature: basics::string_utilities::str_unhex(&entry.blob.signature)?,
-            })
-        })
-        .collect::<Vec<_>>();
-    if blobs.is_empty() {
-        return Vec::new();
-    }
-
-    fn build_part(
-        version: u32,
-        manifest: &[u8],
-        blobs: &[overlay::message::wire::ValidatorBlobInfo],
-        max_message_size: usize,
-        messages: &mut Vec<ValidatorListCollectionMessage>,
-    ) {
-        let collection = overlay::TmValidatorListCollection {
-            version,
-            manifest: manifest.to_vec(),
-            blobs: blobs.to_vec(),
-        };
-        let payload = overlay::ProtocolPayload::ValidatorListCollection(collection);
-        if overlay::HEADER_BYTES.saturating_add(payload.encoded_len()) <= max_message_size {
-            let hash = protocol::sha512_half(payload.encode_to_vec());
-            messages.push(ValidatorListCollectionMessage {
-                message: overlay::Message::new(overlay::ProtocolMessage::new(payload), None),
-                hash,
-            });
-        } else if blobs.len() > 1 {
-            let middle = blobs.len() / 2;
-            build_part(
-                version,
-                manifest,
-                &blobs[..middle],
-                max_message_size,
-                messages,
-            );
-            build_part(
-                version,
-                manifest,
-                &blobs[middle..],
-                max_message_size,
-                messages,
-            );
-        }
-    }
-
-    let mut messages = Vec::new();
-    build_part(
-        collection.version.max(2),
-        &basics::base64::base64_decode(&collection.manifest),
-        &blobs,
-        max_message_size,
-        &mut messages,
-    );
-    messages
-}
-
-/// Send v2 collections with PeerImp-compatible recipient filtering, bounded
-/// frames, and both original and emitted-message suppression records.
-fn broadcast_validator_list_collection(
-    root: &crate::ApplicationRoot,
-    stats: &crate::PublisherListStats,
-    hash: Uint256,
-) {
-    use overlay::{Overlay, ProtocolFeature};
-
-    if stats.best_disposition() > crate::ListDisposition::KnownSequence {
-        return;
-    }
-    let Some(publisher) = stats.publisher_key else {
-        return;
-    };
-    let Some(to_skip) = root.validator_list_relay_skip(hash) else {
-        return;
-    };
-    let Some(collection) = root.validators().collection_for_broadcast(publisher) else {
-        return;
-    };
-    let Some(overlay_rt) = root.overlay_runtime() else {
-        return;
-    };
-    for peer in overlay_rt.overlay().active_peers() {
-        if to_skip.contains(&peer.id())
-            || !peer.supports_feature(ProtocolFeature::ValidatorList2Propagation)
-        {
-            continue;
-        }
-        let peer_sequence = peer.publisher_list_sequence(publisher).unwrap_or_default();
-        if peer_sequence >= collection.max_sequence {
-            continue;
-        }
-        let messages = build_validator_list_collection_messages(
-            &collection,
-            peer_sequence,
-            overlay::MAXIMUM_MESSAGE_SIZE,
-        );
-        // Match the reference empty-placeholder behavior: do not rebuild an
-        // unsendable oversized collection for this peer on every refresh.
-        peer.set_publisher_list_sequence(publisher, collection.max_sequence);
-        for message in messages {
-            peer.send(message.message);
-            root.add_validator_list_suppression_peer(message.hash, peer.id());
-        }
-        root.add_validator_list_suppression_peer(hash, peer.id());
-    }
-}
-
-/// Apply a received v2 collection through the shared ValidatorList state and
-/// then run the bootstrap-owned UNL synchronization and v2 propagation.
-fn apply_validator_list_collection_from_peer(
-    root: &crate::ApplicationRoot,
-    peer_id: overlay::PeerId,
-    collection: &overlay::TmValidatorListCollection,
-) {
-    // rippled 3.5.0 a41c0679f2: reject oversized manifests before hashing or
-    // applying the message, and charge kFeeMalformedData.
-    if validator_list_manifest_oversized(
-        &collection.manifest,
-        collection
-            .blobs
-            .iter()
-            .filter_map(|blob| blob.manifest.as_deref()),
-    ) {
-        charge_oversized_validator_list_manifest(root, peer_id, "ValidatorListCollection");
-        return;
-    }
-    let Some((manifest, version, blobs)) = validator_list_collection_blobs(collection) else {
-        return;
-    };
-    let hash = crate::validator::validator_list::validator_list_collection_hash(
-        &manifest, version, &blobs,
-    );
-    let stats = root.apply_validator_lists_from_peer(
-        peer_id,
-        &manifest,
-        version,
-        &blobs,
-        String::new(),
-        hash,
-    );
-    synchronize_unl_blocked(root);
-    broadcast_validator_list_collection(root, &stats, hash);
-}
-
-/// Whether a validator-list message carries a collection or blob manifest
-/// over `kMaxManifestBase64` (rippled 3.5.0 a41c0679f2). rippled puts the
-/// site's base64 text on the wire; this bound is never exceeded by an honest
-/// peer under that encoding or under quaxar's decoded-bytes reading, so the
-/// charge cannot hit one. A manifest between the raw and base64 bounds is
-/// still refused, uncharged, by `validator_list_collection_blobs`.
-fn validator_list_manifest_oversized<'a>(
-    manifest: &[u8],
-    mut blob_manifests: impl Iterator<Item = &'a [u8]>,
-) -> bool {
-    let max = crate::validator::validator_list::MAX_MANIFEST_BASE64_BYTES;
-    manifest.len() > max || blob_manifests.any(|blob_manifest| blob_manifest.len() > max)
-}
-
-fn charge_oversized_validator_list_manifest(
-    root: &crate::ApplicationRoot,
-    peer_id: overlay::PeerId,
-    message_type: &str,
-) {
-    tracing::warn!(target: "overlay", peer_id, "Ignored {message_type} with oversized manifest");
-    if let Some(peer) = root
-        .overlay_runtime()
-        .and_then(|overlay_rt| overlay_rt.overlay().find_peer_by_short_id(peer_id))
-    {
-        peer.charge(
-            (*resource::FEE_MALFORMED_DATA).clone(),
-            "oversized manifest".to_owned(),
-        );
     }
 }
 
@@ -7948,9 +7679,9 @@ mod tests {
         APPLICATION_SWEEP_MALLOC_TRIM_TAG, ENDPOINT_HANDOUT_LIMIT, FetchPackAdmission,
         GenericGetObjectAdmission, LedgerDataIngressDisposition, LedgerReplayRequest, MainRuntime,
         StartUpType, admit_ledger_replay_request, amendments_from_config, build_endpoint_handout,
-        build_validator_list_collection_messages, candidate_data_is_admissible,
-        classify_fetch_pack_request, classify_generic_get_object_request, configured_feature_ids,
-        configured_sweep_interval, fetch_pack_failure_charge, finish_ledger_replay_request,
+        candidate_data_is_admissible, classify_fetch_pack_request,
+        classify_generic_get_object_request, configured_feature_ids, configured_sweep_interval,
+        fetch_pack_failure_charge, finish_ledger_replay_request,
         get_ledger_send_queue_is_admissible, get_object_query_send_queue_is_admissible,
         ledger_data_nodes_are_admissible, ledger_data_sequence_is_admissible,
         ledger_replay_job_may_serve, load_bootstrap_ledger_from_file, manifest_rate_limit_policy,
@@ -7959,13 +7690,13 @@ mod tests {
         should_schedule_coordinator_fetch_pack_wake, should_schedule_relayed_transaction,
         spawn_shutdown_watcher, transaction_object_request_is_admissible,
         trim_after_application_sweep_with, trusted_first_manifest_payloads,
-        validator_list_collection_blobs, validator_list_threshold_from_config,
+        validator_list_threshold_from_config,
     };
     use super::{ApplicationSweepActions, run_application_sweep};
+    use crate::ApplicationRoot;
     use crate::state::manifest::{
         MAX_UNTRUSTED_MANIFESTS, ManifestDisposition, ManifestLimits, ManifestRateLimitCapPolicy,
     };
-    use crate::{ApplicationRoot, ValidatorListBroadcastBlob, ValidatorListCollectionForBroadcast};
     use basics::base_uint::Uint256;
     use basics::basic_config::BasicConfig;
     use basics::blob::Blob;
@@ -8390,120 +8121,6 @@ mod tests {
         // rippled 54cfdda00b: trusted manifests are never capped; only the
         // untrusted suffix is bounded.
         assert_eq!(selected, vec![vec![1], vec![2], vec![3], vec![4], vec![5]]);
-    }
-
-    #[test]
-    fn validator_list_v2_messages_are_recipient_filtered_size_bounded_and_chunk_hashed() {
-        let blob = |sequence, fill| ValidatorListBroadcastBlob {
-            sequence,
-            blob: crate::ValidatorBlobInfo {
-                blob: basics::base64::base64_encode(&vec![fill; 128]),
-                signature: basics::str_hex::str_hex(&vec![fill; 72]),
-                manifest: None,
-            },
-        };
-        let collection = ValidatorListCollectionForBroadcast {
-            publisher_key: protocol::PublicKey::from_bytes([2; 33]),
-            max_sequence: 3,
-            version: 2,
-            manifest: basics::base64::base64_encode(&[0xAB; 16]),
-            blobs: vec![blob(1, 1), blob(2, 2), blob(3, 3)],
-        };
-        let one_blob = ValidatorListCollectionForBroadcast {
-            blobs: vec![collection.blobs[0].clone()],
-            ..collection.clone()
-        };
-        let max_size = build_validator_list_collection_messages(&one_blob, 0, usize::MAX)
-            .pop()
-            .expect("single blob collection")
-            .message
-            .get_buffer_size();
-        let messages = build_validator_list_collection_messages(&collection, 0, max_size);
-        assert_eq!(messages.len(), 3);
-        assert!(
-            messages
-                .iter()
-                .all(|message| message.message.get_buffer_size() <= max_size)
-        );
-        assert_eq!(
-            messages
-                .iter()
-                .map(|message| message.hash)
-                .collect::<std::collections::HashSet<_>>()
-                .len(),
-            3
-        );
-
-        let later_peer = build_validator_list_collection_messages(&collection, 1, max_size);
-        assert_eq!(later_peer.len(), 2);
-        let fills = later_peer
-            .iter()
-            .map(|message| match &message.message.protocol().payload {
-                overlay::ProtocolPayload::ValidatorListCollection(collection) => {
-                    collection.blobs[0].blob[0]
-                }
-                _ => panic!("expected validator list collection"),
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(fills, vec![2, 3]);
-    }
-
-    #[test]
-    fn validator_list_collection_conversion_enforces_manifest_bounds() {
-        let collection = overlay::TmValidatorListCollection {
-            version: 2,
-            manifest: vec![7; crate::validator::validator_list::MAX_MANIFEST_BYTES],
-            blobs: vec![overlay::message::wire::ValidatorBlobInfo {
-                manifest: Some(vec![
-                    8;
-                    crate::validator::validator_list::MAX_MANIFEST_BYTES
-                ]),
-                blob: vec![9],
-                signature: vec![10],
-            }],
-        };
-        let (manifest, version, blobs) =
-            validator_list_collection_blobs(&collection).expect("bounded collection is accepted");
-        assert_eq!(version, 2);
-        assert_eq!(
-            basics::base64::base64_decode(&manifest),
-            collection.manifest
-        );
-        assert_eq!(blobs.len(), 1);
-        assert_eq!(
-            blobs[0]
-                .manifest
-                .as_ref()
-                .map(|m| basics::base64::base64_decode(m)),
-            collection.blobs[0].manifest
-        );
-
-        let oversized = overlay::TmValidatorListCollection {
-            manifest: vec![0; crate::validator::validator_list::MAX_MANIFEST_BYTES + 1],
-            ..collection
-        };
-        assert!(validator_list_collection_blobs(&oversized).is_none());
-    }
-
-    // rippled 3.5.0 a41c0679f2: a collection or blob manifest over
-    // kMaxManifestBase64 is charged kFeeMalformedData before hashing.
-    #[test]
-    fn oversized_validator_list_manifests_are_detected_before_hashing() {
-        let max = crate::validator::validator_list::MAX_MANIFEST_BASE64_BYTES;
-        assert_eq!(max, 480);
-        let ok = vec![0u8; max];
-        let big = vec![0u8; max + 1];
-        use super::validator_list_manifest_oversized;
-        assert!(!validator_list_manifest_oversized(&ok, std::iter::empty()));
-        assert!(validator_list_manifest_oversized(&big, std::iter::empty()));
-        assert!(!validator_list_manifest_oversized(
-            &ok,
-            [ok.as_slice()].into_iter()
-        ));
-        assert!(validator_list_manifest_oversized(
-            &ok,
-            [ok.as_slice(), big.as_slice()].into_iter()
-        ));
     }
 
     #[test]

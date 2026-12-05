@@ -1124,3 +1124,227 @@ fn update_trusted_reports_rotated_pending_lists_for_broadcast() {
     );
     assert!(list.listed(validator_master));
 }
+
+// ---------------------------------------------------------------------------
+// Validator-list wire format. rippled 3.5.0 puts the site's text on the wire:
+// `manifest` and `blob` are base64 strings and `signature` is the hex string
+// (ValidatorList.cpp buildValidatorListMessage; applyLists base64-decodes the
+// manifest and blob and hex-decodes the signature it is handed by PeerImp).
+// ---------------------------------------------------------------------------
+
+/// A TMValidatorListCollection built the way rippled builds one: the text
+/// fields copied in as bytes.
+fn rippled_collection(
+    manifest: &str,
+    blobs: &[ValidatorBlobInfo],
+) -> overlay::TmValidatorListCollection {
+    overlay::TmValidatorListCollection {
+        version: 2,
+        manifest: manifest.as_bytes().to_vec(),
+        blobs: blobs
+            .iter()
+            .map(|blob| overlay::message::wire::ValidatorBlobInfo {
+                manifest: blob.manifest.as_ref().map(|m| m.as_bytes().to_vec()),
+                blob: blob.blob.as_bytes().to_vec(),
+                signature: blob.signature.as_bytes().to_vec(),
+            })
+            .collect(),
+    }
+}
+
+fn ready(
+    intake: app::validator::list_relay::PeerListIntake,
+) -> (String, u32, Vec<ValidatorBlobInfo>) {
+    match intake {
+        app::validator::list_relay::PeerListIntake::Ready {
+            manifest,
+            version,
+            blobs,
+        } => (manifest, version, blobs),
+        other => panic!("expected a ready list, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_collection_built_as_rippled_builds_it_is_accepted() {
+    let clock = FixedClock { now_ripple: 80_000 };
+    let site = publisher(181, 182);
+    let list = list_with_publishers("wire-rippled-collection", clock, &[&site]);
+    let blob = signed_blob(
+        &site,
+        1,
+        u64::from(clock.now_ripple) + 3600,
+        (&site.signing, &site.signing_secret),
+    );
+    let message = rippled_collection(&site.manifest, std::slice::from_ref(&blob));
+
+    let (manifest, version, blobs) = ready(app::validator::list_relay::intake_collection(&message));
+    assert_eq!(manifest, site.manifest);
+    assert_eq!(blobs, vec![blob]);
+    let result = list.apply_lists(&manifest, version, &blobs, String::new(), None);
+    assert_eq!(result.best_disposition(), ListDisposition::Accepted);
+    assert_eq!(result.worst_disposition(), ListDisposition::Accepted);
+    assert_eq!(result.publisher_key, Some(site.master));
+}
+
+#[test]
+fn a_v1_list_built_as_rippled_built_it_is_accepted() {
+    let clock = FixedClock { now_ripple: 80_000 };
+    let site = publisher(183, 184);
+    let list = list_with_publishers("wire-rippled-v1", clock, &[&site]);
+    let blob = signed_blob(
+        &site,
+        1,
+        u64::from(clock.now_ripple) + 3600,
+        (&site.signing, &site.signing_secret),
+    );
+    let message = overlay::TmValidatorList {
+        manifest: site.manifest.as_bytes().to_vec(),
+        blob: blob.blob.as_bytes().to_vec(),
+        signature: blob.signature.as_bytes().to_vec(),
+        version: 1,
+    };
+    let (manifest, version, blobs) = ready(app::validator::list_relay::intake_v1(&message));
+    assert_eq!(
+        list.apply_lists(&manifest, version, &blobs, String::new(), None)
+            .best_disposition(),
+        ListDisposition::Accepted
+    );
+}
+
+/// A parser that follows rippled's rules for the fields of a received
+/// collection: the bytes are a std::string, the manifest is
+/// `deserializeManifest(base64Decode(manifest))`, the signature is
+/// `strUnHex(signature)` and the blob is `base64Decode(blob)` holding the
+/// list JSON. Returns the strings it would pass to applyLists.
+fn parse_as_rippled(
+    message: &overlay::TmValidatorListCollection,
+) -> (String, Vec<ValidatorBlobInfo>) {
+    let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).expect("rippled text field");
+    let manifest = text(&message.manifest);
+    let parsed = deserialize_manifest(&basics::base64::base64_decode(&manifest))
+        .expect("manifest is base64 of a serialized manifest");
+    assert!(parsed.verify());
+    let blobs = message
+        .blobs
+        .iter()
+        .map(|blob| {
+            let signature = text(&blob.signature);
+            basics::string_utilities::str_unhex(&signature).expect("signature is hex");
+            let body = text(&blob.blob);
+            let json: serde_json::Value =
+                serde_json::from_slice(&basics::base64::base64_decode(&body))
+                    .expect("blob is base64 of the list JSON");
+            assert!(json.get("sequence").is_some());
+            ValidatorBlobInfo {
+                blob: body,
+                signature,
+                manifest: blob.manifest.as_deref().map(text),
+            }
+        })
+        .collect();
+    (manifest, blobs)
+}
+
+// What quaxar sends must parse under rippled's rules and be accepted by a
+// node that has not seen the list. The v1 and v2 messages both round-trip.
+#[test]
+fn what_quaxar_sends_round_trips_through_rippled_rules() {
+    let clock = FixedClock { now_ripple: 80_000 };
+    let site = publisher(185, 186);
+    let sender = list_with_publishers("wire-sender", clock, &[&site]);
+    let receiver = list_with_publishers("wire-receiver", clock, &[&site]);
+    let receiver_v1 = list_with_publishers("wire-receiver-v1", clock, &[&site]);
+    let current = signed_blob(
+        &site,
+        1,
+        u64::from(clock.now_ripple) + 3600,
+        (&site.signing, &site.signing_secret),
+    );
+    assert_eq!(
+        sender
+            .apply_lists(&site.manifest, 2, &[current], String::new(), None)
+            .best_disposition(),
+        ListDisposition::Accepted
+    );
+    let collection = sender
+        .collection_for_broadcast(site.master)
+        .expect("available list");
+
+    let messages = app::validator::list_relay::build_v2_messages(
+        &collection,
+        0,
+        overlay::MAXIMUM_MESSAGE_SIZE,
+    );
+    assert_eq!(messages.len(), 1);
+    // Through the encoded frame, as a peer receives it.
+    let frame = messages[0].message.get_buffer(overlay::Compressed::Off);
+    let decoded = overlay::decode_protocol_message(frame, false)
+        .expect("decodes")
+        .message
+        .expect("whole frame");
+    let overlay::ProtocolPayload::ValidatorListCollection(decoded) = decoded.payload else {
+        panic!("expected a collection");
+    };
+    let (manifest, blobs) = parse_as_rippled(&decoded);
+    assert_eq!(
+        receiver
+            .apply_lists(&manifest, decoded.version, &blobs, String::new(), None)
+            .best_disposition(),
+        ListDisposition::Accepted
+    );
+
+    let v1 = app::validator::list_relay::build_v1_message(&collection).expect("v1");
+    let overlay::ProtocolPayload::ValidatorList(v1) = &v1.message.protocol().payload else {
+        panic!("expected a v1 list");
+    };
+    let as_collection = overlay::TmValidatorListCollection {
+        version: v1.version,
+        manifest: v1.manifest.clone(),
+        blobs: vec![overlay::message::wire::ValidatorBlobInfo {
+            manifest: None,
+            blob: v1.blob.clone(),
+            signature: v1.signature.clone(),
+        }],
+    };
+    let (manifest, blobs) = parse_as_rippled(&as_collection);
+    assert_eq!(
+        receiver_v1
+            .apply_lists(&manifest, 1, &blobs, String::new(), None)
+            .best_disposition(),
+        ListDisposition::Accepted
+    );
+}
+
+// The fields quaxar sent before this fix (base64-decoded manifest and blob,
+// hex-decoded signature) are Invalid under rippled's rules, which is what
+// made rippled charge kFeeInvalidSignature "invalid list disposition".
+#[test]
+fn decoded_fields_are_invalid_under_rippled_rules() {
+    let clock = FixedClock { now_ripple: 80_000 };
+    let site = publisher(187, 188);
+    let list = list_with_publishers("wire-decoded", clock, &[&site]);
+    let blob = signed_blob(
+        &site,
+        1,
+        u64::from(clock.now_ripple) + 3600,
+        (&site.signing, &site.signing_secret),
+    );
+    let message = overlay::TmValidatorListCollection {
+        version: 2,
+        manifest: basics::base64::base64_decode(&site.manifest),
+        blobs: vec![overlay::message::wire::ValidatorBlobInfo {
+            manifest: None,
+            blob: basics::base64::base64_decode(&blob.blob),
+            signature: basics::string_utilities::str_unhex(&blob.signature).expect("hex"),
+        }],
+    };
+    let (manifest, version, blobs) = ready(app::validator::list_relay::intake_collection(&message));
+    let result = list.apply_lists(&manifest, version, &blobs, String::new(), None);
+    assert_eq!(result.best_disposition(), ListDisposition::Invalid);
+    assert_eq!(
+        app::validator::list_relay::disposition_charge(result.worst_disposition())
+            .map(|(_, reason)| reason),
+        Some("invalid list disposition")
+    );
+}
