@@ -2286,19 +2286,29 @@ fn validate_escrow_finish_preflight(tx: &STTx, _rules: &Rules) -> NotTec {
 }
 
 /// `EscrowFinish::preflightSigValidated`: after signature validation, a
-/// condition that failed the fulfillment comparison is DER-parsed under
-/// fixCleanup3_5_0. Pre-amendment keeps the cached-invalid behavior.
+/// condition and fulfillment that failed the comparison are DER-parsed
+/// under fixCleanup3_5_0. Pre-amendment keeps the cached-invalid behavior.
 pub fn validate_escrow_finish_condition_after_signature(tx: &STTx, rules: &Rules) -> NotTec {
-    // rippled checks only when both Condition and Fulfillment are present; a
-    // malformed condition always fails the fulfillment check, so it always
-    // carries the cached invalid flag.
+    // rippled checks only when both Condition and Fulfillment are present. A
+    // malformed condition or fulfillment always fails checkCondition, so it
+    // always carries the cached invalid flag.
     let condition = get_field_by_symbol("sfCondition");
+    let fulfillment = get_field_by_symbol("sfFulfillment");
     if rules.enabled(&protocol::fix_cleanup_3_5_0())
         && tx.is_field_present(condition)
-        && tx.is_field_present(get_field_by_symbol("sfFulfillment"))
-        && protocol::crypto::conditions::deserialize_condition(&tx.get_field_vl(condition)).is_err()
+        && tx.is_field_present(fulfillment)
     {
-        return Ter::TEM_MALFORMED;
+        if protocol::crypto::conditions::deserialize_condition(&tx.get_field_vl(condition)).is_err()
+        {
+            return Ter::TEM_MALFORMED;
+        }
+        // rippled 89ebe442cf: a fulfillment that does not deserialize
+        // (including an oversized one) is temMALFORMED too.
+        if protocol::crypto::conditions::deserialize_fulfillment(&tx.get_field_vl(fulfillment))
+            .is_err()
+        {
+            return Ter::TEM_MALFORMED;
+        }
     }
     Ter::TES_SUCCESS
 }

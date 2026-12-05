@@ -414,3 +414,60 @@ fn batch_signer_keys_are_checked_after_ordering() {
         Ter::TEM_BAD_SIGNATURE
     );
 }
+
+const CB1: [u8; 39] = [
+    0xA0, 0x25, 0x80, 0x20, 0xE3, 0xB0, 0xC4, 0x42, 0x98, 0xFC, 0x1C, 0x14, 0x9A, 0xFB, 0xF4, 0xC8,
+    0x99, 0x6F, 0xB9, 0x24, 0x27, 0xAE, 0x41, 0xE4, 0x64, 0x9B, 0x93, 0x4C, 0xA4, 0x95, 0x99, 0x1B,
+    0x78, 0x52, 0xB8, 0x55, 0x81, 0x01, 0x00,
+];
+const FB1: [u8; 4] = [0xA0, 0x02, 0x80, 0x00];
+const FB2: [u8; 7] = [0xA0, 0x05, 0x80, 0x03, 0x61, 0x61, 0x61];
+
+/// rippled 89ebe442cf Escrow_test: a fulfillment that does not deserialize
+/// is temMALFORMED in EscrowFinish::preflightSigValidated under
+/// fixCleanup3_5_0; before it, it reaches doApply (tecCRYPTOCONDITION_ERROR).
+#[test]
+fn escrow_finish_malformed_fulfillment_is_malformed_with_cleanup() {
+    use tx::validate_escrow_finish_condition_after_signature as check;
+    let finish = |condition: &[u8], fulfillment: &[u8]| {
+        let condition = condition.to_vec();
+        let fulfillment = fulfillment.to_vec();
+        ordinary_tx(TxType::ESCROW_FINISH, move |tx| {
+            tx.set_account_id(sf("sfOwner"), AccountID::from_array([0xB7; 20]));
+            tx.set_field_u32(sf("sfOfferSequence"), 1);
+            tx.set_field_vl(sf("sfCondition"), &condition);
+            tx.set_field_vl(sf("sfFulfillment"), &fulfillment);
+        })
+    };
+    // The oversized fulfillment from the rippled test: a consistent header
+    // whose payload is one byte over kMaxSerializedFulfillment.
+    let payload = 257usize;
+    let mut oversized = vec![0xA0, 0x82, (payload >> 8) as u8, (payload & 0xFF) as u8];
+    oversized.resize(oversized.len() + payload, 0x80);
+    let malformed: [Vec<u8>; 6] = [
+        CB1.to_vec(),
+        FB1[..3].to_vec(),
+        FB1[1..].to_vec(),
+        Vec::new(),
+        oversized,
+        vec![0xA0; 2000],
+    ];
+    for fulfillment in &malformed {
+        let tx = finish(&CB1, fulfillment);
+        assert_eq!(
+            check(&tx, &cleanup()),
+            Ter::TEM_MALFORMED,
+            "{fulfillment:02X?}"
+        );
+        assert_eq!(check(&tx, &Rules::default()), Ter::TES_SUCCESS);
+    }
+    // A well-formed fulfillment that does not match is left to doApply,
+    // and the matching one passes.
+    assert_eq!(check(&finish(&CB1, &FB2), &cleanup()), Ter::TES_SUCCESS);
+    assert_eq!(check(&finish(&CB1, &FB1), &cleanup()), Ter::TES_SUCCESS);
+    // A malformed condition is still temMALFORMED first.
+    assert_eq!(
+        check(&finish(&CB1[1..], &FB1), &cleanup()),
+        Ter::TEM_MALFORMED
+    );
+}
