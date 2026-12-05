@@ -4251,8 +4251,15 @@ fn take_object_reply(
 
     // Store each object whose request was awaited. The reply is charged by
     // its size less the data that answers a request, awaited or late.
+    //
+    // Hardening beyond rippled 3.5.0: an object whose data does not hash to
+    // its hash is not stored and its bytes count as unused. rippled stores
+    // it, and only getFetchPack rejects it, so it can never be used.
     let mut used_bytes = 0usize;
     for ((key, object), answer) in keys.iter().zip(data).zip(&answers) {
+        if !ledger::fetch_pack::fetch_pack_data_matches(key.1, object) {
+            continue;
+        }
         if *answer == Answer::Awaited {
             outcome.store.push((key.1, object.to_vec()));
         }
@@ -4332,8 +4339,12 @@ fn take_fetch_pack_reply(
         }
         let data = object.data.as_deref().unwrap_or_default();
         // An object while no ledger is named is not used. One too large to
-        // cache is not stored, and is charged by its size.
-        if pack_seq == 0 || data.len() > ledger::fetch_pack::FETCH_PACK_MAX_NODE_BYTES {
+        // cache is not stored, and is charged by its size. Hardening beyond
+        // rippled 3.5.0: so is one whose data does not hash to its hash.
+        if pack_seq == 0
+            || data.len() > ledger::fetch_pack::FETCH_PACK_MAX_NODE_BYTES
+            || !ledger::fetch_pack::fetch_pack_data_matches(hash, data)
+        {
             continue;
         }
         if store_current {
@@ -7262,8 +7273,8 @@ mod tests {
         use overlay::peer_requests::PeerRequestState;
         let state_node =
             overlay::message::wire::tm_get_object_by_hash::ObjectType::OtStateNode as i32;
-        let asked = Uint256::from_array([1; 32]);
-        let other = Uint256::from_array([2; 32]);
+        let asked = protocol::sha512_half(vec![7u8; 40]);
+        let other = protocol::sha512_half(vec![8u8; 40]);
         let requests = PeerRequestState::default();
         requests.add_object_requests_at(&[(state_node, asked)], std::time::Instant::now());
 
@@ -7328,9 +7339,9 @@ mod tests {
             ledger_hash: Some(have.data().to_vec()),
             fat: None,
             objects: vec![
-                object(Uint256::from_array([1; 32]), vec![1; 8], Some(10)),
-                object(Uint256::from_array([2; 32]), vec![2; 8], Some(10)),
-                object(Uint256::from_array([3; 32]), vec![3; 8], Some(9)),
+                object(protocol::sha512_half(vec![1u8; 8]), vec![1; 8], Some(10)),
+                object(protocol::sha512_half(vec![2u8; 8]), vec![2; 8], Some(10)),
+                object(protocol::sha512_half(vec![3u8; 8]), vec![3; 8], Some(9)),
             ],
         };
 
@@ -7350,6 +7361,72 @@ mod tests {
         assert!(outcome.progress);
         assert_eq!(outcome.pack_seq, 9);
         assert!(outcome.fee.fee().is_none());
+    }
+
+    /// Hardening beyond rippled 3.5.0: a by-hash reply object whose data
+    /// does not hash to its hash is not stored, and its bytes are charged as
+    /// unused data. Its request is still answered, as in rippled.
+    #[test]
+    fn object_reply_with_data_under_the_wrong_hash_is_not_stored_and_is_charged() {
+        use overlay::peer_requests::{PeerRequestState, compute_reply_bytes_fee};
+        let state_node =
+            overlay::message::wire::tm_get_object_by_hash::ObjectType::OtStateNode as i32;
+        let asked = Uint256::from_array([0x31; 32]);
+        let requests = PeerRequestState::default();
+        requests.add_object_requests_at(&[(state_node, asked)], std::time::Instant::now());
+
+        // Over the free reply allowance, so the unused bytes are charged.
+        let junk = vec![0x5A; ledger::fetch_pack::FETCH_PACK_MAX_NODE_BYTES];
+        let reply = object_reply(vec![object(asked, junk.clone(), None)]);
+        let outcome = super::take_object_reply(&reply, Some(&requests));
+        assert!(outcome.store.is_empty());
+        let unused = compute_reply_bytes_fee(junk.len()).cost();
+        assert!(unused > 0);
+        assert!(outcome.fee.fee().map(resource::Charge::cost) >= Some(unused));
+
+        // The same reply with matching data is stored and free.
+        let good = vec![0x5B; 1024 * 1024];
+        let good_hash = protocol::sha512_half(good.clone());
+        requests.add_object_requests_at(&[(state_node, good_hash)], std::time::Instant::now());
+        let reply = object_reply(vec![object(good_hash, good.clone(), None)]);
+        let outcome = super::take_object_reply(&reply, Some(&requests));
+        assert_eq!(outcome.store, vec![(good_hash, good)]);
+        assert!(outcome.fee.fee().is_none());
+    }
+
+    /// Hardening beyond rippled 3.5.0: fetch-pack objects under the wrong
+    /// hash are not stored and their bytes are charged as unused data.
+    #[test]
+    fn fetch_pack_objects_under_the_wrong_hash_are_not_stored_and_are_charged() {
+        use overlay::message::wire::tm_get_object_by_hash::ObjectType;
+        use overlay::peer_requests::{PeerRequestState, compute_reply_bytes_fee};
+        let want = Uint256::from_array([0x45; 32]);
+        let good = vec![1u8; 64];
+        let junk = vec![2u8; ledger::fetch_pack::FETCH_PACK_MAX_NODE_BYTES];
+        let pack = overlay::TmGetObjectByHash {
+            r#type: ObjectType::OtFetchPack as i32,
+            query: false,
+            ledger_hash: Some(want.data().to_vec()),
+            fat: None,
+            objects: vec![
+                object(protocol::sha512_half(good.clone()), good.clone(), Some(10)),
+                object(Uint256::from_array([3; 32]), junk.clone(), Some(10)),
+            ],
+        };
+        let requests = PeerRequestState::default();
+        requests.add_object_requests_at(
+            &[(ObjectType::OtFetchPack as i32, want)],
+            std::time::Instant::now(),
+        );
+        let outcome = super::take_fetch_pack_reply(&pack, Some(&requests), |_| false);
+        assert_eq!(
+            outcome.store,
+            vec![(protocol::sha512_half(good.clone()), good)]
+        );
+        assert!(outcome.got_fetch_pack);
+        let unused = compute_reply_bytes_fee(junk.len()).cost();
+        assert!(unused > 0);
+        assert!(outcome.fee.fee().map(resource::Charge::cost) >= Some(unused));
     }
 
     /// rippled 76e2ddd917: a malformed hash ends the request before any
