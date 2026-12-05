@@ -2430,7 +2430,12 @@ fn run_start_mode_consensus_loop(
             .overlay()
             .queued_inbound()
             .set_proposal_router(Box::new(move |proposal| {
-                let trusted = proposal_root.validators().trusted(proposal.public_key);
+                // rippled 3.5.0 16b144b423: one getTrustedKey lookup decides
+                // trust (the signer's master key if trusted).
+                let trusted = proposal_root
+                    .validators()
+                    .get_trusted_key(proposal.public_key)
+                    .is_some();
                 let policy = proposal_root.relay_untrusted_proposals_policy();
                 // Drop policy precedes HashRouter source admission and the
                 // later signature check, exactly as in PeerImp::onMessage.
@@ -2467,6 +2472,18 @@ fn run_start_mode_consensus_loop(
                         // signature check. Untrusted traffic never enters the
                         // consensus strand; it may still relay under `all`.
                         if !cluster && !proposal.check_sign() {
+                            // rippled PeerImp::checkPropose charges a bad
+                            // signature.
+                            tracing::warn!(target: "consensus", peer = proposal.peer_id,
+                                "Proposal fails sig check");
+                            if let Some(peer) = job_root.overlay_runtime().and_then(|overlay_rt| {
+                                overlay_rt.overlay().find_peer_by_short_id(proposal.peer_id)
+                            }) {
+                                peer.charge(
+                                    (*resource::FEE_INVALID_SIGNATURE).clone(),
+                                    "Proposal fails sig check".to_owned(),
+                                );
+                            }
                             return;
                         }
                         if trusted {

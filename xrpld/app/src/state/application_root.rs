@@ -8528,6 +8528,10 @@ impl ApplicationRoot {
         // Expiry and rotation can change UNL blocking without changing the
         // trusted key set, so synchronize before this early return.
         self.set_unl_blocked(self.validators.unl_blocked());
+        // rippled 3.5.0 fbbad31e7e: broadcast each rotated pending list after
+        // the ValidatorList lock is released, since the broadcast takes the
+        // overlay's lock to enumerate peers.
+        self.broadcast_rotated_validator_lists(&trust_changes.rotated);
         if trust_changes.added.is_empty() && trust_changes.removed.is_empty() {
             return Ok(());
         }
@@ -8625,6 +8629,28 @@ impl ApplicationRoot {
         self.registry
             .hash_router
             .add_suppression_peer(hash, peer_id)
+    }
+
+    /// rippled `broadcastBlobs` for lists `update_trusted` rotated in to
+    /// current. quaxar's list relay sends the current list to every peer
+    /// that negotiated validator-list propagation, as it does after a site
+    /// or peer list is applied.
+    fn broadcast_rotated_validator_lists(
+        &self,
+        rotated: &[crate::validator::validator_list::RotatedPublisherList],
+    ) {
+        for list in rotated {
+            let Some(hash) = list.hash else {
+                continue;
+            };
+            let stats = PublisherListStats::with_publisher(
+                ListDisposition::Accepted,
+                list.publisher_key,
+                crate::validator::validator_list::PublisherStatus::Available,
+                list.sequence,
+            );
+            self.broadcast_v1_validator_list(&stats, hash);
+        }
     }
 
     fn broadcast_v1_validator_list(&self, result: &PublisherListStats, hash: Uint256) {

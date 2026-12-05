@@ -393,6 +393,7 @@ fn trusted_publisher_acceptance_surfaces_listed_and_trusted_public_api_output() 
                 .into_iter()
                 .collect(),
             removed: HashSet::new().into_iter().collect(),
+            rotated: Vec::new(),
         }
     );
 
@@ -1049,4 +1050,67 @@ fn a_publisher_revocation_survives_a_restart() {
             .best_disposition(),
         ListDisposition::Untrusted
     );
+}
+
+// rippled 3.5.0 fbbad31e7e: a pending list that update_trusted rotates in to
+// current is reported so the caller broadcasts it after the ValidatorList
+// lock is released.
+#[test]
+fn update_trusted_reports_rotated_pending_lists_for_broadcast() {
+    let clock = FixedClock { now_ripple: 70_000 };
+    let pending_publisher = publisher(178, 179);
+    let list = list_with_publishers("rotation-broadcast", clock, &[&pending_publisher]);
+    let validator_secret = SecretKey::from_bytes([0x79; 32]);
+    let validator_signing = SecretKey::from_bytes([0x7A; 32]);
+    let (validator_manifest, validator_master, _) = manifest_blob(
+        &validator_secret,
+        KeyType::Ed25519,
+        &validator_signing,
+        KeyType::Secp256k1,
+        1,
+    );
+    let effective = u64::from(clock.now_ripple) + 600;
+    let blob = base64_encode(
+        serde_json::json!({
+            "sequence": 3,
+            "effective": effective,
+            "expiration": effective + 3600,
+            "validators": [{
+                "validation_public_key": validator_master.to_hex(),
+                "manifest": validator_manifest,
+            }],
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    let signature = sign_list(
+        &blob,
+        &pending_publisher.signing,
+        &pending_publisher.signing_secret,
+    );
+    let blobs = vec![ValidatorBlobInfo {
+        blob,
+        signature,
+        manifest: None,
+    }];
+    let hash = validator_list_collection_hash(&pending_publisher.manifest, 2, &blobs);
+    assert_eq!(
+        list.apply_lists(&pending_publisher.manifest, 2, &blobs, String::new(), Some(hash))
+            .best_disposition(),
+        ListDisposition::Pending
+    );
+
+    // Before the effective time nothing rotates.
+    assert!(list.update_trusted(&HashSet::new(), clock.now_ripple).rotated.is_empty());
+
+    let changes = list.update_trusted(&HashSet::new(), effective as u32);
+    assert_eq!(
+        changes.rotated,
+        vec![app::RotatedPublisherList {
+            publisher_key: pending_publisher.master,
+            sequence: 3,
+            hash: Some(hash),
+        }]
+    );
+    assert!(list.listed(validator_master));
 }

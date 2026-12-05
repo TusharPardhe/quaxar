@@ -162,6 +162,18 @@ pub struct ValidatorListStatusSnapshot {
 pub struct TrustChanges {
     pub added: BTreeSet<AccountID>,
     pub removed: BTreeSet<AccountID>,
+    /// Pending lists that `update_trusted` rotated in to current. rippled
+    /// broadcasts each one after `ValidatorList`'s lock is released
+    /// (fbbad31e7e); the caller does that from here.
+    pub rotated: Vec<RotatedPublisherList>,
+}
+
+/// A publisher's pending list that became current in `update_trusted`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RotatedPublisherList {
+    pub publisher_key: PublicKey,
+    pub sequence: usize,
+    pub hash: Option<basics::base_uint::Uint256>,
 }
 
 pub trait ValidatorListClock: Send + Sync + 'static {
@@ -465,18 +477,25 @@ impl<C: ValidatorListClock> ValidatorList<C> {
         let close_time = clamp_stale_lcl_close_time(close_time, self.clock.now_ripple());
         let mut state = self.state.write().expect("validator list write lock");
         let mut all_publishers_available = true;
+        let mut rotated = Vec::new();
         let publisher_keys = state.publisher_lists.keys().copied().collect::<Vec<_>>();
         for publisher_key in publisher_keys {
             let mut collection = state
                 .publisher_lists
                 .remove(&publisher_key)
                 .expect("publisher collection");
-            rotate_pending_collection(
+            if let Some(sequence) = rotate_pending_collection(
                 &self.validator_manifests,
                 &mut collection,
                 close_time,
                 &mut state.key_listings,
-            );
+            ) {
+                rotated.push(RotatedPublisherList {
+                    publisher_key,
+                    sequence,
+                    hash: collection.current.hash,
+                });
+            }
             if collection.status == PublisherStatus::Available
                 && collection.current.valid_until <= close_time
             {
@@ -496,7 +515,10 @@ impl<C: ValidatorListClock> ValidatorList<C> {
             state.unl_blocked = false;
         }
 
-        let mut changes = TrustChanges::default();
+        let mut changes = TrustChanges {
+            rotated,
+            ..TrustChanges::default()
+        };
         let mut trusted_master_keys = state.trusted_master_keys.clone();
         trusted_master_keys.retain(|public_key| {
             let keep = state
@@ -1511,16 +1533,14 @@ fn rotate_pending_collection(
     collection: &mut PublisherListCollection,
     close_time: u32,
     key_listings: &mut HashMap<PublicKey, usize>,
-) {
+) -> Option<usize> {
     let ready_sequences = collection
         .remaining
         .iter()
         .take_while(|(_, pending)| pending.valid_from <= close_time)
         .map(|(sequence, _)| *sequence)
         .collect::<Vec<_>>();
-    let Some(sequence) = ready_sequences.last().copied() else {
-        return;
-    };
+    let sequence = ready_sequences.last().copied()?;
 
     let old_list = collection.current.list.clone();
     collection.current = collection
@@ -1544,6 +1564,7 @@ fn rotate_pending_collection(
     {
         collection.remaining.remove(&skipped);
     }
+    Some(sequence)
 }
 
 fn remove_current_list(
