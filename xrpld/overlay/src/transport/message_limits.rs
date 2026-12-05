@@ -890,6 +890,31 @@ mod tests {
         );
     }
 
+    // rippled 3.5.0 `MessageLimits<TMTransaction>`: `kTxMaxSizeBytes` (918,744
+    // since c1e6c265f6) plus `kSmallMessageBytes`. A transaction an older
+    // release accepts (up to 1 MiB) is dropped from its header.
+    #[test]
+    fn transaction_limit_is_the_largest_transaction_plus_one_kilobyte() {
+        use ProtocolMessageType as Mt;
+        assert_eq!(protocol::TX_MAX_SIZE_BYTES, 918_744);
+        assert_eq!(
+            message_limits(Mt::MtTransaction).max_payload_bytes,
+            918_744 + 1024
+        );
+        assert_eq!(
+            reject_from_header(Mt::MtTransaction, 919_768, 919_768, false, usize::MAX),
+            None
+        );
+        assert_eq!(
+            reject_from_header(Mt::MtTransaction, 919_769, 0, false, usize::MAX),
+            Some(MessageRejection::Oversized)
+        );
+        assert_eq!(
+            reject_from_header(Mt::MtTransaction, 1024 * 1024, 0, false, usize::MAX),
+            Some(MessageRejection::Oversized)
+        );
+    }
+
     #[test]
     fn unknown_fields_are_capped_at_sixteen() {
         let ping = TmPing {
