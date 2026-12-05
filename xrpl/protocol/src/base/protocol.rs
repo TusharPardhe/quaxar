@@ -5,7 +5,17 @@ use basics::base_uint::Uint256;
 use crate::{Bips, Bips32, TenthBips, TenthBips32, ValueUnit};
 
 pub const TX_MIN_SIZE_BYTES: usize = 32;
-pub const TX_MAX_SIZE_BYTES: usize = 1024 * 1024;
+/// Largest legal byte size of a transaction.
+///
+/// rippled c1e6c265f6: capped at the largest length the ledger's
+/// variable-length encoder can write,
+/// `Serializer::MAX_VALUE_OF_LENGTH_FOR_3_BYTE_HEADER`. The const assertion
+/// below pins the two together.
+pub const TX_MAX_SIZE_BYTES: usize = 918_744;
+const _: () = assert!(
+    TX_MAX_SIZE_BYTES <= crate::Serializer::MAX_VALUE_OF_LENGTH_FOR_3_BYTE_HEADER,
+    "TX_MAX_SIZE_BYTES exceeds the ledger VL encoder limit"
+);
 pub const UNFUNDED_OFFER_REMOVE_LIMIT: usize = 1000;
 pub const EXPIRED_OFFER_REMOVE_LIMIT: usize = 256;
 pub const OVERSIZE_METADATA_CAP: usize = 5200;

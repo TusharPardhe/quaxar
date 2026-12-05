@@ -26,8 +26,10 @@ use crate::{
     get_field_by_symbol, to_base58, verify, xrp_account,
 };
 
-const TX_MIN_SIZE_BYTES: i32 = 32;
-const TX_MAX_SIZE_BYTES: i32 = 1024 * 1024;
+const TX_MIN_SIZE_BYTES: i32 = crate::base::protocol::TX_MIN_SIZE_BYTES as i32;
+// rippled c1e6c265f6: a transaction the parser admits must be one the
+// ledger's rawTxInsert can VL-encode.
+const TX_MAX_SIZE_BYTES: i32 = crate::base::protocol::TX_MAX_SIZE_BYTES as i32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SignatureRole {
