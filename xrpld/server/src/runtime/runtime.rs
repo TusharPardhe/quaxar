@@ -564,8 +564,13 @@ impl ServerRuntime<BuiltinDispatcher<ApplicationServerInfo<OwnedApplicationServe
         }
         let path_source: Arc<dyn rpc::PathFinderSource + Send + Sync> = Arc::new(source.clone());
         let public_url = crate::tunnel::PublicUrl::new(crate::tunnel::PublicUrlConfig::default());
+        // One PathRequestManager: the one the app's update_paths job services
+        // (rippled Application::getPathRequestManager).
+        app.set_path_update_source(rpc::ledger_path_finder_source);
+        let path_find_app = app.clone();
         let mut dispatcher = BuiltinDispatcher::new(source, (*shared_subs).clone())
-            .with_path_find(Arc::new(rpc::PathRequestManager::new()), path_source);
+            .with_path_find(app.path_request_manager(), path_source)
+            .with_new_path_request(Arc::new(move || path_find_app.new_path_request()));
         dispatcher.public_url = Some(public_url.handle());
         let mut runtime = Self::with_status_source(
             app.basic_app().handle(),

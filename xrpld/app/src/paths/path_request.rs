@@ -130,7 +130,10 @@ impl PathRequest {
             &self.context,
         );
         self.params = params.clone();
-        self.last_ledger_index = ledger_index;
+        // rippled doCreate runs the fast search without recording a serviced
+        // ledger: lastIndex_ stays 0, so the first updateAll pass services
+        // the request as new and pushes its first full reply.
+        let _ = ledger_index;
         self.last_index_was_open = false;
         self.legacy = legacy;
         self.api_version = api_version;
@@ -153,10 +156,16 @@ impl PathRequest {
     /// (2975524653). Returns whether the request must be recomputed for the
     /// ledger `ledger_index`, and records that ledger as serviced.
     ///
-    /// A request is skipped for an older ledger, and for the same ledger
-    /// unless the last service used an open view and this one is closed.
-    /// A forced update always runs and never moves the serviced index back.
-    pub fn needs_update(&mut self, ledger_index: u32, is_open_view: bool) -> bool {
+    /// A pass that handles only new requests (`new_only`) skips one already
+    /// serviced. A request is skipped for an older ledger, and for the same
+    /// ledger unless the last service used an open view and this one is
+    /// closed. A forced update always runs and never moves the serviced
+    /// index back. rippled's `inProgress_` guard is the manager's per-request
+    /// lock, held from this check to the end of the update.
+    pub fn needs_update(&mut self, new_only: bool, ledger_index: u32, is_open_view: bool) -> bool {
+        if new_only && self.last_ledger_index != 0 {
+            return false;
+        }
         if !self.force_update && self.last_ledger_index > ledger_index {
             return false;
         }
@@ -245,5 +254,15 @@ impl PathRequest {
 
     pub fn last_ledger_index(&self) -> u32 {
         self.last_ledger_index
+    }
+
+    /// rippled `PathRequest::isNew`: the request still needs its first full
+    /// reply.
+    pub fn is_new(&self) -> bool {
+        self.last_ledger_index == 0
+    }
+
+    pub fn is_legacy(&self) -> bool {
+        self.legacy
     }
 }

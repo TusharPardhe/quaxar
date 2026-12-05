@@ -1,3 +1,4 @@
+mod path_find_ws;
 mod server_ledger_human;
 mod server_ports;
 mod server_resource_charging;

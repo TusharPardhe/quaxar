@@ -71,7 +71,7 @@ use basics::tagged_cache::MonotonicClock;
 use ledger::OrderBookDB;
 use ledger::{
     ApplyView, CanonicalTXSet, Ledger, LedgerMasterCaughtUp, LedgerNodeObjectType,
-    NullOrderBookDBJournal, NullOrderBookDBRuntime, OpenView, ReadView, Sandbox, TxsRawView,
+    NullOrderBookDBJournal, OpenView, ReadView, Sandbox, TxsRawView,
 };
 use overlay::Cluster;
 use overlay::{Overlay, OverlayHandoff, OverlayImpl, PeerReservationSource};
@@ -604,6 +604,44 @@ pub(crate) struct LedgerAdvanceWorker {
 /// Older ledgers `rpc_ledger_with_node_fetcher` keeps.
 const FETCHER_ATTACHED_LEDGERS: usize = 4;
 
+/// The runtime `OrderBookDB::setup` uses on a published ledger (rippled
+/// `OrderBookDBImpl` reads these from the Application): the rebuild runs as
+/// a `JtUpdatePf` job, and its completion is `LedgerMaster::newOrderBookDB`.
+struct AppOrderBookDBRuntime(ApplicationRoot);
+
+impl ledger::OrderBookDBRuntime for AppOrderBookDBRuntime {
+    fn is_need_network_ledger(&self) -> bool {
+        self.0.need_network_ledger()
+    }
+
+    fn is_stopping(&self) -> bool {
+        self.0.job_queue.is_stopping()
+    }
+
+    fn enqueue_update(&self, job_name: String, job: ledger::OrderBookUpdateJob) {
+        let _ = self
+            .0
+            .job_queue
+            .add_job(crate::job::job_types::JobType::JtUpdatePf, job_name, job);
+    }
+
+    fn notify_new_order_book_db(&self) {
+        let _ = self.0.new_order_book_db();
+    }
+}
+
+pub(crate) fn app_order_book_db_runtime(
+    root: &ApplicationRoot,
+) -> Arc<dyn ledger::OrderBookDBRuntime> {
+    Arc::new(AppOrderBookDBRuntime(root.clone()))
+}
+
+/// A path search over one ledger, for `ApplicationRoot::update_paths`
+/// (rippled `PathRequestManager::updateAll` searches the ledger its
+/// `AssetCache` holds). A plain function, so it holds no `ApplicationRoot`.
+pub type PathUpdateSourceFactory =
+    for<'a> fn(&'a ApplicationRoot, Arc<Ledger>) -> Box<dyn crate::paths::PathFinderSource + 'a>;
+
 #[derive(Clone)]
 pub struct ApplicationRoot {
     registry: ApplicationRegistryOwners,
@@ -660,6 +698,10 @@ pub struct ApplicationRoot {
     /// (rippled pubAccountTransaction, pubProposedAccountTransaction,
     /// pubBookTransaction and pubMPTTransaction).
     routed_transaction_sink: SharedRoutedTransactionSink,
+    /// Builds the path search for a given ledger, installed by the server
+    /// crate (which owns the path engine). `update_paths` needs it to push
+    /// `path_find` updates.
+    path_update_source: Arc<std::sync::RwLock<Option<PathUpdateSourceFactory>>>,
     network_ops_state: Arc<SharedNetworkOpsState>,
     network_ops_runtime: Option<Arc<AppNetworkOpsRuntime>>,
     network_ops_validation_runtime: Option<Arc<AppNetworkOpsValidationRuntime>>,
@@ -5606,6 +5648,7 @@ impl ApplicationRoot {
             transaction_publisher: None,
             shared_subscription_manager,
             routed_transaction_sink: Arc::new(std::sync::RwLock::new(None)),
+            path_update_source: Arc::new(std::sync::RwLock::new(None)),
             network_ops_state,
             network_ops_runtime: None,
             network_ops_validation_runtime: None,
@@ -7750,6 +7793,144 @@ impl ApplicationRoot {
         if let Ok(mut guard) = self.shared_subscription_manager.write() {
             *guard = Some(Arc::new(publisher));
         }
+    }
+
+    /// rippled `Application::getPathRequestManager`.
+    pub fn path_request_manager(&self) -> Arc<crate::paths::PathRequestManager> {
+        Arc::clone(&self.registry.path_request_manager)
+    }
+
+    /// Install the per-ledger path search `update_paths` runs. Called by the
+    /// server crate, which owns the path engine.
+    pub fn set_path_update_source(&self, factory: PathUpdateSourceFactory) {
+        if let Ok(mut guard) = self.path_update_source.write() {
+            *guard = Some(factory);
+        }
+    }
+
+    /// rippled `LedgerMaster::newPathRequest`: a `path_find create` was
+    /// registered, so schedule a `JtUpdatePf` job to send its first full
+    /// reply. Returns whether path finding work is scheduled.
+    pub fn new_path_request(&self) -> bool {
+        let Some(lm_rt) = self.ledger_master_runtime() else {
+            return false;
+        };
+        lm_rt.ledger_master().new_path_request(
+            self.registry.path_request_manager.requests_pending(),
+            self.is_stopping(),
+            || self.post_update_paths("PthFindNewReq"),
+        )
+    }
+
+    /// rippled `LedgerMaster::newOrderBookDB`: the books were rebuilt, so
+    /// every request is recomputed (`forceUpdateAll`), the path ledger is
+    /// forgotten and an update job is scheduled.
+    pub fn new_order_book_db(&self) -> bool {
+        self.registry.path_request_manager.force_update_all();
+        let Some(lm_rt) = self.ledger_master_runtime() else {
+            return false;
+        };
+        lm_rt.ledger_master().new_order_book_db(
+            self.registry.path_request_manager.requests_pending(),
+            self.is_stopping(),
+            || self.post_update_paths("PthFindOBDB"),
+        )
+    }
+
+    /// rippled `LedgerMaster::newPFWork`.
+    pub fn new_path_find_work(&self, name: &'static str) -> bool {
+        let Some(lm_rt) = self.ledger_master_runtime() else {
+            return false;
+        };
+        lm_rt.ledger_master().new_path_find_work(
+            self.registry.path_request_manager.requests_pending(),
+            self.is_stopping(),
+            || self.post_update_paths(name),
+        )
+    }
+
+    fn post_update_paths(&self, name: &'static str) -> bool {
+        let root = self.clone();
+        self.job_queue.add_job(
+            crate::job::job_types::JobType::JtUpdatePf,
+            name,
+            move || root.update_paths(),
+        )
+    }
+
+    /// rippled `LedgerMaster::updatePaths`, the `JtUpdatePf` job body. Each
+    /// pass services the newest validated ledger once, or the latest closed
+    /// ledger when only a new request is waiting, and ends when there is
+    /// nothing new, the ledger is over a minute old outside standalone, or no
+    /// request is left. Every exit releases the job's path-find slot.
+    ///
+    /// quaxar's path search reads closed ledgers only, where rippled searches
+    /// the open view for a new request with no new validated ledger. Both
+    /// pass the searched view's `open()` as `is_open_view`, so here it is
+    /// always false.
+    pub fn update_paths(&self) {
+        let Some(lm_rt) = self.ledger_master_runtime() else {
+            return;
+        };
+        let lm = lm_rt.ledger_master();
+        let manager = Arc::clone(&self.registry.path_request_manager);
+        if self.need_network_ledger() {
+            tracing::debug!(target: "LedgerMaster", "Need network ledger for updating paths");
+            lm.complete_path_find_job();
+            return;
+        }
+        while !self.job_queue.is_stopping() {
+            let validated = self.validated_ledger();
+            let path_seq = lm.path_ledger().map(|ledger| ledger.header().seq);
+            let ledger = match validated {
+                Some(valid) if path_seq != Some(valid.header().seq) => {
+                    lm.set_path_ledger(Some(Arc::clone(&valid)));
+                    valid
+                }
+                _ => match (lm.has_new_path_request(), self.closed_ledger()) {
+                    (true, Some(closed)) => closed,
+                    _ => {
+                        tracing::debug!(target: "LedgerMaster",
+                            "Nothing to do for updating paths");
+                        lm.complete_path_find_job();
+                        return;
+                    }
+                },
+            };
+            if !self.standalone() {
+                let now = self.time_keeper.close_time().as_seconds();
+                if now.saturating_sub(ledger.header().close_time) > 60 {
+                    tracing::debug!(target: "LedgerMaster",
+                        "Published ledger too old for updating paths");
+                    lm.complete_path_find_job();
+                    return;
+                }
+            }
+            let factory = self.path_update_source.read().ok().and_then(|guard| *guard);
+            let (true, Some(factory)) = (manager.requests_pending(), factory) else {
+                tracing::debug!(target: "LedgerMaster",
+                    "No path requests found. Nothing to do for updating paths");
+                lm.complete_path_find_job();
+                return;
+            };
+            let source = factory(self, Arc::clone(&ledger));
+            let is_new_path_request = || lm.is_new_path_request();
+            let is_stopping = || self.job_queue.is_stopping();
+            let sent = manager.update_all(
+                source.as_ref(),
+                ledger.header().seq,
+                ledger.open(),
+                &is_new_path_request,
+                &is_stopping,
+            );
+            tracing::debug!(target: "LedgerMaster", seq = ledger.header().seq,
+                updates = sent.len(), "Updated paths");
+            if !manager.requests_pending() {
+                lm.complete_path_find_job();
+                return;
+            }
+        }
+        lm.complete_path_find_job();
     }
 
     /// Install the sink for account, book and MPT subscriptions. Called by
@@ -10014,7 +10195,7 @@ impl ApplicationRoot {
         self.on_published_ledger(Arc::clone(&full));
         let _ = self.order_book_db().setup(
             Arc::clone(&full),
-            Arc::new(NullOrderBookDBRuntime),
+            Arc::new(AppOrderBookDBRuntime(self.clone())),
             Arc::new(NullOrderBookDBJournal),
         );
         Ok(Some(full))
@@ -10278,6 +10459,11 @@ impl ApplicationRoot {
                     }
                 }
             }
+        }
+        // rippled doAdvance: after publishing, `newPFWork("PthFindNewLed")`
+        // services path_find subscriptions on the new validated ledger.
+        if !report.published.is_empty() {
+            let _ = self.new_path_find_work("PthFindNewLed");
         }
 
         // Preserve a later event that raced this serialized pass: only the

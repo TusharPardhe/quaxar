@@ -788,6 +788,52 @@ fn path_set(paths: impl IntoIterator<Item = STPath>) -> STPathSet {
     set
 }
 
+/// The path search over one ledger that `ApplicationRoot::update_paths` runs
+/// (rippled `PathRequestManager::updateAll` searches the ledger its
+/// `AssetCache` holds, not the one a request named).
+pub struct LedgerPathFinderSource<'a> {
+    app: &'a ApplicationRoot,
+    ledger: Arc<Ledger>,
+}
+
+impl app::paths::PathFinderSource for LedgerPathFinderSource<'_> {
+    fn path_find_tuning(&self) -> app::paths::PathFindTuning {
+        app::paths::PathFindTuning {
+            old: self.app.path_search_old(),
+            search: self.app.path_search(),
+            fast: self.app.path_search_fast(),
+            max: self.app.path_search_max(),
+        }
+    }
+
+    fn find_paths(
+        &self,
+        request: &PathFinderRequest,
+        _params: &protocol::JsonValue,
+        search_level: u32,
+        is_legacy: bool,
+        _api_version: u32,
+        previous_paths: &BTreeMap<Asset, STPathSet>,
+    ) -> Result<PathFinderResult, crate::Status> {
+        find_paths(
+            self.app,
+            Arc::clone(&self.ledger),
+            request,
+            search_level,
+            is_legacy,
+            previous_paths,
+        )
+    }
+}
+
+/// An [`app::PathUpdateSourceFactory`] for `ApplicationRoot::set_path_update_source`.
+pub fn ledger_path_finder_source(
+    app: &ApplicationRoot,
+    ledger: Arc<Ledger>,
+) -> Box<dyn app::paths::PathFinderSource + '_> {
+    Box::new(LedgerPathFinderSource { app, ledger })
+}
+
 pub fn find_paths(
     app: &ApplicationRoot,
     ledger: Arc<Ledger>,

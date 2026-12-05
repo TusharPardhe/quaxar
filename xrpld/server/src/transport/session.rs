@@ -254,7 +254,7 @@ pub struct WSSession {
     routed_subscriptions: Arc<Mutex<ConnectionSubscriptions>>,
     routed_task: Mutex<Option<JoinHandle<()>>>,
     app_defined: Mutex<Option<Arc<dyn Any + Send + Sync>>>,
-    rpc_state: Mutex<WsRpcState>,
+    rpc_state: Arc<Mutex<WsRpcState>>,
 }
 
 /// Enqueue without waiting; a full queue marks the client as too slow.
@@ -290,7 +290,7 @@ impl WSSession {
             routed_subscriptions: Arc::new(Mutex::new(ConnectionSubscriptions::default())),
             routed_task: Mutex::new(None),
             app_defined: Mutex::new(None),
-            rpc_state: Mutex::new(WsRpcState::default()),
+            rpc_state: Arc::new(Mutex::new(WsRpcState::default())),
         }
     }
 
@@ -673,7 +673,45 @@ impl WSSession {
     }
 }
 
+/// The `path_find` subscriber for one WebSocket connection (rippled
+/// `WSInfoSub`). It holds the connection weakly: once the connection is
+/// gone the request it carried is dropped on the next update pass.
+struct WsPathFindSink {
+    sender: mpsc::WeakSender<Message>,
+    too_slow: CancellationToken,
+    rpc_state: std::sync::Weak<Mutex<WsRpcState>>,
+}
+
+impl rpc::PathFindSink for WsPathFindSink {
+    fn is_subscribed(&self, request_id: u64) -> bool {
+        let Some(state) = self.rpc_state.upgrade() else {
+            return false;
+        };
+        let current = state
+            .lock()
+            .expect("rpc state mutex poisoned")
+            .path_request_id;
+        current == Some(request_id) && self.sender.upgrade().is_some()
+    }
+
+    fn send(&self, update: &JsonValue) {
+        let Some(sender) = self.sender.upgrade() else {
+            return;
+        };
+        let text = sonic_rs::to_string(update).unwrap_or_default();
+        let _ = enqueue(&sender, &self.too_slow, Message::Text(text.into()));
+    }
+}
+
 impl rpc::PathFindSession for WSSession {
+    fn path_find_sink(&self) -> Option<Arc<dyn rpc::PathFindSink>> {
+        Some(Arc::new(WsPathFindSink {
+            sender: self.sender.downgrade(),
+            too_slow: self.too_slow.clone(),
+            rpc_state: Arc::downgrade(&self.rpc_state),
+        }))
+    }
+
     fn session_id(&self) -> u64 {
         self.id()
     }

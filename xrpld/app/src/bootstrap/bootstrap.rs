@@ -22,7 +22,7 @@ use basics::string_utilities::str_unhex;
 use basics::tagged_cache::{CacheClock, MonotonicClock, TaggedCache};
 use ledger::{
     Ledger, LedgerConfig, LedgerHeader, LedgerInfoProvider, LedgerJournal, LedgerReplay,
-    NullOrderBookDBJournal, NullOrderBookDBRuntime, load_by_hash, load_by_index,
+    NullOrderBookDBJournal, load_by_hash, load_by_index,
 };
 use nodestore::{FetchType, ManagerImp, NodeObjectType as NodeStoreObjectType};
 use overlay::Overlay;
@@ -5954,9 +5954,12 @@ fn hydrate_loaded_ledger(
         true
     });
 
+    // The startup ledger's book rebuild runs as a JtUpdatePf job outside
+    // standalone; a null runtime would drop it and leave the order books
+    // empty until the next full rebuild.
     let _ = root.order_book_db().setup(
         Arc::clone(&ledger),
-        Arc::new(NullOrderBookDBRuntime),
+        crate::state::application_root::app_order_book_db_runtime(root),
         Arc::new(NullOrderBookDBJournal),
     );
 
