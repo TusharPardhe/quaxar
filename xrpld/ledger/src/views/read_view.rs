@@ -138,6 +138,55 @@ pub trait ReadView: Send + Sync + std::fmt::Debug {
     ) -> crate::OwnerCounts {
         count
     }
+
+    /// The read of `keylet` in the view the current payment-engine strand
+    /// started from (rippled OfferStream `cancelView_`, the strand's
+    /// `afView` over its base view). `None` when this view is not nested in
+    /// a strand sandbox (see `FlowSandbox::new_strand_root`).
+    fn strand_base_read(
+        &self,
+        _keylet: Keylet,
+    ) -> Option<Result<Option<Arc<STLedgerEntry>>, ViewError>> {
+        None
+    }
+
+    /// `balance_hook_iou` of the strand's base view (see `strand_base_read`).
+    fn strand_base_balance_hook_iou(
+        &self,
+        _account: AccountID,
+        _issuer: AccountID,
+        _amount: &STAmount,
+    ) -> Option<STAmount> {
+        None
+    }
+
+    /// `balance_hook_mpt` of the strand's base view.
+    fn strand_base_balance_hook_mpt(
+        &self,
+        _account: AccountID,
+        _issue: MPTIssue,
+        _amount: i64,
+    ) -> Option<STAmount> {
+        None
+    }
+
+    /// `balance_hook_self_issue_mpt` of the strand's base view.
+    fn strand_base_balance_hook_self_issue_mpt(
+        &self,
+        _issue: MPTIssue,
+        _amount: i64,
+    ) -> Option<STAmount> {
+        None
+    }
+
+    /// `owner_count_hook` of the strand's base view.
+    fn strand_base_owner_count_hook(
+        &self,
+        _account: AccountID,
+        _count: crate::OwnerCounts,
+    ) -> Option<crate::OwnerCounts> {
+        None
+    }
 }
 
 pub trait DigestAwareReadView: ReadView {

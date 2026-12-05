@@ -52,7 +52,7 @@ pub use domain::timeout_counter;
 pub use domain::token_helpers;
 pub use domain::transaction_state_sf;
 pub use domain::trustline;
-pub use flow_sandbox::FlowSandbox;
+pub use flow_sandbox::{FlowSandbox, StrandBaseView};
 pub use history_runtime::history;
 pub use history_runtime::history::LedgerStoreLoader;
 pub use history_runtime::history_fetch;
