@@ -663,14 +663,21 @@ pub fn can_add(a: &STAmount, b: &STAmount, mode: basics::number::RoundingMode) -
     .unwrap_or(false)
 }
 
-/// rippled `checkedStepAddOpt` (578224f2e6): add two payment-engine step
-/// amounts, returning `None` when an integral (XRP or MPT) sum is not
-/// representable in `i64`. Issued amounts are Number-backed and add as usual.
+/// rippled `checkedStepAddOpt` (578224f2e6, 5bdfe63291): add two
+/// payment-engine step amounts, returning `None` when the sum is not
+/// representable. XRP and MPT sums are always checked against `i64`.
+/// An issued (Number-backed) sum that overflows returns `None` only when
+/// `check_iou` is set (rippled passes `rules.enabled(fixCleanup3_5_0)`);
+/// otherwise the `std::overflow_error` panic propagates as before.
 /// `STAmount`'s `+` wraps integral overflow, so payment-engine accumulators
 /// must use this instead.
-pub fn checked_step_add(a: &STAmount, b: &STAmount) -> Option<STAmount> {
+pub fn checked_step_add(a: &STAmount, b: &STAmount, check_iou: bool) -> Option<STAmount> {
     if a.integral() && a.are_comparable(b) {
         signed_integral_value(a)?.checked_add(signed_integral_value(b)?)?;
+    }
+    if check_iou && !a.integral() && a.are_comparable(b) {
+        let sum = a.iou().checked_add(b.iou()).ok()?;
+        return Some(STAmount::from_iou_amount(a.fname(), sum, a.issue()));
     }
     Some(a.clone() + b.clone())
 }

@@ -63,6 +63,9 @@ pub fn execute_strands<V: ApplyView>(
     // The aggregate flow is also transactional. Individual chosen strands
     // apply only to this sandbox; an overall PATH_PARTIAL/PATH_DRY drops all
     // of them exactly as rippled's finishFlow drops its returned sandbox.
+    // rippled 5bdfe63291: the pass sums check issued overflow only under
+    // fixCleanup3_5_0.
+    let check_iou = view.rules().enabled(&protocol::fix_cleanup_3_5_0());
     let mut aggregate = FlowSandbox::new(view);
     let mut remaining_out = deliver.clone();
     let mut remaining_in = send_max.cloned();
@@ -255,8 +258,8 @@ pub fn execute_strands<V: ApplyView>(
             insert_sorted(&mut saved_ins, amount_in);
             insert_sorted(&mut saved_outs, amount_out);
             let (Some(sum_in), Some(sum_out)) = (
-                sum_sorted(&saved_ins, &total_in),
-                sum_sorted(&saved_outs, &total_out),
+                sum_sorted(&saved_ins, &total_in, check_iou),
+                sum_sorted(&saved_outs, &total_out, check_iou),
             ) else {
                 return FlowResult {
                     ter: Ter::TEC_PATH_DRY,
@@ -376,12 +379,15 @@ fn insert_sorted(amounts: &mut Vec<STAmount>, amount: STAmount) {
 
 /// Sum the retained pass amounts smallest-first. rippled 578224f2e6: `None`
 /// when an integral aggregate overflows; callers treat that as a dry path.
-fn sum_sorted(amounts: &[STAmount], zero: &STAmount) -> Option<STAmount> {
+/// rippled 5bdfe63291: an issued aggregate overflow is also `None` when
+/// `check_iou` (fixCleanup3_5_0) is set; otherwise it panics as before.
+fn sum_sorted(amounts: &[STAmount], zero: &STAmount, check_iou: bool) -> Option<STAmount> {
     let Some((first, rest)) = amounts.split_first() else {
         return Some(zero.zeroed());
     };
-    rest.iter()
-        .try_fold(first.clone(), |sum, amount| protocol::checked_step_add(&sum, amount))
+    rest.iter().try_fold(first.clone(), |sum, amount| {
+        protocol::checked_step_add(&sum, amount, check_iou)
+    })
 }
 
 fn incomplete_offer_crossing_result(
@@ -1058,16 +1064,39 @@ mod tests {
             STAmount::from_mpt_amount(sf("sfAmount"), protocol::MPTAmount::from_value(value), issue)
         };
         let near_max = mpt(i64::MAX - 1);
-        assert!(sum_sorted(&[mpt(1), near_max.clone()], &mpt(0)).is_some());
-        assert!(sum_sorted(&[mpt(2), near_max.clone()], &mpt(0)).is_none());
-        assert!(protocol::checked_step_add(&near_max, &mpt(2)).is_none());
+        for check_iou in [false, true] {
+            assert!(sum_sorted(&[mpt(1), near_max.clone()], &mpt(0), check_iou).is_some());
+            assert!(sum_sorted(&[mpt(2), near_max.clone()], &mpt(0), check_iou).is_none());
+            assert!(protocol::checked_step_add(&near_max, &mpt(2), check_iou).is_none());
+            assert_eq!(
+                protocol::checked_step_add(&mpt(3), &mpt(4), check_iou),
+                Some(mpt(7))
+            );
+            // Issued amounts are Number-backed and never report integral overflow.
+            let big = iou(9_999_999_999_999_999, -5);
+            assert!(protocol::checked_step_add(&big, &big, check_iou).is_some());
+        }
+    }
+
+    #[test]
+    fn sorted_pass_accumulation_iou_overflow_is_gated_on_fix_cleanup_3_5_0() {
+        // rippled 5bdfe63291: an issued aggregate above the IOU exponent range
+        // is a dry path (None) under fixCleanup3_5_0. Without the amendment
+        // std::overflow_error propagates exactly as before.
+        let max = iou(9_999_999_999_999_999, 80);
+        assert!(sum_sorted(&[max.clone(), max.clone()], &max.zeroed(), true).is_none());
+        assert!(protocol::checked_step_add(&max, &max, true).is_none());
+        let payload = basics::contract::try_catch(|| {
+            sum_sorted(&[max.clone(), max.clone()], &max.zeroed(), false)
+        })
+        .expect_err("pre-amendment IOU overflow must still throw");
+        assert!(basics::contract::exception_kind(payload.as_ref()).is_overflow());
+        // A representable issued sum is unchanged by the flag.
+        let small = iou(1_000_000_000_000_000, -15);
         assert_eq!(
-            protocol::checked_step_add(&mpt(3), &mpt(4)),
-            Some(mpt(7))
+            protocol::checked_step_add(&small, &small, true),
+            protocol::checked_step_add(&small, &small, false)
         );
-        // Issued amounts are Number-backed and never report integral overflow.
-        let big = iou(9_999_999_999_999_999, -5);
-        assert!(protocol::checked_step_add(&big, &big).is_some());
     }
 
     #[test]
@@ -1083,7 +1112,7 @@ mod tests {
         insert_sorted(&mut passes, large.clone());
         insert_sorted(&mut passes, dust.clone());
         insert_sorted(&mut passes, dust);
-        let canonical = sum_sorted(&passes, &large.zeroed()).expect("no overflow");
+        let canonical = sum_sorted(&passes, &large.zeroed(), true).expect("no overflow");
 
         assert_eq!(processing_order, iou(1_000_000_000_000_002, -15));
         assert_eq!(canonical, iou(1_000_000_000_000_001, -15));
@@ -1107,8 +1136,8 @@ mod tests {
 
         assert_eq!(forward, reverse);
         assert_eq!(
-            sum_sorted(&forward, &amounts[0].zeroed()).expect("no overflow"),
-            sum_sorted(&reverse, &amounts[0].zeroed()).expect("no overflow")
+            sum_sorted(&forward, &amounts[0].zeroed(), true).expect("no overflow"),
+            sum_sorted(&reverse, &amounts[0].zeroed(), true).expect("no overflow")
         );
     }
 

@@ -99,14 +99,17 @@ fn insert_sorted_amount(amounts: &mut Vec<STAmount>, amount: STAmount) {
     amounts.insert(index, amount);
 }
 
-/// rippled BookStep `sum` with `checkedStepAdd` (578224f2e6): `None` when an
-/// integral aggregate overflows. rippled throws FlowException(tecPATH_DRY).
-fn sum_sorted_amounts(amounts: &[STAmount], zero: &STAmount) -> Option<STAmount> {
+/// rippled BookStep `sum` with `checkedStepAdd` (578224f2e6, 5bdfe63291):
+/// `None` when an integral aggregate overflows, or an issued aggregate
+/// overflows and `check_iou` (fixCleanup3_5_0) is set. rippled throws
+/// FlowException(tecPATH_DRY).
+fn sum_sorted_amounts(amounts: &[STAmount], zero: &STAmount, check_iou: bool) -> Option<STAmount> {
     let Some((first, rest)) = amounts.split_first() else {
         return Some(zero.zeroed());
     };
-    rest.iter()
-        .try_fold(first.clone(), |sum, amount| protocol::checked_step_add(&sum, amount))
+    rest.iter().try_fold(first.clone(), |sum, amount| {
+        protocol::checked_step_add(&sum, amount, check_iou)
+    })
 }
 
 /// rippled `BookStep` `qualityThreshold(lobQuality)`. Only
@@ -535,9 +538,11 @@ pub fn execute_book_step_with_options<V: ApplyView>(
         }};
     }
     // rippled FlowException(tecPATH_DRY) from checkedStepAdd on overflow.
+    // 5bdfe63291: issued-currency sums are checked only under fixCleanup3_5_0.
+    let check_iou = view.rules().enabled(&protocol::fix_cleanup_3_5_0());
     macro_rules! sum_or_dry {
         ($amounts:expr, $zero:expr) => {{
-            match sum_sorted_amounts($amounts, $zero) {
+            match sum_sorted_amounts($amounts, $zero, check_iou) {
                 Some(sum) => sum,
                 None => {
                     return BookStepResult {
@@ -3899,11 +3904,11 @@ mod tests {
         insert_sorted_amount(&mut saved, dust);
 
         assert_ne!(
-            sum_sorted_amounts(&saved, &large.zeroed()).expect("no overflow"),
+            sum_sorted_amounts(&saved, &large.zeroed(), true).expect("no overflow"),
             processing_order
         );
         assert_eq!(
-            sum_sorted_amounts(&saved, &large.zeroed()).expect("no overflow"),
+            sum_sorted_amounts(&saved, &large.zeroed(), true).expect("no overflow"),
             amount(1_000_000_000_000_001, -15)
         );
     }
