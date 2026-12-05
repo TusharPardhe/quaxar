@@ -16,28 +16,6 @@ use crate::{
     RpcServerPortDeferredProtocol, RpcServerPortPolicy, ServerStatusSource, SubscriptionManager,
 };
 
-/// Unpack an `ApplicationRoot` MPT transaction envelope and route its event to
-/// `mpt_issuances` subscribers.
-fn publish_mpt_envelope(subscriptions: &SubscriptionManager, payload: protocol::JsonValue) {
-    let protocol::JsonValue::Object(mut envelope) = payload else {
-        return;
-    };
-    let Some(event) = envelope.remove("event") else {
-        return;
-    };
-    let Some(protocol::JsonValue::Array(ids)) = envelope.remove("mpt_issuance_ids") else {
-        return;
-    };
-    let ids = ids
-        .iter()
-        .filter_map(|id| match id {
-            protocol::JsonValue::String(text) => protocol::MPTID::from_hex(text).ok(),
-            _ => None,
-        })
-        .collect();
-    subscriptions.publish_mpt_transaction(ids, &event);
-}
-
 #[derive(Default)]
 struct ServerRuntimeState {
     started: AtomicBool,
@@ -563,12 +541,12 @@ impl ServerRuntime<BuiltinDispatcher<ApplicationServerInfo<OwnedApplicationServe
         let shared_subs = Arc::new(SubscriptionManager::default());
         let subscription_publisher = Arc::clone(&shared_subs);
         app.set_subscription_publisher(move |stream_name, payload| {
-            if stream_name == app::state::application_root::MPT_TRANSACTION_PUBLICATION {
-                publish_mpt_envelope(&subscription_publisher, payload);
-            } else if let Some(stream) = crate::StreamKind::from_name(stream_name) {
+            if let Some(stream) = crate::StreamKind::from_name(stream_name) {
                 subscription_publisher.publish_json(stream, payload);
             }
         });
+        // Account, book, account history and MPT subscriptions.
+        app.set_routed_transaction_sink(Arc::new((*shared_subs).clone()));
         let source =
             ApplicationServerInfo::new(OwnedApplicationServerInfo::from_application_root(app));
         if let Some(overlay_runtime) = app.overlay_runtime() {
@@ -1250,7 +1228,7 @@ mod tests {
         }));
         let runtime =
             ServerRuntime::from_application_root(&app).expect("runtime should build from app");
-        let mut mpt_receiver = runtime.subscriptions().subscribe_mpt_transactions();
+        let mut mpt_receiver = runtime.subscriptions().subscribe_routed();
 
         let issuer = protocol::AccountID::from_array([0x33; 20]);
         let tx = Arc::new(STTx::new(TxType::MPTOKEN_ISSUANCE_CREATE, |object| {
@@ -1299,9 +1277,13 @@ mod tests {
             .expect("MPT subscribers should receive the validated transaction");
         assert!(mpt_receiver.try_recv().is_err());
         assert_eq!(
-            *event.mpt_ids,
+            event.mpt_ids,
             std::collections::BTreeSet::from([protocol::make_mpt_id(7, issuer)])
         );
+        // pubAccountTransaction keys: the metadata's affected accounts.
+        assert!(event.accounts.contains(&issuer));
+        assert!(event.validated);
+        assert!(event.last_in_ledger);
         let payload: JsonValue = sonic_rs::from_slice(&event.payload).expect("event JSON");
         let JsonValue::Object(payload) = payload else {
             panic!("MPT event should be an object")
@@ -1311,6 +1293,132 @@ mod tests {
             Some(&JsonValue::String("transaction".to_owned()))
         );
         assert_eq!(payload.get("validated"), Some(&JsonValue::Bool(true)));
+    }
+
+    /// One published ledger with two transactions: account A's
+    /// (TransactionIndex 1, tecUNFUNDED_OFFER) and account B's (index 0,
+    /// tesSUCCESS). Both metadata touch an offer in the XRP->USD book.
+    fn publish_two_offer_transactions(app: &ApplicationRoot) {
+        let usd = protocol::Issue::new(
+            protocol::Currency::from_hex("0000000000000000000000005553440000000000")
+                .expect("currency"),
+            protocol::AccountID::from_array([0x44; 20]),
+        );
+        let mut ledger = Ledger::from_ledger_seq_and_close_time(600, 600_000_000, false);
+        for (byte, index, result) in [
+            (0x21_u8, 1_u32, Ter::TEC_UNFUNDED_OFFER),
+            (0x22_u8, 0_u32, Ter::TES_SUCCESS),
+        ] {
+            let account = protocol::AccountID::from_array([byte; 20]);
+            let tx = Arc::new(STTx::new(TxType::OFFER_CREATE, |object| {
+                object.set_account_id(get_field_by_symbol("sfAccount"), account);
+                object.set_field_amount(
+                    get_field_by_symbol("sfFee"),
+                    STAmount::new_native(10, false),
+                );
+                object.set_field_u32(get_field_by_symbol("sfSequence"), u32::from(byte));
+            }));
+            let mut fields = protocol::STObject::new(get_field_by_symbol("sfNewFields"));
+            fields.set_account_id(get_field_by_symbol("sfAccount"), account);
+            fields.set_field_amount(
+                get_field_by_symbol("sfTakerGets"),
+                STAmount::new_native(1_000, false),
+            );
+            fields.set_field_amount(
+                get_field_by_symbol("sfTakerPays"),
+                STAmount::new_with_asset(get_field_by_symbol("sfTakerPays"), usd, 5, 0, false),
+            );
+            let mut created = protocol::STObject::new(get_field_by_symbol("sfCreatedNode"));
+            created.set_field_h256(
+                get_field_by_symbol("sfLedgerIndex"),
+                basics::base_uint::Uint256::from_array([byte; 32]),
+            );
+            created.set_field_u16(
+                get_field_by_symbol("sfLedgerEntryType"),
+                protocol::LedgerEntryType::Offer.code(),
+            );
+            created.set_field_object(get_field_by_symbol("sfNewFields"), fields);
+            let mut affected = protocol::STArray::new(get_field_by_symbol("sfAffectedNodes"));
+            affected.push_back(created);
+            let mut meta_object =
+                protocol::STObject::new(get_field_by_symbol("sfTransactionMetaData"));
+            meta_object.set_field_u8(get_field_by_symbol("sfTransactionResult"), 0);
+            meta_object.set_field_u32(get_field_by_symbol("sfTransactionIndex"), index);
+            meta_object.set_field_array(get_field_by_symbol("sfAffectedNodes"), affected);
+            let mut meta = TxMeta::from_stobject(tx.get_transaction_id(), 600, meta_object);
+            let mut raw_meta = Serializer::default();
+            meta.add_raw(&mut raw_meta, result, index);
+            ledger
+                .raw_tx_insert(
+                    tx.get_transaction_id(),
+                    Arc::new(Serializer::from_bytes(tx.get_serializer().data())),
+                    Some(Arc::new(raw_meta)),
+                )
+                .expect("accepted transaction should insert");
+        }
+        app.on_published_ledger(Arc::new(ledger));
+    }
+
+    /// rippled pubLedger publishes in AcceptedLedger order (TransactionIndex),
+    /// pubBookTransaction only for tesSUCCESS, and `last` on the final one.
+    #[test]
+    fn server_runtime_routes_published_transactions_in_transaction_index_order() {
+        let mut app = ApplicationRoot::new(0).expect("root shell should build");
+        app.attach_server_ports_setup(Arc::new(ServerPortsSetup {
+            ports: vec![ServerPortSetup {
+                name: "port_rpc".to_owned(),
+                ip: "127.0.0.1".to_owned(),
+                port: 0,
+                limit: 0,
+                protocols: vec!["ws".to_owned()],
+                user: String::new(),
+                password: String::new(),
+                admin_user: String::new(),
+                admin_password: String::new(),
+                ssl_key: String::new(),
+                ssl_cert: String::new(),
+                ssl_chain: String::new(),
+                ssl_ciphers: String::new(),
+                admin_nets_v4: Vec::new(),
+                admin_nets_v6: Vec::new(),
+                secure_gateway_nets_v4: Vec::new(),
+                secure_gateway_nets_v6: Vec::new(),
+                standalone_mode: false,
+                send_queue_limit: 100,
+            }],
+            client: None,
+            overlay: None,
+            grpc: None,
+        }));
+        let runtime =
+            ServerRuntime::from_application_root(&app).expect("runtime should build from app");
+        let mut routed = runtime.subscriptions().subscribe_routed();
+        let mut transactions = runtime
+            .subscriptions()
+            .subscribe(crate::StreamKind::Transactions);
+        publish_two_offer_transactions(&app);
+
+        let first = routed.try_recv().expect("first routed transaction");
+        let second = routed.try_recv().expect("second routed transaction");
+        assert!(routed.try_recv().is_err());
+        let b = protocol::AccountID::from_array([0x22; 20]);
+        let a = protocol::AccountID::from_array([0x21; 20]);
+        assert!(first.accounts.contains(&b) && !first.last_in_ledger);
+        assert!(second.accounts.contains(&a) && second.last_in_ledger);
+        assert_eq!(first.books.len(), 1, "tesSUCCESS touches the book");
+        assert!(
+            second.books.is_empty(),
+            "a tec result publishes no book change"
+        );
+
+        let order: Vec<String> = (0..2)
+            .map(|_| {
+                let event = transactions.try_recv().expect("transactions stream");
+                let json: serde_json::Value = serde_json::from_slice(&event.payload).unwrap();
+                json["transaction"]["Account"].as_str().unwrap().to_owned()
+            })
+            .collect();
+        assert_eq!(order, vec![protocol::to_base58(b), protocol::to_base58(a)]);
     }
 
     #[test]

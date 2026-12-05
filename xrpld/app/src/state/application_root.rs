@@ -379,10 +379,12 @@ impl ServerFeeSummary {
 
 type SubscriptionPublisher = Arc<dyn Fn(&str, protocol::JsonValue) + Send + Sync + 'static>;
 
-/// Internal publisher channel name for validated transactions that affect MPT
-/// issuances. Payload: `{"mpt_issuance_ids": [hex...], "event": <transaction>}`.
-pub const MPT_TRANSACTION_PUBLICATION: &str = "@mpt_transaction";
 type SharedSubscriptionPublisher = Arc<std::sync::RwLock<Option<SubscriptionPublisher>>>;
+type SharedRoutedTransactionSink = Arc<
+    std::sync::RwLock<
+        Option<Arc<dyn crate::state::subscription_routing::RoutedTransactionSink + 'static>>,
+    >,
+>;
 
 /// The lifecycle-independent portion of `NetworkOPs::reportFeeChange`.
 ///
@@ -654,6 +656,10 @@ pub struct ApplicationRoot {
     shared_subscription_manager: Arc<
         std::sync::RwLock<Option<Arc<dyn Fn(&str, protocol::JsonValue) + Send + Sync + 'static>>>,
     >,
+    /// Account, book and MPT subscription sink from the RPC server
+    /// (rippled pubAccountTransaction, pubProposedAccountTransaction,
+    /// pubBookTransaction and pubMPTTransaction).
+    routed_transaction_sink: SharedRoutedTransactionSink,
     network_ops_state: Arc<SharedNetworkOpsState>,
     network_ops_runtime: Option<Arc<AppNetworkOpsRuntime>>,
     network_ops_validation_runtime: Option<Arc<AppNetworkOpsValidationRuntime>>,
@@ -5525,6 +5531,7 @@ impl ApplicationRoot {
             ledger_close_publisher: None,
             transaction_publisher: None,
             shared_subscription_manager,
+            routed_transaction_sink: Arc::new(std::sync::RwLock::new(None)),
             network_ops_state,
             network_ops_runtime: None,
             network_ops_validation_runtime: None,
@@ -7638,6 +7645,28 @@ impl ApplicationRoot {
         }
     }
 
+    /// Install the sink for account, book and MPT subscriptions. Called by
+    /// the server crate together with `set_subscription_publisher`.
+    pub fn set_routed_transaction_sink(
+        &self,
+        sink: Arc<dyn crate::state::subscription_routing::RoutedTransactionSink + 'static>,
+    ) {
+        if let Ok(mut guard) = self.routed_transaction_sink.write() {
+            *guard = Some(sink);
+        }
+    }
+
+    /// The routed sink, when installed and some connection wants it.
+    fn wanted_routed_transaction_sink(
+        &self,
+    ) -> Option<Arc<dyn crate::state::subscription_routing::RoutedTransactionSink + 'static>> {
+        self.routed_transaction_sink
+            .read()
+            .ok()
+            .and_then(|guard| guard.as_ref().cloned())
+            .filter(|sink| sink.wanted())
+    }
+
     /// Publish an applied open-ledger transaction to the real-time proposed
     /// stream. Accepted transaction publication remains owned by
     /// `on_published_ledger`, which emits only after validation/publication.
@@ -7699,7 +7728,22 @@ impl ApplicationRoot {
             ),
             ("validated".to_owned(), JsonValue::Bool(false)),
         ]);
-        publisher("transactions_proposed", JsonValue::Object(payload));
+        let payload = JsonValue::Object(payload);
+        // rippled pubProposedTransaction -> pubProposedAccountTransaction: the
+        // same message, to `accounts_proposed` subscribers of every account
+        // the transaction mentions.
+        if let Some(sink) = self.wanted_routed_transaction_sink() {
+            sink.publish(crate::state::subscription_routing::RoutedTransaction {
+                validated: false,
+                ledger_seq: self.open_ledger().current().ledger_current_index,
+                accounts: stx.get_mentioned_accounts(),
+                books: std::collections::BTreeSet::new(),
+                mpt_ids: std::collections::BTreeSet::new(),
+                last_in_ledger: false,
+                event: payload.clone(),
+            });
+        }
+        publisher("transactions_proposed", payload);
         true
     }
 
@@ -9644,13 +9688,18 @@ impl ApplicationRoot {
         if let Some(publisher) = publisher.as_ref() {
             publisher("ledger", notification);
         }
-        let Ok(transactions) = ledger.tx_snapshot() else {
+        let Ok(mut transactions) = ledger.tx_snapshot() else {
             return;
         };
         let Some(publisher) = publisher.as_ref() else {
             return;
         };
-        for (transaction, meta) in transactions {
+        // rippled AcceptedLedger sorts by TransactionIndex; the tx map is in
+        // hash order.
+        transactions.sort_by_key(|(_, meta)| meta.get_index());
+        let routed = self.wanted_routed_transaction_sink();
+        let count = transactions.len();
+        for (position, (transaction, meta)) in transactions.into_iter().enumerate() {
             // Events are only serialized by the subscription publisher, so
             // nested transaction/metadata objects render without trees.
             let event = protocol::json_writer::with_raw_rendering(|| {
@@ -9665,27 +9714,24 @@ impl ApplicationRoot {
             // validated event, matching rippled's STransactions/SRtTransactions
             // split.
             publisher("transactions", event.clone());
-            // rippled pubValidatedTransaction -> pubMPTTransaction (#5671,
-            // #8539): the same `transaction` message, routed to subscribers of
-            // every issuance in TxMeta::getAffectedMPTs. The server bridge
-            // unpacks this envelope; it is never a client-visible stream.
-            let affected_mpts = meta.get_affected_mpts();
-            if !affected_mpts.is_empty() {
-                publisher(
-                    MPT_TRANSACTION_PUBLICATION,
-                    protocol::JsonValue::Object(std::collections::BTreeMap::from([
-                        (
-                            "mpt_issuance_ids".to_owned(),
-                            protocol::JsonValue::Array(
-                                affected_mpts
-                                    .iter()
-                                    .map(|id| protocol::JsonValue::String(id.to_string()))
-                                    .collect(),
-                            ),
-                        ),
-                        ("event".to_owned(), event.clone()),
-                    ])),
-                );
+            // rippled pubValidatedTransaction then runs pubBookTransaction
+            // (tesSUCCESS only), pubAccountTransaction and pubMPTTransaction
+            // (#5671, #8539) with the same `transaction` message.
+            if let Some(sink) = routed.as_ref() {
+                let books = if meta.get_result_ter() == protocol::Ter::TES_SUCCESS {
+                    crate::state::subscription_routing::affected_books(&meta)
+                } else {
+                    std::collections::BTreeSet::new()
+                };
+                sink.publish(crate::state::subscription_routing::RoutedTransaction {
+                    validated: true,
+                    ledger_seq: ledger.header().seq,
+                    accounts: meta.get_affected_accounts(),
+                    books,
+                    mpt_ids: meta.get_affected_mpts(),
+                    last_in_ledger: position + 1 == count,
+                    event: event.clone(),
+                });
             }
             publisher("transactions_proposed", event);
         }
