@@ -533,6 +533,16 @@ where
 
     /// too far from network close time, or too far ahead of the valid ledger.
     pub fn can_be_current(&self, ledger: &Ledger, now_close_time: u32) -> bool {
+        // rippled 3.5.0 (0c90967606): a ledger whose close time resolution is
+        // not a protocol bin is never current.
+        if !crate::is_valid_time_resolution(ledger.header().close_time_resolution) {
+            tracing::warn!(target: "ledger",
+                resolution = ledger.header().close_time_resolution,
+                seq = ledger.header().seq,
+                "Candidate for current ledger has invalid close time resolution");
+            return false;
+        }
+
         if let Some(valid_ledger) = self.validated_ledger()
             && ledger.header().seq < valid_ledger.header().seq
         {
@@ -1463,6 +1473,32 @@ mod tests {
         Arc::new(ledger)
     }
 
+    /// rippled 3.5.0 0c90967606 `canBeCurrent`: a ledger whose close time
+    /// resolution is not a protocol bin is never current.
+    #[test]
+    fn a_ledger_with_an_invalid_close_time_resolution_cannot_be_current() {
+        let master = LedgerMaster::new(MonotonicClock::default(), LedgerMasterConfig::default());
+        let good = immutable_ledger(5, 0x21);
+        let now = good.header().parent_close_time;
+        assert!(master.can_be_current(&good, now));
+
+        let root = state_leaf(0x22);
+        let mut header = LedgerHeader {
+            seq: 5,
+            account_hash: root.get_hash(),
+            close_time: 105,
+            close_time_resolution: 25,
+            ..LedgerHeader::default()
+        };
+        header.hash = calculate_ledger_hash(&header);
+        let bad = Ledger::from_maps(
+            header,
+            SyncTree::from_root_with_type(root, SHAMapType::State, true, 5, SyncState::Modifying),
+            SyncTree::new_with_type(SHAMapType::Transaction, true, 5),
+        );
+        assert!(!master.can_be_current(&bad, now));
+    }
+
     #[test]
     fn master_tracks_published_and_validated_age() {
         let master = LedgerMaster::new(MonotonicClock::default(), LedgerMasterConfig::default());
@@ -1816,7 +1852,9 @@ mod tests {
         assert!(master.have_ledger(40), "a loadable ledger stays complete");
 
         // Canonicalized into history: the second lookup is a cache hit.
-        let again = master.get_ledger_by_seq(40, &NullLedgerJournal).expect("cached");
+        let again = master
+            .get_ledger_by_seq(40, &NullLedgerJournal)
+            .expect("cached");
         assert!(Arc::ptr_eq(&loaded, &again));
         assert_eq!(loader.loads.load(Ordering::SeqCst), 1);
 

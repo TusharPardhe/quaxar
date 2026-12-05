@@ -3349,16 +3349,24 @@ where
     ))
 }
 
+/// rippled 3.5.0 `isValidTimeResolution` (0c90967606): whether a close time
+/// resolution is one of the protocol's bins {10, 20, 30, 60, 90, 120}.
+pub fn is_valid_time_resolution(resolution: u8) -> bool {
+    LEDGER_POSSIBLE_TIME_RESOLUTIONS.contains(&resolution)
+}
+
 pub fn get_next_ledger_time_resolution(
     previous_resolution: u8,
     previous_agree: bool,
     ledger_seq: u32,
 ) -> u8 {
+    // rippled 3.5.0 (0c90967606): an invalid previous resolution yields the
+    // default (30 s), not itself.
     let Some(index) = LEDGER_POSSIBLE_TIME_RESOLUTIONS
         .iter()
         .position(|&resolution| resolution == previous_resolution)
     else {
-        return previous_resolution;
+        return LEDGER_DEFAULT_TIME_RESOLUTION;
     };
 
     if !previous_agree && ledger_seq.is_multiple_of(DECREASE_LEDGER_TIME_RESOLUTION_EVERY) {

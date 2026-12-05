@@ -35,6 +35,12 @@ pub const INCREASE_LEDGER_TIME_RESOLUTION_EVERY: u32 = 8;
 /// ledgers). Matches `kDecreaseLedgerTimeResolutionEvery`.
 pub const DECREASE_LEDGER_TIME_RESOLUTION_EVERY: u32 = 1;
 
+/// rippled 3.5.0 `isValidTimeResolution`: whether `resolution` is one of
+/// [`LEDGER_POSSIBLE_TIME_RESOLUTIONS`].
+pub fn is_valid_time_resolution(resolution: Duration) -> bool {
+    LEDGER_POSSIBLE_TIME_RESOLUTIONS.contains(&resolution)
+}
+
 /// Calculates the close-time resolution for the specified ledger. Matches
 /// `getNextLedgerTimeResolution`.
 ///
@@ -48,8 +54,9 @@ pub const DECREASE_LEDGER_TIME_RESOLUTION_EVERY: u32 = 1;
 /// the ends of [`LEDGER_POSSIBLE_TIME_RESOLUTIONS`].
 ///
 /// `previous_resolution` must be one of [`LEDGER_POSSIBLE_TIME_RESOLUTIONS`];
-/// if it is not (should never happen in practice), this returns it
-/// unchanged, matching the reference's own defensive fallback.
+/// if it is not (should never happen in practice), this returns
+/// [`LEDGER_DEFAULT_TIME_RESOLUTION`], as rippled 3.5.0 does (0c90967606;
+/// before, the invalid value was returned unchanged).
 pub fn get_next_ledger_time_resolution(
     previous_resolution: Duration,
     previous_agree: bool,
@@ -64,7 +71,7 @@ pub fn get_next_ledger_time_resolution(
         .iter()
         .position(|&r| r == previous_resolution)
     else {
-        return previous_resolution;
+        return LEDGER_DEFAULT_TIME_RESOLUTION;
     };
 
     // If we did not previously agree, try to decrease the resolution
@@ -131,6 +138,31 @@ pub fn effective_close_time(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// rippled 3.5.0 0c90967606 LedgerTiming_test: an invalid previous
+    /// resolution yields the default, not itself.
+    #[test]
+    fn an_invalid_previous_resolution_yields_the_default() {
+        for invalid in [0, 1, 15, 45, 121, 3600] {
+            for (agree, seq) in [(false, 1), (true, 8), (true, 1)] {
+                assert_eq!(
+                    get_next_ledger_time_resolution(Duration::seconds(invalid), agree, seq),
+                    LEDGER_DEFAULT_TIME_RESOLUTION
+                );
+            }
+            assert!(!is_valid_time_resolution(Duration::seconds(invalid)));
+        }
+        for valid in LEDGER_POSSIBLE_TIME_RESOLUTIONS {
+            assert!(is_valid_time_resolution(valid));
+        }
+    }
+
+    /// rippled 3.5.0: a zero resolution leaves the close time unchanged.
+    #[test]
+    fn round_close_time_with_zero_resolution_is_unchanged() {
+        let t = NetClockTimePoint::new(1_234_567);
+        assert_eq!(round_close_time(t, Duration::ZERO), t);
+    }
 
     #[test]
     fn resolutions_are_six_and_strictly_increasing() {

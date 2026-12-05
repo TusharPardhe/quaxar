@@ -1874,6 +1874,19 @@ impl InboundLedgerLocal {
             return true;
         }
 
+        // rippled 3.5.0 `failOnUnusableHeader` (0c90967606): nor can a header
+        // whose close time resolution is not a protocol bin name a ledger.
+        if !crate::is_valid_time_resolution(header.close_time_resolution) {
+            journal.warn(&format!(
+                "We are acquiring a ledger with an invalid close time resolution: {}, hash: {}",
+                header.close_time_resolution, self.hash
+            ));
+            self.failed = true;
+            self.complete = false;
+            self.ledger = None;
+            return true;
+        }
+
         if self.seq == 0 {
             self.seq = header.seq;
         }
@@ -2438,6 +2451,18 @@ impl InboundLedgerLocal {
 
         if header.account_hash.is_zero() {
             journal.warn("We are acquiring a ledger with a zero account hash");
+            self.ledger = None;
+            self.failed = true;
+            self.complete = false;
+            return;
+        }
+
+        // rippled 3.5.0 `failOnUnusableHeader` (0c90967606).
+        if !crate::is_valid_time_resolution(header.close_time_resolution) {
+            journal.warn(&format!(
+                "We are acquiring a ledger with an invalid close time resolution: {}, hash: {}",
+                header.close_time_resolution, self.hash
+            ));
             self.ledger = None;
             self.failed = true;
             self.complete = false;

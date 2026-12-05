@@ -401,6 +401,14 @@ impl BootstrapLedgerDbProvider {
             })
             .optional()
         {
+            // rippled 3.5.0 `getLedgerInfo` (0c90967606): an unknown close
+            // time resolution is corruption, so the ledger is not found.
+            Ok(Some(header)) if !ledger::is_valid_time_resolution(header.close_time_resolution) => {
+                tracing::warn!(target: "bootstrap", seq = header.seq,
+                    resolution = header.close_time_resolution,
+                    "Invalid close time resolution for ledger");
+                None
+            }
             Ok(header) => header,
             Err(error) => {
                 tracing::warn!(target: "bootstrap", %error,
@@ -5994,7 +6002,15 @@ fn load_bootstrap_ledger_from_file(path: &str) -> Result<Ledger, String> {
             .get("close_time_resolution")
             .and_then(JsonValue::as_u64)
         {
-            close_time_resolution = resolution as u8;
+            // rippled 3.5.0 `loadLedgerFromFile` (0c90967606): a resolution
+            // that is not a protocol bin fails the load. Before, quaxar
+            // truncated it to u8.
+            close_time_resolution = u8::try_from(resolution)
+                .ok()
+                .filter(|resolution| ledger::is_valid_time_resolution(*resolution))
+                .ok_or_else(|| {
+                    format!("Ledger file has an invalid close_time_resolution: {resolution}")
+                })?;
         }
         if let Some(estimated) = ledger.get("close_time_estimated") {
             close_time_estimated = matches!(estimated, JsonValue::Bool(true));
@@ -7674,6 +7690,34 @@ mod tests {
                 "allocator_trim",
             ]
         );
+    }
+
+    /// rippled 3.5.0 0c90967606 `loadLedgerFromFile`: `close_time_resolution`
+    /// must be one of {10, 20, 30, 60, 90, 120}.
+    #[test]
+    fn bootstrap_ledger_file_rejects_an_invalid_close_time_resolution() {
+        let dir = TempDir::new().expect("tempdir");
+        for (resolution, valid) in [(10, true), (120, true), (15, false), (0, false), (286, false)] {
+            let path = dir.path().join(format!("ledger-{resolution}.json"));
+            fs::write(
+                &path,
+                format!(r#"{{"ledger_index": 1, "close_time_resolution": {resolution}, "accountState": []}}"#),
+            )
+            .expect("ledger fixture");
+            let loaded = load_bootstrap_ledger_from_file(path.to_str().expect("UTF-8 path"));
+            if valid {
+                if let Err(error) = &loaded {
+                    assert!(!error.contains("close_time_resolution"), "{error}");
+                }
+            } else {
+                assert_eq!(
+                    loaded.err(),
+                    Some(format!(
+                        "Ledger file has an invalid close_time_resolution: {resolution}"
+                    ))
+                );
+            }
+        }
     }
 
     #[test]
