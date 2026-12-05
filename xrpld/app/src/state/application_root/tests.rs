@@ -6900,6 +6900,94 @@ fn oversized_metadata_resets_to_tec_oversize_fee_claim() {
     assert!(!did_present, "doApply's changes are discarded");
 }
 
+/// rippled dd67307e55 in a dry run: `simulate` builds the metadata, so a
+/// transaction whose metadata is larger than a transaction entry can hold is
+/// reported as the tecOVERSIZE fee claim with the claim's metadata, and the
+/// dry run writes nothing.
+#[test]
+fn simulate_reports_the_tec_oversize_fee_claim_for_oversized_metadata() {
+    let source = AccountID::from_array([0xD8; 20]);
+    let ledger = Arc::new(ledger_view(10, source, 1, &[]));
+    let rules = ledger.rules().clone();
+    let account_set = STTx::new(TxType::ACCOUNT_SET, |tx| {
+        tx.set_account_id(get_field_by_symbol("sfAccount"), source);
+        tx.set_field_amount(
+            get_field_by_symbol("sfFee"),
+            STAmount::new_native(12, false),
+        );
+        tx.set_field_u32(get_field_by_symbol("sfSequence"), 1);
+    });
+    let uri = get_field_by_symbol("sfURI");
+    let did_key = |index: u64| Uint256::from_u64(0xD2D0_0000 + index);
+
+    let run = |extra_entries: u64| {
+        let mut parent = ledger::ApplyViewImpl::new(Arc::clone(&ledger), ApplyFlags::DRY_RUN);
+        let mut view = FlowSandbox::new_with_flags(&mut parent, ApplyFlags::DRY_RUN);
+        let outcome =
+            apply_submit_transactor_shell_with_flags_batch_outcome_and_preclaim_and_network_id(
+                &mut view,
+                &account_set,
+                TxType::ACCOUNT_SET,
+                ApplyFlags::DRY_RUN,
+                Ter::TES_SUCCESS,
+                0,
+            );
+        assert_eq!(outcome.result, Ter::TES_SUCCESS);
+        for index in 0..extra_entries {
+            let mut did = STLedgerEntry::from_type_and_key(LedgerEntryType::DID, did_key(index));
+            did.set_field_vl(uri, &[0x5A; 1000]);
+            view.insert(Arc::new(did)).expect("insert DID");
+        }
+        let metadata = view
+            .to_tx_meta(
+                account_set.get_transaction_id(),
+                ledger.header().seq,
+                None,
+                &rules,
+            )
+            .ok();
+        drop(view);
+        let mut result = ApplyResult::new(Ter::TES_SUCCESS, false, true);
+        let metadata = super::bound_dry_run_metadata(
+            &mut parent,
+            metadata,
+            &mut result,
+            &account_set,
+            0,
+            ledger.header().seq,
+            &rules,
+        );
+        let sequence = parent
+            .read(account_keylet(raw_account_id(source)))
+            .expect("read")
+            .expect("account")
+            .get_field_u32(get_field_by_symbol("sfSequence"));
+        (result, metadata, sequence)
+    };
+
+    // Under the limit the simulated result and its metadata stand.
+    let (result, metadata, sequence) = run(10);
+    assert_eq!(result.ter, Ter::TES_SUCCESS);
+    let metadata = metadata.expect("metadata");
+    assert!(metadata.get_nodes().len() > 10);
+    assert_eq!(sequence, 1, "a dry run writes nothing");
+
+    // Over the limit the fee claim's metadata is returned instead.
+    let (result, metadata, sequence) = run(1000);
+    assert_eq!(result.ter, Ter::TEC_OVERSIZE);
+    assert!(result.metadata_present);
+    let mut metadata = metadata.expect("the fee claim's metadata");
+    assert_eq!(
+        metadata.get_nodes().len(),
+        1,
+        "only the fee payer is modified"
+    );
+    let mut serialized = protocol::Serializer::default();
+    metadata.add_raw(&mut serialized, result.ter, 0);
+    assert!(serialized.data().len() <= protocol::Serializer::MAX_VALUE_OF_LENGTH_FOR_3_BYTE_HEADER);
+    assert_eq!(sequence, 1, "a dry run writes nothing");
+}
+
 /// rippled 9f1535de1e Batch::checkSeqProxy: on the open ledger under
 /// fixCleanup3_5_0, an all-or-nothing Batch whose inner transaction uses a
 /// consumed Sequence or Ticket fails with that tef result.

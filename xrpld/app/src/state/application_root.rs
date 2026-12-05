@@ -3462,6 +3462,78 @@ pub(crate) fn apply_submit_fee_claim_reset<V: ledger::ApplyView>(
     )
 }
 
+/// rippled dd67307e55 in a dry run (`simulate`): the `metaDataTooLarge`
+/// branch of `Transactor::operator()` also runs under `TapDryRun`, because
+/// `ApplyStateTable::apply` builds the metadata there too.
+///
+/// `metadata` is the simulated transaction's metadata, built over `parent`
+/// without changing it. When its serialized form, with `result`, is larger
+/// than `Serializer::MAX_VALUE_OF_LENGTH_FOR_3_BYTE_HEADER`, the transaction
+/// is re-run over `parent` as a tecOVERSIZE fee claim and that claim's
+/// metadata is returned. If the claim fails, its result stands with no
+/// metadata. If its metadata is still too large, the result is tefTOO_BIG
+/// with no metadata, as rippled rejects it without applying anything.
+pub(crate) fn bound_dry_run_metadata<P: ledger::ApplyView>(
+    parent: &mut P,
+    metadata: Option<protocol::TxMeta>,
+    result: &mut ApplyResult,
+    tx: &STTx,
+    node_network_id: u32,
+    ledger_seq: u32,
+    rules: &protocol::Rules,
+) -> Option<protocol::TxMeta> {
+    let too_large = |metadata: &mut protocol::TxMeta, ter: Ter| {
+        let mut serialized = Serializer::default();
+        metadata.add_raw(&mut serialized, ter, 0);
+        serialized.data().len() > Serializer::MAX_VALUE_OF_LENGTH_FOR_3_BYTE_HEADER
+    };
+    let mut metadata = metadata?;
+    if !too_large(&mut metadata, result.ter) {
+        return Some(metadata);
+    }
+    tracing::debug!(target: "Transactor", tx = %tx.get_transaction_id(),
+        "simulated transaction metadata is too large to record");
+
+    let mut retry = ledger::FlowSandbox::new_with_flags(parent, ApplyFlags::DRY_RUN);
+    let claim = apply_submit_fee_claim_reset(
+        &mut retry,
+        tx,
+        tx.get_txn_type(),
+        ApplyFlags::DRY_RUN,
+        node_network_id,
+        Ter::TEC_OVERSIZE,
+    );
+    // A dry run never applies (rippled returns `applied: false` for
+    // TapDryRun), so only the claim's result is checked.
+    if claim.result != Ter::TEC_OVERSIZE {
+        result.ter = claim.result;
+        result.applied = false;
+        result.metadata_present = false;
+        return None;
+    }
+    let claim_metadata = retry
+        .to_tx_meta(tx.get_transaction_id(), ledger_seq, None, rules)
+        .ok()
+        .filter(|claim_metadata| {
+            let mut claim_metadata = claim_metadata.clone();
+            !too_large(&mut claim_metadata, Ter::TEC_OVERSIZE)
+        });
+    match claim_metadata {
+        Some(claim_metadata) => {
+            result.ter = Ter::TEC_OVERSIZE;
+            Some(claim_metadata)
+        }
+        None => {
+            // Fee claims also consume the Ticket. If even that metadata
+            // cannot fit, reject without charging or applying anything.
+            result.ter = Ter::TEF_TOO_BIG;
+            result.applied = false;
+            result.metadata_present = false;
+            None
+        }
+    }
+}
+
 /// Closed-ledger result of [`commit_closed_transaction_metadata`].
 pub(crate) struct ClosedTransactionMetadata {
     pub(crate) meta: protocol::TxMeta,
@@ -6075,16 +6147,22 @@ impl ApplicationRoot {
                         &simulation_rules,
                     )
                     .ok()
-                    .map(|mut metadata| {
-                        let mut serialized = Serializer::default();
-                        metadata.add_raw(&mut serialized, result.0.ter, 0);
-                        metadata
-                    })
             })
             .flatten();
+        drop(simulation_view);
+        let mut apply_result = result.0;
+        let metadata = bound_dry_run_metadata(
+            &mut apply_view,
+            metadata,
+            &mut apply_result,
+            tx.as_ref(),
+            self.registry.network_id_service.get_network_id(),
+            ledger_seq,
+            &simulation_rules,
+        );
 
         SimulationOutcome {
-            result: result.0,
+            result: apply_result,
             ledger_seq,
             close_time,
             metadata,
