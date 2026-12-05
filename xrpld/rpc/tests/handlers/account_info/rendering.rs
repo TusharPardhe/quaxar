@@ -197,7 +197,10 @@ fn account_info_queue_string_on_closed_ledger_is_invalid_params() {
     ) else {
         panic!("result must be an object");
     };
-    assert_eq!(result.get("error"), Some(&JsonValue::String("invalidParams".to_owned())));
+    assert_eq!(
+        result.get("error"),
+        Some(&JsonValue::String("invalidParams".to_owned()))
+    );
     assert_eq!(
         result.get("error_message"),
         Some(&JsonValue::String("Invalid parameters.".to_owned()))
@@ -493,4 +496,59 @@ fn account_info_intentionally_maps_every_account_root_registry_flag() {
             );
         }
     }
+}
+
+/// rippled 3.5.0 344b392d2a: a transaction's `max_spend_drops` and the
+/// queue's `max_spend_drops_total` are clamped at the total XRP supply.
+#[test]
+fn account_info_clamps_max_spend_at_the_xrp_supply() {
+    let supply = protocol::INITIAL_XRP.drops() as u64;
+    let details = tx::TxDetails {
+        fee_level: 256,
+        last_valid: None,
+        consequences: tx::TxConsequences::with_potential_spend(12, SeqProxy::sequence(7), supply),
+        account: (),
+        seq_proxy: SeqProxy::sequence(7),
+        tx: (),
+        retries_remaining: 10,
+        flags: protocol::ApplyFlags::NONE,
+        preflight_result: protocol::Ter::TES_SUCCESS,
+        last_result: None,
+    };
+    let clamped = AccountQueueTransaction::from(details);
+    assert_eq!(clamped.max_spend_drops, supply);
+
+    let ledger = open_ledger();
+    let account = sample_account(0x67);
+    let mut source = FakeSource {
+        ledger: Some(ledger),
+        ..Default::default()
+    };
+    source
+        .account_roots
+        .insert(account, make_account_root(account, 0, None));
+    let mut second = clamped;
+    second.seq_proxy = SeqProxy::sequence(8);
+    source.queue_txs.insert(account, vec![clamped, second]);
+    let result = do_account_info(
+        &AccountInfoRequest {
+            params: &object([
+                ("account", JsonValue::String(to_base58(account))),
+                ("queue", JsonValue::Bool(true)),
+            ]),
+            api_version: 2,
+            role: Role::Admin,
+        },
+        &source,
+    );
+    let JsonValue::Object(result) = result else {
+        panic!("result must be an object");
+    };
+    let Some(JsonValue::Object(queue)) = result.get("queue_data") else {
+        panic!("queue_data expected: {result:?}");
+    };
+    assert_eq!(
+        queue.get("max_spend_drops_total"),
+        Some(&JsonValue::String(supply.to_string()))
+    );
 }
