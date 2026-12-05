@@ -504,6 +504,10 @@ Optional `key = value` overrides: `ledgers_in_queue`, `minimum_queue_size`,
 `normal_consensus_increase_percent`, `slow_consensus_decrease_percent`,
 `maximum_txn_per_account` and `minimum_last_ledger_buffer`. Omitted keys keep
 their defaults. A `maximum_txn_in_ledger` below the minimum fails startup.
+`maximum_txn_per_account` (default 10) also caps how many transactions from
+the network are held for one account to retry in the next open ledger; for
+held transactions 0 counts as 1. Locally submitted transactions are not
+capped, and a transaction is held only if its signer may sign for its account.
 
 ### `[rpc_startup]`
 
