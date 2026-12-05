@@ -346,18 +346,37 @@ fn account_can_accept_offer_asset<V: ReadView>(
                     Ter::TEC_NO_LINE
                 });
             }
+            // rippled 9660c6069a: under fixCleanup3_5_0 an account can't
+            // acquire an LPToken without authorization for both pool assets.
+            // Runs after the RequireAuth check and before the no-line success.
+            let lp_token_unauthorized = || -> Result<Option<Ter>, Ter> {
+                if !view.rules().enabled(&protocol::fix_cleanup_3_5_0())
+                    || !issuer.is_field_present(sf("sfAMMID"))
+                {
+                    return Ok(None);
+                }
+                let ter =
+                    ledger::mptoken_helpers::check_lp_token_authorization(view, &account, &issue)
+                        .map_err(|_| read_error())?;
+                if ter == Ter::TES_SUCCESS {
+                    return Ok(None);
+                }
+                let retry = apply_flags.bits() & ApplyFlags::RETRY.bits() != 0;
+                Ok(Some(match ter {
+                    Ter::TEC_NO_LINE if retry => Ter::TER_NO_LINE,
+                    Ter::TEC_NO_AUTH if retry => Ter::TER_NO_AUTH,
+                    ter => ter,
+                }))
+            };
             let Some(line) = line else {
-                return Ok(
-                    if issuer.get_field_u32(sf("sfFlags")) & lsfRequireAuth != 0 {
-                        if apply_flags.bits() & ApplyFlags::RETRY.bits() != 0 {
-                            Ter::TER_NO_LINE
-                        } else {
-                            Ter::TEC_NO_LINE
-                        }
+                if issuer.get_field_u32(sf("sfFlags")) & lsfRequireAuth != 0 {
+                    return Ok(if apply_flags.bits() & ApplyFlags::RETRY.bits() != 0 {
+                        Ter::TER_NO_LINE
                     } else {
-                        Ter::TES_SUCCESS
-                    },
-                );
+                        Ter::TEC_NO_LINE
+                    });
+                }
+                return Ok(lp_token_unauthorized()?.unwrap_or(Ter::TES_SUCCESS));
             };
             if issuer.get_field_u32(sf("sfFlags")) & lsfRequireAuth != 0
                 && line.get_field_u32(sf("sfFlags"))
@@ -373,6 +392,9 @@ fn account_can_accept_offer_asset<V: ReadView>(
                 } else {
                     Ter::TEC_NO_AUTH
                 });
+            }
+            if let Some(ter) = lp_token_unauthorized()? {
+                return Ok(ter);
             }
             Ok(
                 if line.get_field_u32(sf("sfFlags")) & (lsfLowDeepFreeze | lsfHighDeepFreeze) != 0 {
@@ -1117,6 +1139,19 @@ fn preclaim_amm_bid<V: ReadView>(view: &V, tx: &STTx) -> Result<Ter, Ter> {
     let lp_tokens = lp_holds(view, &amm, account)?;
     if lp_tokens.signum() == 0 {
         return Ok(Ter::TEC_AMM_INVALID_TOKENS);
+    }
+    // rippled 9660c6069a: an account not authorized for both pool assets may
+    // not spend its LPTokens.
+    if view.rules().enabled(&protocol::fix_cleanup_3_5_0()) && !lp_total.holds_mpt_issue() {
+        let ter = ledger::mptoken_helpers::check_lp_token_authorization(
+            view,
+            &account,
+            &lp_total.issue(),
+        )
+        .map_err(|_| read_error())?;
+        if ter != Ter::TES_SUCCESS {
+            return Ok(ter);
+        }
     }
     let bid_min = tx
         .is_field_present(sf("sfBidMin"))

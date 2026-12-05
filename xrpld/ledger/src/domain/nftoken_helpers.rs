@@ -411,37 +411,44 @@ pub fn check_trustline_authorized(
         return Ok(Ter::TES_SUCCESS);
     }
 
-    if !view
+    if view
         .rules()
         .enabled(&protocol::fix_enforce_nftoken_trustline_v2())
     {
-        return Ok(Ter::TES_SUCCESS);
-    }
-
-    let issuer_account = view.read(account_keylet(to_uint160(issue.issuer())))?;
-    let Some(issuer_sle) = issuer_account else {
-        return Ok(Ter::TEC_NO_ISSUER);
-    };
-
-    if issue.issuer() == *id {
-        return Ok(Ter::TES_SUCCESS);
-    }
-
-    if issuer_sle.is_flag(protocol::lsfRequireAuth) {
-        let trust_line = view.read(protocol::line(*id, issue.issuer(), issue.currency))?;
-
-        let Some(tl) = trust_line else {
-            return Ok(Ter::TEC_NO_LINE);
+        let issuer_account = view.read(account_keylet(to_uint160(issue.issuer())))?;
+        let Some(issuer_sle) = issuer_account else {
+            return Ok(Ter::TEC_NO_ISSUER);
         };
 
-        let auth_flag = if *id > issue.issuer() {
-            protocol::lsfLowAuth
-        } else {
-            protocol::lsfHighAuth
-        };
+        if issue.issuer() == *id {
+            return Ok(Ter::TES_SUCCESS);
+        }
 
-        if !tl.is_flag(auth_flag) {
-            return Ok(Ter::TEC_NO_AUTH);
+        if issuer_sle.is_flag(protocol::lsfRequireAuth) {
+            let trust_line = view.read(protocol::line(*id, issue.issuer(), issue.currency))?;
+
+            let Some(tl) = trust_line else {
+                return Ok(Ter::TEC_NO_LINE);
+            };
+
+            let auth_flag = if *id > issue.issuer() {
+                protocol::lsfLowAuth
+            } else {
+                protocol::lsfHighAuth
+            };
+
+            if !tl.is_flag(auth_flag) {
+                return Ok(Ter::TEC_NO_AUTH);
+            }
+        }
+    }
+
+    // rippled 9660c6069a: an LPToken can only be paid to an account
+    // authorized for both of the AMM's pool assets.
+    if view.rules().enabled(&protocol::fix_cleanup_3_5_0()) {
+        let ter = crate::mptoken_helpers::check_lp_token_authorization(view, id, issue)?;
+        if ter != Ter::TES_SUCCESS {
+            return Ok(ter);
         }
     }
 
