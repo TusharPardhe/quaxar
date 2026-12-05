@@ -1434,14 +1434,29 @@ fn validate_delegate_set_preflight(tx: &STTx, rules: &Rules) -> NotTec {
 }
 
 fn validate_ledger_state_fix_preflight(tx: &STTx, rules: &Rules) -> NotTec {
-    crate::run_ledger_state_fix_preflight_facts(crate::LedgerStateFixPreflightFacts {
-        fix_type: crate::LedgerStateFixType::from(
-            tx.get_field_u16(get_field_by_symbol("sfLedgerFixType")),
-        ),
+    let fix_type =
+        crate::LedgerStateFixType::from(tx.get_field_u16(get_field_by_symbol("sfLedgerFixType")));
+    let result = crate::run_ledger_state_fix_preflight_facts(crate::LedgerStateFixPreflightFacts {
+        fix_type,
         owner_present: tx.is_field_present(get_field_by_symbol("sfOwner")),
         book_directory_present: tx.is_field_present(get_field_by_symbol("sfBookDirectory")),
         fix_cleanup_3_2_0_enabled: rules.enabled(&protocol::feature_id("fixCleanup3_2_0")),
-    })
+    });
+    if !is_tes_success(result) {
+        return result;
+    }
+    // rippled b397cccaf2: under fixCleanup3_5_0 a zero BookDirectory, which
+    // can never identify a ledger entry, is temINVALID. This is the last
+    // check in LedgerStateFix::preflight.
+    if fix_type == crate::LedgerStateFixType::BookExchangeRate
+        && rules.enabled(&protocol::fix_cleanup_3_5_0())
+        && tx
+            .get_field_h256(get_field_by_symbol("sfBookDirectory"))
+            .is_zero()
+    {
+        return Ter::TEM_INVALID;
+    }
+    Ter::TES_SUCCESS
 }
 
 fn validate_mpt_issuance_create_preflight(tx: &STTx, rules: &Rules) -> NotTec {

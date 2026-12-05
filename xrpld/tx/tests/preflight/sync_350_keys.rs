@@ -535,3 +535,37 @@ fn loan_set_rejects_overpayment_charges_of_100_percent_or_more() {
         Ter::TES_SUCCESS
     );
 }
+
+/// rippled b397cccaf2 PermissionedDEX_test: a zero BookDirectory is
+/// temINVALID under fixCleanup3_5_0.
+#[test]
+fn ledger_state_fix_zero_book_directory_is_invalid_with_cleanup() {
+    let fix = |book: basics::base_uint::Uint256| {
+        ordinary_tx(TxType::LEDGER_STATE_FIX, move |tx| {
+            tx.set_field_u16(sf("sfLedgerFixType"), 2);
+            tx.set_field_h256(sf("sfBookDirectory"), book);
+        })
+    };
+    let base = [
+        protocol::feature_id("fixNFTokenPageLinks"),
+        protocol::fix_cleanup_3_2_0(),
+    ];
+    let with_fix = Rules::new(base.iter().copied().chain([fix_cleanup_3_5_0()]));
+    let without_fix = Rules::new(base);
+    let zero = basics::base_uint::Uint256::zero();
+    assert_eq!(
+        validate_sttx_transaction_preflight_with_rules(&fix(zero), &with_fix),
+        Ter::TEM_INVALID
+    );
+    assert_eq!(
+        validate_sttx_transaction_preflight_with_rules(&fix(zero), &without_fix),
+        Ter::TES_SUCCESS
+    );
+    assert_eq!(
+        validate_sttx_transaction_preflight_with_rules(
+            &fix(basics::base_uint::Uint256::from_u64(1)),
+            &with_fix
+        ),
+        Ter::TES_SUCCESS
+    );
+}
