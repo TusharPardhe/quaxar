@@ -3601,14 +3601,13 @@ fn requested_node_ids(message: &overlay::TmGetLedger) -> Option<RequestedNodeIds
         return Some(requested);
     }
     let mut seen = std::collections::BTreeSet::new();
-    let mut scanned = 0usize;
-    for raw in &message.node_i_ds {
+    // Every node ID read counts, including those listed more than once.
+    for (scanned, raw) in message.node_i_ds.iter().enumerate() {
         if scanned == overlay::SOFT_MAX_REPLY_NODES {
             requested.too_many = true;
             break;
         }
         let parsed = shamap::nodes::node_id::deserialize_shamap_node_id(raw)?;
-        scanned += 1;
         if seen.insert(parsed) {
             requested.node_ids.push(parsed);
         } else {

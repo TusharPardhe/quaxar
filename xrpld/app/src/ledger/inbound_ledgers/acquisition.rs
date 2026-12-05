@@ -3648,6 +3648,28 @@ fn process_persistence_event(state: &Arc<AcquisitionState>) {
     }
 }
 
+/// What a header record read from the local store is (rippled 3.5.0
+/// 58cf8c5f55 `InboundLedger::tryDB`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalHeaderRecord {
+    /// Not the preimage of the hash: local damage, treated as a miss.
+    Corrupted,
+    /// The preimage of the hash, but not a ledger header: the hash names no
+    /// ledger, so the acquisition fails.
+    NotALedger,
+    Header,
+}
+
+fn local_header_record(target: Uint256, data: &[u8], is_ledger: bool) -> LocalHeaderRecord {
+    if protocol::sha512_half(data) != target {
+        LocalHeaderRecord::Corrupted
+    } else if !is_ledger {
+        LocalHeaderRecord::NotALedger
+    } else {
+        LocalHeaderRecord::Header
+    }
+}
+
 fn process_local_probe(state: &Arc<AcquisitionState>, probe: LocalProbe, ready: ReadReady) {
     let ReadOutcome::Found(object) = ready.outcome else {
         // A miss/cancel/fault is an explicit completed local probe. It permits
@@ -3657,6 +3679,32 @@ fn process_local_probe(state: &Arc<AcquisitionState>, probe: LocalProbe, ready: 
     };
     let mut verified = false;
     let mut invalid_local_root = false;
+    if probe.kind == LocalProbeKind::Header {
+        // rippled 3.5.0 58cf8c5f55: the store does not verify what it returns.
+        // A record that is not the preimage of the hash is local damage and
+        // says nothing about the ledger, so it is a miss; the preimage of the
+        // hash that is not a ledger header means the hash names no ledger.
+        let target = ready.ticket.key().hash;
+        match local_header_record(
+            target,
+            object.data(),
+            object.get_type() == nodestore::NodeObjectType::Ledger,
+        ) {
+            LocalHeaderRecord::Corrupted => {
+                tracing::error!(target: "inbound_ledger", hash = %target,
+                    "Local record for ledger is corrupted");
+                trigger(state, probe.reason, probe.peer);
+                return;
+            }
+            LocalHeaderRecord::NotALedger => {
+                tracing::warn!(target: "inbound_ledger", hash = %target,
+                    "Object under hash is not a ledger header");
+                state.mark_failed();
+                return;
+            }
+            LocalHeaderRecord::Header => {}
+        }
+    }
     let writes = match probe.kind {
         LocalProbeKind::Header => {
             let Some(mut mutable) = state.lock_mutable("brokered local header") else {
@@ -4585,6 +4633,31 @@ fn finalize_durable_acquisition(state: &Arc<AcquisitionState>) {
         "LEDGER ACQUIRED"
     );
 }
+#[cfg(test)]
+mod local_header_record_tests {
+    use super::{LocalHeaderRecord, local_header_record};
+
+    #[test]
+    fn a_local_header_record_is_checked_against_its_hash_and_type() {
+        let data = vec![0x4c, 0x57, 0x52, 0x00, 1, 2, 3];
+        let hash = protocol::sha512_half(&data);
+        assert_eq!(
+            local_header_record(hash, &data, true),
+            LocalHeaderRecord::Header
+        );
+        assert_eq!(
+            local_header_record(hash, &data, false),
+            LocalHeaderRecord::NotALedger
+        );
+        let mut damaged = data.clone();
+        damaged[4] ^= 1;
+        assert_eq!(
+            local_header_record(hash, &damaged, true),
+            LocalHeaderRecord::Corrupted
+        );
+    }
+}
+
 #[cfg(test)]
 mod actor_mailbox_tests {
     use super::*;
