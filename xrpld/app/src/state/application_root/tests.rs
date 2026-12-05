@@ -3668,7 +3668,13 @@ fn application_root_load_manager_fee_change_publishes_server_subscription_event(
     use crate::load::load_manager::LoadFeeControl;
     assert!(!app.load_fee_track().raise_local_fee());
     let fee_before = app.load_fee_track().local_fee();
+    // rippled 3.5.0 (e30982c3c3): the running manager raises the fee on a
+    // tick, not only when it stops.
     app.load_manager().start();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while app.load_fee_track().local_fee() <= fee_before && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     app.load_manager().stop();
     assert!(app.load_fee_track().local_fee() > fee_before);
 
@@ -3679,12 +3685,13 @@ fn application_root_load_manager_fee_change_publishes_server_subscription_event(
     let protocol::JsonValue::Object(payload) = payload else {
         panic!("load-manager server event should be an object");
     };
-    assert_eq!(
-        payload.get("load_factor_server"),
-        Some(&protocol::JsonValue::Unsigned(u64::from(
-            app.load_fee_track().local_fee(),
-        )))
-    );
+    // Later ticks may raise the fee again; the first report carries a raised
+    // fee no higher than the current one.
+    let Some(protocol::JsonValue::Unsigned(reported)) = payload.get("load_factor_server") else {
+        panic!("load_factor_server should be reported");
+    };
+    assert!(*reported > u64::from(fee_before));
+    assert!(*reported <= u64::from(app.load_fee_track().local_fee()));
 }
 
 #[test]
@@ -7057,4 +7064,55 @@ fn closed_ledger_fee_sample_uses_parent_batch_fee_level_for_inners() {
         levels[2..].iter().all(|level| *level == batch_level),
         "the outer Batch and its four inners are sampled at the Batch level"
     );
+}
+
+/// rippled 3.5.0 cddc9cef27 `collectFeeLevels`: a transaction whose Fee is not
+/// XRP (temBAD_FEE) is left out of the sample instead of throwing out of the
+/// whole update, and inners whose outer Batch was left out are skipped too.
+#[test]
+fn closed_ledger_fee_sample_skips_a_non_native_fee_and_its_inners() {
+    let alice = AccountID::from_array([0x6E; 20]);
+    let bob = AccountID::from_array([0x6F; 20]);
+    let ledger = ledger_view(10, alice, 1, &[]);
+    let seq = ledger.header().seq;
+    let iou_fee = STAmount::from_iou_amount(
+        get_field_by_symbol("sfFee"),
+        protocol::IOUAmount::from_parts(10, 0).expect("iou"),
+        protocol::Issue::new(protocol::currency_from_string("USD"), bob),
+    );
+    let bad_fee = Arc::new(STTx::new(TxType::ACCOUNT_SET, |tx| {
+        tx.set_account_id(get_field_by_symbol("sfAccount"), bob);
+        tx.set_field_amount(get_field_by_symbol("sfFee"), iou_fee.clone());
+        tx.set_field_u32(get_field_by_symbol("sfSequence"), 1);
+    }));
+    let good = Arc::new(STTx::new(TxType::ACCOUNT_SET, |tx| {
+        tx.set_account_id(get_field_by_symbol("sfAccount"), bob);
+        tx.set_field_amount(
+            get_field_by_symbol("sfFee"),
+            STAmount::new_native(10, false),
+        );
+        tx.set_field_u32(get_field_by_symbol("sfSequence"), 2);
+    }));
+    let inners = (2..4)
+        .map(|sequence| batch_policy_inner(alice, sequence))
+        .collect::<Vec<_>>();
+    let mut batch = batch_policy_batch(alice, &inners);
+    batch.set_field_amount(get_field_by_symbol("sfFee"), iou_fee);
+    let batch = Arc::new(batch);
+    let batch_id = batch.get_transaction_id();
+
+    let mut entries = vec![
+        (bad_fee, protocol::TxMeta::new(Uint256::from_u64(1), seq)),
+        (good, protocol::TxMeta::new(Uint256::from_u64(2), seq)),
+        (Arc::clone(&batch), protocol::TxMeta::new(batch_id, seq)),
+    ];
+    for inner in inners {
+        let mut meta = protocol::TxMeta::new(inner.get_transaction_id(), seq);
+        meta.set_parent_batch_id(Some(batch_id));
+        entries.push((Arc::new(inner), meta));
+    }
+
+    let (count, levels) = super::closed_ledger_fee_sample_from_entries(&ledger, entries);
+    assert_eq!(count, 5);
+    assert_eq!(levels.len(), 1, "only the XRP-fee transaction is sampled");
 }

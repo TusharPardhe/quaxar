@@ -190,6 +190,26 @@ impl AppLedgerMasterRuntime {
         self.ledger_master.add_held_transaction(transaction);
     }
 
+    /// rippled 3.5.0 `LedgerMaster::addHeldTransaction(SignerCheckedTx,
+    /// local, openLedger)` (a2e85db565); see
+    /// `LedgerMaster::try_add_held_transaction`.
+    pub fn try_add_held_sttx(
+        &self,
+        transaction: Arc<STTx>,
+        local: bool,
+        seq_proxy_used: impl FnMut(&STTx) -> bool,
+    ) -> bool {
+        self.ledger_master
+            .try_add_held_transaction(transaction, local, seq_proxy_used)
+    }
+
+    /// The `[transaction_queue] maximum_txn_per_account` cap on held network
+    /// transactions per account (rippled 3.5.0 a2e85db565).
+    pub fn set_held_transactions_per_account(&self, max_per_account: usize) {
+        self.ledger_master
+            .set_held_transactions_per_account(max_per_account);
+    }
+
     pub fn held_transaction_count(&self) -> usize {
         self.ledger_master.held_transaction_count()
     }

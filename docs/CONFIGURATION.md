@@ -101,6 +101,29 @@ Cache sweep interval in seconds, `10`–`600`. Default: the `[node_size]` value.
 A malformed value in these sections is ignored and the default is used. Use
 plain unsigned integers.
 
+### `[local_load_fee_updates]`
+
+Whether the server raises its local load fee while its job queue is
+overloaded, meaning a recent job of some type took longer than that type's
+latency target. `1` (the default): the check runs once a second. One
+overloaded second marks the server as loaded; the next normal second clears
+that unless the fee has risen. Two overloaded seconds in a row raise the fee
+by a quarter, and each further one raises it again. Each normal second lowers
+it by a quarter, down to baseline.
+
+While loaded, the server drops untrusted validations and untrusted proposals
+from outside its cluster, refuses fetch packs, and refuses ledger data
+requests from peers outside its cluster except for transaction sets. Some
+non-admin RPC requests can return a busy error.
+
+`0`: the local fee stays at baseline and the server never marks itself loaded
+because of its own job queue. Stall checks still run. The value may be `0`,
+`1`, `true` or `false` in any letter case; anything else stops startup.
+
+Before rippled 3.5.0 (and in quaxar before the 3.5.0 sync), the local fee was
+updated only when the load manager stopped, so a running server never raised
+it.
+
 ## Node store
 
 ### `[node_db]`
@@ -242,6 +265,29 @@ reports `fjall_effective_base_mb` (the value the store was created with),
 `fjall_base_undersized` becomes `1` and the log warns. This happens as ledger
 state grows or after `online_delete` is raised. Rebuild the store with the
 recommended value before stalls begin.
+
+### `[ledger_build]`
+
+Options for building ledgers after consensus and when replaying. They change
+how fast a ledger is built and how much memory the build takes, not the
+ledger that is built.
+
+```ini
+[ledger_build]
+max_cached_items = 250000
+```
+
+`max_cached_items`: while a ledger is built, each ledger entry is parsed once
+and reused for later reads in the same build, for at most this many entries
+(and as many successor lookups). Once the cache is full, other entries are
+read from the ledger without caching. `0` turns the cache off. The default is
+250,000 and the maximum is 10,000,000. A value that is not a count, or is out
+of range, stops startup. A cached entry takes about 2 KB, so the default
+usually holds under 500 MB, and only while a ledger is being built.
+
+The live consensus close in quaxar also reads through the shared parsed-entry
+cache (`CachedView`); this setting applies to the replay and acquired-ledger
+builders.
 
 ### `[database_path]`
 
@@ -431,6 +477,24 @@ single JSON-RPC request.
 Default `0`: they get `notSupported` ("Signing is not supported by this
 server."), as in rippled. Admin callers can always sign.
 
+### `[disabled_public_rpcs]`
+
+A list of RPC methods, one per line, that the server does not run for
+non-admin callers. A non-admin request for a listed method gets
+`notSupported`. Admin callers can still run every method. If any line is not
+the name of a method, the server logs all such lines ("Unknown methods in
+[disabled_public_rpcs]: 'a', 'b'") and does not start. The list applies to
+JSON-RPC and WebSocket requests.
+
+```ini
+[disabled_public_rpcs]
+gateway_balances
+simulate
+```
+
+rippled 3.5.0 has no `[simulate_support]` section; list `simulate` here to
+keep non-admin callers from simulating transactions.
+
 ### `[transaction_queue]`
 
 Optional `key = value` overrides: `ledgers_in_queue`, `minimum_queue_size`,
@@ -440,6 +504,10 @@ Optional `key = value` overrides: `ledgers_in_queue`, `minimum_queue_size`,
 `normal_consensus_increase_percent`, `slow_consensus_decrease_percent`,
 `maximum_txn_per_account` and `minimum_last_ledger_buffer`. Omitted keys keep
 their defaults. A `maximum_txn_in_ledger` below the minimum fails startup.
+`maximum_txn_per_account` (default 10) also caps how many transactions from
+the network are held for one account to retry in the next open ledger; for
+held transactions 0 counts as 1. Locally submitted transactions are not
+capped, and a transaction is held only if its signer may sign for its account.
 
 ### `[rpc_startup]`
 

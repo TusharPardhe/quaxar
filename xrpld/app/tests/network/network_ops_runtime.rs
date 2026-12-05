@@ -514,9 +514,12 @@ fn application_root_forwards_network_ops_apply_pending_owner_path() {
         report.entries[0].status_branch,
         NetworkOpsApplyStatusBranch::Queued
     );
+    // rippled 3.5.0 a2e85db565: the application's open-ledger gate checks
+    // the signer before holding. These transactions carry no signing key and
+    // their account does not exist, so neither is held.
     assert_eq!(
         report.entries[1].retry_hold_branch,
-        Some(NetworkOpsRetryHoldBranch::Held {
+        Some(NetworkOpsRetryHoldBranch::NotHeld {
             ledgers_left: Some(2)
         })
     );
@@ -524,6 +527,7 @@ fn application_root_forwards_network_ops_apply_pending_owner_path() {
         report.entries[2].retry_hold_branch,
         Some(NetworkOpsRetryHoldBranch::FailHard)
     );
+    assert_eq!(runtime.ledger_master_runtime().held_transaction_count(), 0);
     assert_eq!(runtime.pending_transaction_count(), 0);
     assert_eq!(runtime.submit_held_count(), 0);
 }

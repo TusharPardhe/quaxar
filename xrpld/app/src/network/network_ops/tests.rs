@@ -502,125 +502,91 @@ fn apply_status_branch_leaves_retry_candidate_to_later_hold_logic() {
     assert!(calls.borrow().is_empty());
 }
 
-#[test]
-fn retry_hold_branch_holds_local_without_router_flag() {
+fn retry_hold(
+    entry: &NetworkOpsApplyBatchEntry<u8>,
+    last_ledger_seq: Option<u32>,
+    held_flag: bool,
+    hold: bool,
+) -> (NetworkOpsRetryHoldBranch, Vec<String>) {
     let calls = RefCell::new(Vec::new());
-    let entry = NetworkOpsApplyBatchEntry::new(8u8, false, true, false);
-
     let branch = run_networkops_retry_hold_branch(
-        &entry,
+        entry,
         100,
-        None,
+        last_ledger_seq,
         |tx| {
-            calls.borrow_mut().push(format!("flag:{tx}"));
-            false
+            calls.borrow_mut().push(format!("has_flag:{tx}"));
+            held_flag
+        },
+        |tx| {
+            calls.borrow_mut().push(format!("set_flag:{tx}"));
+            !held_flag
         },
         |tx| calls.borrow_mut().push(format!("status_held:{tx}")),
-        |tx| calls.borrow_mut().push(format!("add_held:{tx}")),
+        |tx| {
+            calls.borrow_mut().push(format!("hold:{tx}"));
+            hold
+        },
         |tx| calls.borrow_mut().push(format!("kept:{tx}")),
     );
+    (branch, calls.into_inner())
+}
 
+#[test]
+fn retry_hold_branch_holds_local_without_router_flag() {
+    let entry = NetworkOpsApplyBatchEntry::new(8u8, false, true, false);
+    let (branch, calls) = retry_hold(&entry, None, true, true);
     assert_eq!(
         branch,
         NetworkOpsRetryHoldBranch::Held { ledgers_left: None }
     );
-    assert_eq!(
-        calls.into_inner(),
-        vec![
-            "status_held:8".to_string(),
-            "add_held:8".to_string(),
-            "kept:8".to_string(),
-        ]
-    );
+    assert_eq!(calls, vec!["hold:8", "status_held:8", "kept:8"]);
 }
 
 #[test]
 fn retry_hold_branch_holds_when_last_ledger_is_near() {
-    let calls = RefCell::new(Vec::new());
     let entry = NetworkOpsApplyBatchEntry::new(9u8, false, false, false);
-
-    let branch = run_networkops_retry_hold_branch(
-        &entry,
-        100,
-        Some(100 + NETWORKOPS_HOLD_LEDGERS),
-        |tx| {
-            calls.borrow_mut().push(format!("flag:{tx}"));
-            false
-        },
-        |tx| calls.borrow_mut().push(format!("status_held:{tx}")),
-        |tx| calls.borrow_mut().push(format!("add_held:{tx}")),
-        |tx| calls.borrow_mut().push(format!("kept:{tx}")),
-    );
-
+    let (branch, calls) = retry_hold(&entry, Some(100 + NETWORKOPS_HOLD_LEDGERS), true, true);
     assert_eq!(
         branch,
         NetworkOpsRetryHoldBranch::Held {
             ledgers_left: Some(NETWORKOPS_HOLD_LEDGERS),
         }
     );
-    assert_eq!(
-        calls.into_inner(),
-        vec![
-            "status_held:9".to_string(),
-            "add_held:9".to_string(),
-            "kept:9".to_string(),
-        ]
-    );
+    assert_eq!(calls, vec!["hold:9", "status_held:9", "kept:9"]);
 }
 
 #[test]
 fn retry_hold_branch_falls_back_to_router_flag_once() {
-    let calls = RefCell::new(Vec::new());
     let entry = NetworkOpsApplyBatchEntry::new(10u8, false, false, false);
-
-    let branch = run_networkops_retry_hold_branch(
-        &entry,
-        100,
-        None,
-        |tx| {
-            calls.borrow_mut().push(format!("flag:{tx}"));
-            true
-        },
-        |tx| calls.borrow_mut().push(format!("status_held:{tx}")),
-        |tx| calls.borrow_mut().push(format!("add_held:{tx}")),
-        |tx| calls.borrow_mut().push(format!("kept:{tx}")),
-    );
-
+    let (branch, calls) = retry_hold(&entry, None, false, true);
     assert_eq!(
         branch,
         NetworkOpsRetryHoldBranch::Held { ledgers_left: None }
     );
     assert_eq!(
-        calls.into_inner(),
+        calls,
         vec![
-            "flag:10".to_string(),
-            "status_held:10".to_string(),
-            "add_held:10".to_string(),
-            "kept:10".to_string(),
+            "has_flag:10",
+            "hold:10",
+            "set_flag:10",
+            "status_held:10",
+            "kept:10"
         ]
     );
+    let (branch, calls) = retry_hold(&entry, None, true, true);
+    assert_eq!(
+        branch,
+        NetworkOpsRetryHoldBranch::NotHeld { ledgers_left: None }
+    );
+    assert_eq!(calls, vec!["has_flag:10"]);
 }
 
 #[test]
-fn retry_hold_branch_skips_side_effects_for_fail_hard() {
-    let calls = RefCell::new(Vec::new());
+fn retry_hold_branch_skips_for_fail_hard() {
     let entry = NetworkOpsApplyBatchEntry::new(11u8, false, true, true);
-
-    let branch = run_networkops_retry_hold_branch(
-        &entry,
-        100,
-        Some(101),
-        |tx| {
-            calls.borrow_mut().push(format!("flag:{tx}"));
-            true
-        },
-        |tx| calls.borrow_mut().push(format!("status_held:{tx}")),
-        |tx| calls.borrow_mut().push(format!("add_held:{tx}")),
-        |tx| calls.borrow_mut().push(format!("kept:{tx}")),
-    );
-
+    let (branch, calls) = retry_hold(&entry, Some(101), false, true);
     assert_eq!(branch, NetworkOpsRetryHoldBranch::FailHard);
-    assert!(calls.borrow().is_empty());
+    assert!(calls.is_empty());
 }
 
 #[test]
@@ -636,6 +602,27 @@ fn local_keep_respects_enforce_fail_hard_gate() {
         |tx| calls.borrow_mut().push(format!("kept:{tx}")),
     ));
     assert!(calls.borrow().is_empty());
+}
+
+/// rippled 3.5.0 (8241d09073): a malformed (tem) local transaction is not
+/// kept in LocalTxs, so it is not retried into later open ledgers.
+#[test]
+fn local_keep_skips_tem_results() {
+    let calls = RefCell::new(Vec::new());
+    let entry = NetworkOpsApplyBatchEntry::new(14u8, false, true, false);
+    assert!(!run_networkops_local_keep(
+        &entry,
+        Ter::TEM_MALFORMED,
+        |tx| calls.borrow_mut().push(format!("push:{tx}")),
+        |tx| calls.borrow_mut().push(format!("kept:{tx}")),
+    ));
+    assert!(calls.borrow().is_empty());
+    assert!(run_networkops_local_keep(
+        &entry,
+        Ter::TEF_FAILURE,
+        |tx| calls.borrow_mut().push(format!("push:{tx}")),
+        |_| {},
+    ));
 }
 
 #[test]

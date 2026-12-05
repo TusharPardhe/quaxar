@@ -38,8 +38,8 @@ mod tests {
     };
     use ledger::RawView;
     use protocol::{
-        AccountID, Permission, Rules, STAmount, STArray, STObject, STTx, Ter,
-        TxType, get_field_by_symbol,
+        AccountID, Permission, Rules, STAmount, STArray, STObject, STTx, Ter, TxType,
+        get_field_by_symbol,
     };
     use std::cell::RefCell;
     use tx::{CheckValidityResult, Validity};
@@ -726,13 +726,13 @@ use ledger::Ledger;
 use protocol::ter::trans_human;
 use protocol::{
     AccountID, Asset, CurrentTransactionRulesGuard, JsonOptions, JsonValue, Keylet,
-    LedgerEntryType, Permission, Rules, STLedgerEntry, STTx, Ter, TxType,
-    XRPAmount, account_keylet, check_keylet_from_key,
-    deposit_preauth_keylet, did_keylet, escrow_keylet, feature_amm, feature_id,
-    feature_single_asset_vault, get_field_by_symbol, is_tec_claim, is_tes_success, jss, line,
-    mpt_issuance_keylet_from_mptid, mptoken_keylet_from_mptid, oracle_keylet,
-    pay_channel_keylet_from_key, permissioned_domain_keylet_from_id, trans_token,
-    vault_keylet_from_key, };
+    LedgerEntryType, Permission, Rules, STLedgerEntry, STTx, Ter, TxType, XRPAmount,
+    account_keylet, check_keylet_from_key, deposit_preauth_keylet, did_keylet, escrow_keylet,
+    feature_amm, feature_id, feature_single_asset_vault, get_field_by_symbol, is_tec_claim,
+    is_tes_success, jss, line, mpt_issuance_keylet_from_mptid, mptoken_keylet_from_mptid,
+    oracle_keylet, pay_channel_keylet_from_key, permissioned_domain_keylet_from_id, trans_token,
+    vault_keylet_from_key,
+};
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -867,9 +867,6 @@ fn escrow_keylet_for(source: AccountID, sequence: u32) -> Keylet {
     escrow_keylet(account_to_uint160(source), sequence)
 }
 
-
-
-
 fn tx_required_feature(tx_type: TxType) -> Option<basics::base_uint::Uint256> {
     Permission::get_instance().get_tx_feature(tx_type)
 }
@@ -911,16 +908,18 @@ pub(crate) fn parse_sttx_from_bytes(bytes: &[u8]) -> Result<STTx, String> {
     .map_err(panic_payload_message)
 }
 
-pub(crate) fn parse_fail_hard(params: &JsonValue) -> bool {
-    match params {
-        JsonValue::Object(obj) => obj
-            .get(jss::fail_hard)
-            .and_then(|value| match value {
-                JsonValue::Bool(value) => Some(*value),
-                _ => None,
-            })
-            .unwrap_or(false),
-        _ => false,
+/// rippled 3.5.0 `rpc::getFailHard` (8241d09073): an absent `fail_hard` is
+/// false; one that is not a boolean is "Invalid field 'fail_hard', not
+/// boolean." (before, `submit_multisigned`, `sign` and `sign_for` coerced
+/// it, so `"false"` enabled fail_hard in rippled and was ignored in quaxar).
+pub(crate) fn get_fail_hard(params: &JsonValue) -> Result<bool, Status> {
+    let JsonValue::Object(obj) = params else {
+        return Ok(false);
+    };
+    match obj.get(jss::fail_hard) {
+        None => Ok(false),
+        Some(JsonValue::Bool(value)) => Ok(*value),
+        Some(_) => Err(Status::expected_field_error(jss::fail_hard, "boolean")),
     }
 }
 
@@ -959,9 +958,6 @@ fn parse_signer_list_set_entries(
 
     Ok(parsed_entries)
 }
-
-
-
 
 #[cfg(test)]
 fn submit_semantic_preflight(st_tx: &STTx, rules: &Rules) -> Ter {
@@ -1819,7 +1815,8 @@ fn submit_semantic_preflight_with_ledger(
                 assets_maximum_out_of_range: rules
                     .enabled(&protocol::feature_id("fixCleanup3_5_0"))
                     && st_tx.is_field_present(assets_maximum_field)
-                    && !asset.is_representable(st_tx.get_field_number(assets_maximum_field).value()),
+                    && !asset
+                        .is_representable(st_tx.get_field_number(assets_maximum_field).value()),
                 mptoken_metadata_len: st_tx
                     .is_field_present(mptoken_metadata_field)
                     .then(|| st_tx.get_field_vl(mptoken_metadata_field).len()),
@@ -2128,7 +2125,6 @@ pub(crate) fn submit_sttx<Env, Runtime: RpcRuntime>(
     ctx: &RpcRequestContext<'_, Env, Runtime>,
     st_tx: STTx,
     tx_blob_hex: &str,
-    fail_hard: bool,
 ) -> JsonValue {
     let Some(runtime) = ctx.runtime.network_ops_runtime() else {
         return submit_error_result("internalSubmit", "network ops runtime unavailable");
@@ -2158,6 +2154,16 @@ pub(crate) fn submit_sttx<Env, Runtime: RpcRuntime>(
         return build_submit_result(&transaction, tx_blob_hex);
     }
 
+    // rippled `doSubmit`: `getFailHard` right before `processTransaction`,
+    // after the local checks.
+    let fail_hard = match get_fail_hard(ctx.params) {
+        Ok(fail_hard) => fail_hard,
+        Err(status) => {
+            let mut result = JsonValue::Object(Default::default());
+            status.inject(&mut result);
+            return result;
+        }
+    };
     let _ = runtime.process_transaction(
         &mut transaction,
         ctx.unlimited,
@@ -2271,12 +2277,7 @@ pub fn do_submit<Runtime: RpcRuntime>(
         }
     };
 
-    Ok(submit_sttx(
-        ctx,
-        st_tx,
-        tx_blob_hex,
-        parse_fail_hard(ctx.params),
-    ))
+    Ok(submit_sttx(ctx, st_tx, tx_blob_hex))
 }
 
 /// Deprecated sign-and-submit mode: signs the transaction server-side using the
@@ -2288,13 +2289,7 @@ fn submit_with_sign<Runtime: RpcRuntime>(
     use crate::commands::rpc_helpers::{check_signing_supported, transaction_sign};
 
     // rippled `getFailHard`, then `Config::canSign`.
-    if let JsonValue::Object(params) = ctx.params
-        && params
-            .get(jss::fail_hard)
-            .is_some_and(|value| !matches!(value, JsonValue::Bool(_)))
-    {
-        return Err(Status::expected_field_error(jss::fail_hard, "boolean"));
-    }
+    get_fail_hard(ctx.params)?;
     check_signing_supported(ctx)?;
 
     // `submit` with a server-side secret leaves Sequence unspecified. Match
@@ -2346,8 +2341,7 @@ fn submit_with_sign<Runtime: RpcRuntime>(
     let st_tx = parse_sttx_from_bytes(&bytes)
         .map_err(|e| Status::with_message(RpcErrorCode::Internal, e))?;
 
-    let fail_hard = parse_fail_hard(ctx.params);
-    let mut result = submit_sttx(ctx, st_tx, tx_blob_hex, fail_hard);
+    let mut result = submit_sttx(ctx, st_tx, tx_blob_hex);
     insert_submit_sign_deprecated(&mut result);
     Ok(result)
 }

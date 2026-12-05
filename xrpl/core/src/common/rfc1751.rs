@@ -206,6 +206,25 @@ mod tests {
         assert_eq!(word, get_word_from_blob(data));
     }
 
+    /// rippled 3.5.0 6704bab975 (RFC1751.every_dictionary_word_decodes):
+    /// a key whose mnemonic starts with each dictionary word decodes back,
+    /// including `YOU` at index 570, the last short word.
+    #[test]
+    fn every_dictionary_word_decodes() {
+        for word_index in 0u16..2048 {
+            let mut key = [0u8; 16];
+            key[0] = (word_index >> 3) as u8;
+            key[1] = ((word_index & 0b111) << 5) as u8;
+            let mnemonic = get_english_from_key(&key);
+            assert_eq!(
+                get_key_from_english(&mnemonic).as_deref(),
+                Ok(&key[..]),
+                "{mnemonic}"
+            );
+        }
+        assert_eq!(DICTIONARY[570], "YOU");
+    }
+
     #[test]
     fn round_trip_key() {
         // Use a known test vector: all zeros

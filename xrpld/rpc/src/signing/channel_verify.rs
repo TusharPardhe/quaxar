@@ -98,19 +98,20 @@ pub fn do_channel_verify(params: &JsonValue) -> JsonValue {
         Ok(text) => text,
         Err(error) => return error,
     };
+    let Some(public_key) = parse_public_key(&public_key_text) else {
+        return rpc_error(RpcErrorCode::PublicMalformed);
+    };
+    // rippled 3.5.0 (166263dfb7): a weak (small-order) Ed25519 key is
+    // malformed, as in the other handlers that take a key.
+    if protocol::is_weak_ed25519_key(&public_key.to_bytes()) {
+        return rpc_error(RpcErrorCode::PublicMalformed);
+    }
+
+    // rippled checks each field in turn: channel_id, amount, then signature.
     let channel_id_text = match parse_required_string_field(params, "channel_id") {
         Ok(text) => text,
         Err(error) => return error,
     };
-    let signature_text = match parse_required_string_field(params, "signature") {
-        Ok(text) => text,
-        Err(error) => return error,
-    };
-
-    let Some(public_key) = parse_public_key(&public_key_text) else {
-        return rpc_error(RpcErrorCode::PublicMalformed);
-    };
-
     let Ok(channel_id) = Uint256::from_hex(&channel_id_text) else {
         return rpc_error(RpcErrorCode::ChannelMalformed);
     };
@@ -120,6 +121,10 @@ pub fn do_channel_verify(params: &JsonValue) -> JsonValue {
         Err(error) => return error,
     };
 
+    let signature_text = match parse_required_string_field(params, "signature") {
+        Ok(text) => text,
+        Err(error) => return error,
+    };
     let Some(signature) = str_unhex(&signature_text) else {
         return rpc_error(RpcErrorCode::InvalidParams);
     };

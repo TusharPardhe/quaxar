@@ -757,7 +757,11 @@ fn build_ledger_from_acquired_tx_with_order(
     // Each tx gets a Sandbox wrapping a snapshot of the accumulator (cheap:
     // clones only the BTreeMap of SLE Arc pointers, not the SHAMap).
     // After all txs, accum.apply(&mut built) commits once to the SHAMap.
-    let mut accum = OpenView::new_closed(Arc::new(built.clone()));
+    // rippled 3.5.0 (aa479f18c8): read through a BuildReadView, so each
+    // entry is parsed once per build ([ledger_build] max_cached_items).
+    let mut accum = OpenView::new_closed(Arc::new(ledger::BuildReadView::for_build(Arc::new(
+        built.clone(),
+    ))));
 
     for (tx_index, sttx) in ordered_txs.iter().enumerate() {
         let txn_type = sttx.get_txn_type();
@@ -1300,7 +1304,11 @@ pub fn build_ledger_from_consensus_with_network_id(
     }
 
     // Apply transactions using OpenView accumulator (reference buildLedgerImpl parity)
-    let mut accum = OpenView::new_closed(Arc::new(built.clone()));
+    // rippled 3.5.0 (aa479f18c8): read through a BuildReadView, so each
+    // entry is parsed once per build ([ledger_build] max_cached_items).
+    let mut accum = OpenView::new_closed(Arc::new(ledger::BuildReadView::for_build(Arc::new(
+        built.clone(),
+    ))));
 
     // The consensus TxSet stores plain TransactionNm leaves (no metadata yet).
     let ordered_txs = decode_acquired_tx_set(

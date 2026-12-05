@@ -111,6 +111,7 @@ impl STObject {
 
     pub fn from_serial_iter(sit: &mut SerialIter<'_>, field: &'static SField, depth: i32) -> Self {
         if depth > 10 {
+            note_parse_error("Maximum nesting depth of STObject exceeded");
             return Self::new(field);
         }
 
@@ -275,6 +276,16 @@ impl STObject {
             sit.get_field_id(&mut type_id, &mut field_id);
 
             if type_id == SerializedTypeId::Object.as_i32() && field_id == 1 {
+                // rippled 3.5.0 (de786eadd5): only a nested object may end
+                // with an end-of-object marker.
+                if depth == 0 {
+                    tracing::warn!(
+                        target: "protocol",
+                        "Illegal end-of-object marker in top-level object"
+                    );
+                    note_parse_error("Illegal end-of-object marker in top-level object");
+                    error = true;
+                }
                 reached_end_of_object = true;
                 break;
             }
@@ -310,6 +321,13 @@ impl STObject {
                 object.apply_template_from_sfield(field);
             }
             self.fields.push(parsed);
+        }
+
+        // rippled 3.5.0 (de786eadd5): a nested object must end with its
+        // end-of-object marker, checked before the duplicate-field check.
+        if depth > 0 && !reached_end_of_object {
+            note_parse_error("Missing end-of-object marker");
+            error = true;
         }
 
         let sorted_fields = self.sorted_fields(true);
@@ -1140,6 +1158,7 @@ impl STArray {
 
     pub fn from_serial_iter(sit: &mut SerialIter<'_>, field: &'static SField, depth: i32) -> Self {
         let mut array = Self::new(field);
+        let mut reached_end_of_array = false;
 
         while !sit.empty() {
             let mut type_id = 0;
@@ -1147,6 +1166,7 @@ impl STArray {
             sit.get_field_id(&mut type_id, &mut field_id);
 
             if type_id == SerializedTypeId::Array.as_i32() && field_id == 1 {
+                reached_end_of_array = true;
                 break;
             }
 
@@ -1168,6 +1188,12 @@ impl STArray {
             let mut object = STObject::from_serial_iter(sit, field, depth + 1);
             object.apply_template_from_sfield(field);
             array.elements.push(object);
+        }
+
+        // rippled 3.5.0 (de786eadd5): a nested array must end with its
+        // end-of-array marker. Only a top-level array may end with the data.
+        if depth > 0 && !reached_end_of_array {
+            note_parse_error("Missing end-of-array marker");
         }
 
         array
@@ -1334,6 +1360,96 @@ mod tests {
             result,
             Err(ValidationError::MissingField("Account"))
         ));
+    }
+
+    fn parse_object(bytes: &[u8]) -> (STObject, Option<String>) {
+        with_parse_errors(|| {
+            STObject::from_serial_iter(
+                &mut SerialIter::new(bytes),
+                get_field_by_symbol("sfMetadata"),
+                0,
+            )
+        })
+    }
+
+    fn parse_array(bytes: &[u8]) -> (STArray, Option<String>) {
+        with_parse_errors(|| {
+            STArray::from_serial_iter(
+                &mut SerialIter::new(bytes),
+                get_field_by_symbol("sfMetadata"),
+                0,
+            )
+        })
+    }
+
+    /// rippled 3.5.0 STObject_test testMalformed (de786eadd5): with the end
+    /// markers present the payloads fail on the duplicate field.
+    #[test]
+    fn malformed_payloads_from_rippled_report_duplicate_field() {
+        let (_, error) = parse_array(&[0xe9, 0x12, 0xab, 0xcd, 0x12, 0xfe, 0xdc, 0xe1]);
+        assert_eq!(error.as_deref(), Some("Duplicate field detected"));
+        let (object, error) = parse_object(&[0xe2, 0xe1, 0xe2, 0xe1]);
+        assert_eq!(error.as_deref(), Some("Duplicate field detected"));
+        assert!(object.empty());
+    }
+
+    /// rippled 3.5.0 de786eadd5: an inner object or array that runs out of
+    /// data before its end marker is malformed. Before, the parsers accepted
+    /// it as if the marker had been there.
+    #[test]
+    fn nested_object_or_array_without_end_marker_is_malformed() {
+        // sfMetadata array entry object (0xe9) holding a UInt16, then no 0xe1.
+        let (_, error) = parse_array(&[0xe9, 0x12, 0xab, 0xcd]);
+        assert_eq!(error.as_deref(), Some("Missing end-of-object marker"));
+        // The same with the 0xe1 parses, and a top-level array needs no 0xf1.
+        let (array, error) = parse_array(&[0xe9, 0x12, 0xab, 0xcd, 0xe1]);
+        assert_eq!(error, None);
+        assert_eq!(array.len(), 1);
+
+        // Top-level object holding an inner object (0xe2) with no 0xe1.
+        let (_, error) = parse_object(&[0xe2, 0x12, 0xab, 0xcd]);
+        assert_eq!(error.as_deref(), Some("Missing end-of-object marker"));
+
+        // Top-level object holding sfMemos (0xf9) whose entry is closed but
+        // the array itself has no 0xf1.
+        let (_, error) = parse_object(&[0xf9, 0xea, 0x7d, 0x01, 0x41, 0xe1]);
+        assert_eq!(error.as_deref(), Some("Missing end-of-array marker"));
+        let (object_ok, error_ok) = parse_object(&[0xf9, 0xea, 0x7d, 0x01, 0x41, 0xe1, 0xf1]);
+        assert_eq!(error_ok, None);
+        assert!(!object_ok.empty());
+    }
+
+    /// rippled 3.5.0 de786eadd5: `STObject::set` at depth 0 rejects an
+    /// end-of-object marker ("Illegal end-of-object marker in top-level
+    /// object"); before, parsing stopped there and the caller decided.
+    #[test]
+    fn top_level_end_of_object_marker_is_illegal() {
+        let (object, error) = parse_object(&[0x12, 0xab, 0xcd, 0xe1]);
+        assert_eq!(
+            error.as_deref(),
+            Some("Illegal end-of-object marker in top-level object")
+        );
+        assert!(object.empty());
+        let (object, error) = parse_object(&[0x12, 0xab, 0xcd]);
+        assert_eq!(error, None);
+        assert!(!object.empty());
+    }
+
+    /// rippled `STObject(SerialIter&, SField const&, depth)`: an object more
+    /// than ten levels deep throws.
+    #[test]
+    fn object_deeper_than_ten_levels_is_malformed() {
+        let (_, error) = with_parse_errors(|| {
+            STObject::from_serial_iter(
+                &mut SerialIter::new(&[0xe1]),
+                get_field_by_symbol("sfMemo"),
+                11,
+            )
+        });
+        assert_eq!(
+            error.as_deref(),
+            Some("Maximum nesting depth of STObject exceeded")
+        );
     }
 }
 

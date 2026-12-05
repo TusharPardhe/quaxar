@@ -342,6 +342,43 @@ fn inbound_try_db_zero_account_hash_fails() {
     );
 }
 
+/// rippled 3.5.0 0c90967606 `failOnUnusableHeader`: a header whose close
+/// time resolution is not a protocol bin fails the acquisition.
+#[test]
+fn inbound_try_db_invalid_close_time_resolution_fails() {
+    let mut header = sample_header(504, sample_hash(0x31), SHAMapHash::default());
+    header.close_time_resolution = 15;
+    let header_hash = ledger::calculate_ledger_hash(&header);
+    let header_blob = serialize_prefixed_ledger_header(&header, false);
+    let mut store = RecordingInboundStore::default();
+    let mut fetch_pack = RecordingFetchPack::default();
+    fetch_pack
+        .blobs
+        .borrow_mut()
+        .insert(*header_hash.as_uint256(), header_blob);
+    let family = family("inbound-trydb-bad-resolution");
+    let journal = RecordingJournal::default();
+    let mut inbound = InboundLedgerLocal::new(header_hash, 0);
+
+    inbound.try_db_with_family_and_config(
+        &journal,
+        &LedgerConfig::default(),
+        &mut store,
+        &mut fetch_pack,
+        &family,
+    );
+
+    assert!(inbound.is_failed());
+    assert!(!inbound.planner_state().have_header);
+    assert!(inbound.ledger().is_none());
+    assert_eq!(
+        journal.warns.borrow().as_slice(),
+        &[format!(
+            "We are acquiring a ledger with an invalid close time resolution: 15, hash: {header_hash}"
+        )]
+    );
+}
+
 #[test]
 fn inbound_try_db_rejects_mismatched_header_identity() {
     let header = sample_header(505, sample_hash(0x31), SHAMapHash::default());

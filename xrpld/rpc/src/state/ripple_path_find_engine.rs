@@ -698,7 +698,7 @@ fn path_liquidity(
     let minimum = if request.convert_all {
         amount_for_asset(destination_amount.asset())
     } else {
-        destination_amount.clone() / (MAX_PATHS as u64 + 2)
+        smallest_useful_amount(destination_amount, MAX_PATHS)
     };
     let input = |partial_payment_allowed| ledger::ripple_calc::RippleCalcInput {
         partial_payment_allowed,
@@ -742,6 +742,38 @@ fn path_liquidity(
         }
     }
     Some((quality, liquidity))
+}
+
+/// rippled `smallestUsefulAmount(amount, maxPaths)`: `amount / (maxPaths +
+/// 2)`. rippled 3.5.0 (de292e28da) divides an MPT amount as a `Number` and
+/// rounds to nearest; before, quaxar truncated it as an integer.
+fn smallest_useful_amount(amount: &STAmount, max_paths: usize) -> STAmount {
+    let den = max_paths as u64 + 2;
+    if amount.holds_mpt_issue() {
+        let quotient = basics::number::NumberParts::from(amount.mpt())
+            / basics::number::NumberParts::from_i64(den as i64);
+        if let Ok(rounded) = protocol::to_amount_from_number::<STAmount>(
+            amount.asset(),
+            quotient,
+            basics::number::RoundingMode::ToNearest,
+        ) {
+            return rounded;
+        }
+    }
+    amount.clone() / den
+}
+
+/// rippled 3.5.0 `Pathfinder::getBestPaths` (ee94aee6cf): `remaining` is a
+/// coverage estimate. A selected path whose liquidity covers it sets it to
+/// zero instead of driving it negative, and a covered amount stays at zero.
+fn consume_remaining(remaining: &mut STAmount, liquidity: &STAmount) {
+    if remaining.signum() > 0 {
+        if *liquidity >= *remaining {
+            *remaining = remaining.zeroed();
+        } else {
+            *remaining -= liquidity.clone();
+        }
+    }
 }
 
 fn amount_for_asset(asset: Asset) -> STAmount {
@@ -920,9 +952,7 @@ pub fn find_paths(
             let slots_left = MAX_PATHS.saturating_sub(selected.len());
             if slots_left > 1 || (slots_left == 1 && rank.liquidity >= remaining) {
                 selected.push(rank.path.clone());
-                if remaining.signum() > 0 {
-                    remaining -= rank.liquidity.clone();
-                }
+                consume_remaining(&mut remaining, &rank.liquidity);
             } else if covering.is_none() && rank.liquidity >= destination_amount {
                 covering = Some(rank.path.clone());
             }
@@ -1070,6 +1100,48 @@ mod tests {
     use super::*;
     use app::ApplicationRootOptions;
     use ledger::{LedgerConfig, RawView};
+
+    /// rippled 3.5.0 de292e28da `smallestUsefulAmount`: an MPT amount is
+    /// divided by `maxPaths + 2` as a Number and rounded to nearest.
+    #[test]
+    fn smallest_useful_mpt_amount_rounds_to_nearest() {
+        let issue =
+            protocol::MPTIssue::new(protocol::make_mpt_id(1, AccountID::from_array([0x44; 20])));
+        let mpt = |value: i64| {
+            protocol::to_st_amount_with_asset(
+                protocol::MPTAmount::from_value(value),
+                Asset::MPTIssue(issue),
+            )
+        };
+        // 11 / 6 = 1.83: nearest is 2, truncation gave 1.
+        assert_eq!(smallest_useful_amount(&mpt(11), 4), mpt(2));
+        assert_eq!(smallest_useful_amount(&mpt(7), 4), mpt(1));
+        assert_eq!(smallest_useful_amount(&mpt(9), 4), mpt(2));
+        assert_eq!(smallest_useful_amount(&mpt(2), 4), mpt(0));
+        // 15 / 6 = 2.5: to-nearest rounds a tie to even.
+        assert_eq!(smallest_useful_amount(&mpt(15), 4), mpt(2));
+        // Non-MPT amounts keep the plain division.
+        let xrp = STAmount::from_xrp_amount(protocol::XRPAmount::from_drops(11));
+        assert_eq!(
+            smallest_useful_amount(&xrp, 4),
+            STAmount::from_xrp_amount(protocol::XRPAmount::from_drops(1))
+        );
+    }
+
+    /// rippled 3.5.0 ee94aee6cf `getBestPaths`: a selected path that covers
+    /// the remaining amount sets it to zero, never below.
+    #[test]
+    fn consume_remaining_clamps_at_zero() {
+        let drops = |value| STAmount::from_xrp_amount(protocol::XRPAmount::from_drops(value));
+        let mut remaining = drops(100);
+        consume_remaining(&mut remaining, &drops(40));
+        assert_eq!(remaining, drops(60));
+        consume_remaining(&mut remaining, &drops(90));
+        assert_eq!(remaining, drops(0));
+        assert_eq!(remaining.signum(), 0);
+        consume_remaining(&mut remaining, &drops(5));
+        assert_eq!(remaining, drops(0));
+    }
 
     fn account_root(account: AccountID, drops: i64) -> protocol::STLedgerEntry {
         let mut root = protocol::STLedgerEntry::from_type_and_key(

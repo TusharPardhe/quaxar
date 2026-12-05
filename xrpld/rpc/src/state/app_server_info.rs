@@ -431,7 +431,10 @@ impl<V: AppServerInfoView> RpcRuntime for ApplicationServerInfo<V> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ApplicationServerInfo, RpcRuntime, funded_taker_pays};
+    use super::{
+        ApplicationServerInfo, RpcRuntime, book_page_owner_funds_limit, book_page_owner_pays,
+        funded_taker_pays,
+    };
     use app::{ApplicationRoot, ApplicationRootOptions};
     use ledger::Ledger;
     use protocol::{
@@ -441,17 +444,68 @@ mod tests {
     use rpc::status::RpcErrorCode;
     use std::sync::Arc;
 
+    /// rippled #8213 (OfferMPT_test): with the smallest transfer fee (rate
+    /// 1.00001), a maker holding 3 MPT with two 1-MPT offers pays 2 for the
+    /// first, leaving 1, which funds none of the second. Rounding to nearest
+    /// charged 1 and reported the second offer as fully funded.
+    #[test]
+    fn book_page_rounds_the_mpt_owner_cost_up() {
+        let issue =
+            protocol::MPTIssue::new(protocol::make_mpt_id(1, AccountID::from_array([0x33; 20])));
+        let mpt = |value: i64| {
+            protocol::to_st_amount_with_asset(
+                protocol::MPTAmount::from_value(value),
+                protocol::Asset::MPTIssue(issue),
+            )
+        };
+        let rate = protocol::Rate {
+            value: 1_000_010_000,
+        };
+
+        let owner_pays = book_page_owner_pays(&mpt(3), &mpt(1), rate);
+        assert_eq!(owner_pays, mpt(2));
+        let remaining = mpt(3) - owner_pays;
+        assert_eq!(book_page_owner_funds_limit(&remaining, rate), mpt(0));
+        // A balance past ~1.8e17 stays representable (rippled #7334).
+        assert_eq!(
+            book_page_owner_funds_limit(&mpt(i64::MAX), rate),
+            mpt(9_223_279_804_056_735_239)
+        );
+
+        // Never more than the owner holds, and parity is the funded amount.
+        assert_eq!(book_page_owner_pays(&mpt(1), &mpt(1), rate), mpt(1));
+        assert_eq!(
+            book_page_owner_pays(&mpt(3), &mpt(1), protocol::PARITY_RATE),
+            mpt(1)
+        );
+    }
+
+    /// IOU owners keep `multiply`'s round-to-nearest.
+    #[test]
+    fn book_page_iou_owner_cost_is_multiplied() {
+        let issue = Issue::new(
+            currency_from_string("USD"),
+            AccountID::from_array([0x22; 20]),
+        );
+        let iou = |value: u64| STAmount::new_with_asset(sf_generic(), issue, value, 0, false);
+        let rate = protocol::Rate {
+            value: 1_000_010_000,
+        };
+        assert_eq!(
+            book_page_owner_pays(&iou(3), &iou(1), rate),
+            protocol::multiply_rate(&iou(1), rate)
+        );
+    }
+
     #[test]
     fn funded_book_taker_pays_clamps_before_native_overflow() {
-        let issue = Issue::new(currency_from_string("USD"), AccountID::from_array([0x22; 20]));
-        let taker_pays = STAmount::new_native(ST_AMOUNT_MAX_NATIVE_NETWORK, false);
-        let owner_funds = STAmount::new_with_asset(
-            sf_generic(),
-            issue,
-            9_999_999_999_999_994,
-            -15,
-            false,
+        let issue = Issue::new(
+            currency_from_string("USD"),
+            AccountID::from_array([0x22; 20]),
         );
+        let taker_pays = STAmount::new_native(ST_AMOUNT_MAX_NATIVE_NETWORK, false);
+        let owner_funds =
+            STAmount::new_with_asset(sf_generic(), issue, 9_999_999_999_999_994, -15, false);
         let rate = STAmount::new_with_asset(
             sf_generic(),
             protocol::no_issue(),
@@ -2690,8 +2744,7 @@ fn funded_taker_pays(
     taker_gets_funded: &protocol::STAmount,
     rate: &protocol::STAmount,
 ) -> protocol::STAmount {
-    let product =
-        book_page_amount_as_number(taker_gets_funded) * book_page_amount_as_number(rate);
+    let product = book_page_amount_as_number(taker_gets_funded) * book_page_amount_as_number(rate);
     if product >= book_page_amount_as_number(taker_pays) {
         return taker_pays.clone();
     }
@@ -2702,6 +2755,57 @@ fn funded_taker_pays(
         basics::number::get_rounding_mode(),
     )
     .expect("funded book amount below taker pays must be representable")
+}
+
+/// rippled `getBookPage` `saOwnerFundsLimit` for an offer charged a transfer
+/// fee (rippled #7334, dc3bd9cf00, needed by #8213). An MPT balance is the raw
+/// int64, so `divide`, which scales an IOU mantissa by 1e17, can leave u64
+/// range; rippled uses `mulRatio(funds, parity, rate, roundUp = false)`
+/// instead, which cannot overflow because `rate > parity`. Rounded down, so
+/// reported liquidity is never overstated.
+fn book_page_owner_funds_limit(
+    owner_funds: &protocol::STAmount,
+    offer_rate: protocol::Rate,
+) -> protocol::STAmount {
+    match owner_funds.asset() {
+        asset @ protocol::Asset::MPTIssue(_) => protocol::mpt_amount::mul_ratio(
+            owner_funds.mpt(),
+            protocol::PARITY_RATE.value,
+            offer_rate.value,
+            false,
+        )
+        .map(|mpt| protocol::to_st_amount_with_asset(mpt, asset))
+        .unwrap_or_else(|_| owner_funds.clone()),
+        protocol::Asset::Issue(_) => protocol::divide_rate(owner_funds, offer_rate),
+    }
+}
+
+/// rippled `getBookPage` `saOwnerPays`: what the owner pays for this offer,
+/// charged against the running balance for the owner's later offers.
+/// rippled #8213 (04eca6d6c3): an MPT owner's fee-grossed cost is rounded up
+/// (`mulRatio(.., roundUp = true)`), as BookStep rounds it; `multiply` rounds
+/// to nearest and left one unit per offer over-reported to the next offer.
+/// It cannot overflow: `taker_gets_funded <= floor(owner_funds / rate)`.
+fn book_page_owner_pays(
+    owner_funds: &protocol::STAmount,
+    taker_gets_funded: &protocol::STAmount,
+    offer_rate: protocol::Rate,
+) -> protocol::STAmount {
+    if offer_rate == protocol::PARITY_RATE {
+        return taker_gets_funded.clone();
+    }
+    let grossed = match owner_funds.asset() {
+        asset @ protocol::Asset::MPTIssue(_) => protocol::mpt_amount::mul_ratio(
+            taker_gets_funded.mpt(),
+            offer_rate.value,
+            protocol::PARITY_RATE.value,
+            true,
+        )
+        .map(|mpt| protocol::to_st_amount_with_asset(mpt, asset))
+        .unwrap_or_else(|_| owner_funds.clone()),
+        protocol::Asset::Issue(_) => protocol::multiply_rate(taker_gets_funded, offer_rate),
+    };
+    std::cmp::min(owner_funds.clone(), grossed)
 }
 
 impl<V: AppServerInfoView> crate::handlers::book_offers::BookOffersRuntime
@@ -2902,7 +3006,7 @@ impl<V: AppServerInfoView> crate::handlers::book_offers::BookOffersRuntime
                         && book.out.issuer() != owner
                     {
                         offer_rate = transfer_rate;
-                        owner_funds_limit = protocol::divide_rate(&owner_funds, offer_rate);
+                        owner_funds_limit = book_page_owner_funds_limit(&owner_funds, offer_rate);
                     }
 
                     let taker_gets_funded = if owner_funds_limit >= taker_gets {
@@ -2912,24 +3016,15 @@ impl<V: AppServerInfoView> crate::handlers::book_offers::BookOffersRuntime
                             "taker_gets_funded",
                             owner_funds_limit.json(JsonOptions::NONE),
                         ));
-                        let pays_funded = funded_taker_pays(
-                            &taker_pays,
-                            &owner_funds_limit,
-                            &dir_rate,
-                        );
+                        let pays_funded =
+                            funded_taker_pays(&taker_pays, &owner_funds_limit, &dir_rate);
                         offer_extras
                             .push(("taker_pays_funded", pays_funded.json(JsonOptions::NONE)));
                         owner_funds_limit
                     };
 
-                    let owner_pays = if offer_rate == protocol::PARITY_RATE {
-                        taker_gets_funded.clone()
-                    } else {
-                        std::cmp::min(
-                            owner_funds.clone(),
-                            protocol::multiply_rate(&taker_gets_funded, offer_rate),
-                        )
-                    };
+                    let owner_pays =
+                        book_page_owner_pays(&owner_funds, &taker_gets_funded, offer_rate);
                     owner_funds -= owner_pays;
                     owner_balances.insert(owner, owner_funds.clone());
 
@@ -3270,10 +3365,12 @@ mod manifest_rpc_tests {
 
     /// A signed manifest with a domain, built as the validator-keys tool does.
     fn signed_manifest(domain: &str) -> (protocol::PublicKey, protocol::PublicKey, Vec<u8>) {
-        let master = protocol::generate_root_secret_key(KeyType::Secp256k1, &protocol::seed::random_seed())
-            .expect("master");
-        let eph = protocol::generate_root_secret_key(KeyType::Secp256k1, &protocol::seed::random_seed())
-            .expect("ephemeral");
+        let master =
+            protocol::generate_root_secret_key(KeyType::Secp256k1, &protocol::seed::random_seed())
+                .expect("master");
+        let eph =
+            protocol::generate_root_secret_key(KeyType::Secp256k1, &protocol::seed::random_seed())
+                .expect("ephemeral");
         let master_pk = protocol::derive_public_key(KeyType::Secp256k1, &master).expect("pk");
         let eph_pk = protocol::derive_public_key(KeyType::Secp256k1, &eph).expect("pk");
         let mut st = protocol::STObject::new(protocol::sf_generic());
@@ -3327,7 +3424,10 @@ mod manifest_rpc_tests {
             Some(&JsonValue::String(ephemeral.to_node_public_base58()))
         );
         assert_eq!(details.get("seq"), Some(&JsonValue::Unsigned(3)));
-        assert_eq!(details.get("domain"), Some(&JsonValue::String("quaxar.xyz".into())));
+        assert_eq!(
+            details.get("domain"),
+            Some(&JsonValue::String("quaxar.xyz".into()))
+        );
 
         let JsonValue::Object(info) = crate::handlers::validator_info::do_validator_info(&source)
         else {
@@ -3338,7 +3438,10 @@ mod manifest_rpc_tests {
             Some(&JsonValue::String(master.to_node_public_base58()))
         );
         assert_eq!(info.get("seq"), Some(&JsonValue::Unsigned(3)));
-        assert_eq!(info.get("domain"), Some(&JsonValue::String("quaxar.xyz".into())));
+        assert_eq!(
+            info.get("domain"),
+            Some(&JsonValue::String("quaxar.xyz".into()))
+        );
         assert!(info.contains_key("manifest"));
     }
 }

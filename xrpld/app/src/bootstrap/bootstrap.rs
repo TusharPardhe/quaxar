@@ -401,6 +401,14 @@ impl BootstrapLedgerDbProvider {
             })
             .optional()
         {
+            // rippled 3.5.0 `getLedgerInfo` (0c90967606): an unknown close
+            // time resolution is corruption, so the ledger is not found.
+            Ok(Some(header)) if !ledger::is_valid_time_resolution(header.close_time_resolution) => {
+                tracing::warn!(target: "bootstrap", seq = header.seq,
+                    resolution = header.close_time_resolution,
+                    "Invalid close time resolution for ledger");
+                None
+            }
             Ok(header) => header,
             Err(error) => {
                 tracing::warn!(target: "bootstrap", %error,
@@ -819,6 +827,9 @@ pub fn build_bootstrap_root(
     }
     .max(1);
     validate_rippled_config_values(config)?;
+    ledger::build_read_view::set_configured_max_entries(config_ledger_build_max_cached_items(
+        config,
+    )?);
     protocol::set_beta_rpc_api(
         config_single_legacy(config, "beta_rpc_api")?
             .and_then(|raw| config_bool(&raw))
@@ -860,6 +871,10 @@ pub fn build_bootstrap_root(
         network_quorum,
         ledger_fetch_depth,
         fee_setup: config_fee_setup(config),
+        load_manager_timing: crate::load::load_manager::LoadManagerTiming {
+            local_load_fee_updates: config_local_load_fee_updates(config)?,
+            ..crate::load::load_manager::LoadManagerTiming::default()
+        },
         ..ApplicationRootOptions::default()
     })
     .map_err(|error| error.to_string())?;
@@ -873,6 +888,17 @@ pub fn build_bootstrap_root(
         config_single_legacy(config, "signing_support")?
             .and_then(|raw| config_bool(&raw))
             .unwrap_or(false),
+    );
+    // rippled 3.5.0 `[disabled_public_rpcs]` (12a1d6fd7b), one method per
+    // line. The server runtime checks that each names a method.
+    root.set_disabled_public_rpcs(
+        config
+            .section("disabled_public_rpcs")
+            .lines()
+            .iter()
+            .map(|line| line.trim().to_owned())
+            .filter(|line| !line.is_empty())
+            .collect(),
     );
     for (section, is_validation) in [("relay_validations", true), ("relay_proposals", false)] {
         if config.exists(section) {
@@ -901,6 +927,11 @@ pub fn build_bootstrap_root(
     let ledger_master_runtime = Arc::new(crate::AppLedgerMasterRuntime::new(
         node_size_profile.ledger_master_config(),
     ));
+    // rippled 3.5.0 LedgerMaster (a2e85db565): a queued transaction is also
+    // held, so allow as many held network transactions per account as the
+    // queue takes from one account.
+    ledger_master_runtime
+        .set_held_transactions_per_account(root.tx_q().maximum_txn_per_account() as usize);
     let _ = root.attach_ledger_master_runtime(ledger_master_runtime);
     let _ = root.attach_default_network_ops_validation_runtime();
     let _ = root.attach_default_network_ops_runtime();
@@ -5568,7 +5599,7 @@ fn configured_validator_token(config: &BasicConfig) -> Option<Vec<String>> {
 }
 
 /// Sections rippled `Config::loadFromString` reads with `getSingleSection`.
-const RIPPLED_SINGLE_VALUE_SECTIONS: [&str; 35] = [
+const RIPPLED_SINGLE_VALUE_SECTIONS: [&str; 36] = [
     "database_path",
     "network_id",
     "peer_private",
@@ -5578,6 +5609,7 @@ const RIPPLED_SINGLE_VALUE_SECTIONS: [&str; 35] = [
     "node_size",
     "signing_support",
     "elb_support",
+    "local_load_fee_updates",
     "ssl_verify_file",
     "ssl_verify_dir",
     "ssl_verify",
@@ -6346,7 +6378,15 @@ fn load_bootstrap_ledger_from_file(path: &str) -> Result<Ledger, String> {
             .get("close_time_resolution")
             .and_then(JsonValue::as_u64)
         {
-            close_time_resolution = resolution as u8;
+            // rippled 3.5.0 `loadLedgerFromFile` (0c90967606): a resolution
+            // that is not a protocol bin fails the load. Before, quaxar
+            // truncated it to u8.
+            close_time_resolution = u8::try_from(resolution)
+                .ok()
+                .filter(|resolution| ledger::is_valid_time_resolution(*resolution))
+                .ok_or_else(|| {
+                    format!("Ledger file has an invalid close_time_resolution: {resolution}")
+                })?;
         }
         if let Some(estimated) = ledger.get("close_time_estimated") {
             close_time_estimated = matches!(estimated, JsonValue::Bool(true));
@@ -6719,6 +6759,48 @@ fn configure_outbound_tls_from_config(config: &BasicConfig) -> Result<(), String
 }
 
 /// `beast::lexicalCastThrow<bool>`: 0/1 and true/false.
+/// rippled 3.5.0 `[ledger_build] max_cached_items` (aa479f18c8): the most
+/// ledger entries a ledger build parses once and reuses. Default 250,000; 0
+/// turns the cache off; at most 10,000,000. A value that is not a count, or
+/// is out of range, stops startup.
+fn config_ledger_build_max_cached_items(config: &BasicConfig) -> Result<usize, String> {
+    let section = config.section("ledger_build");
+    let raw = section.get::<String>("max_cached_items").ok().flatten();
+    let Some(raw) = raw else {
+        return Ok(ledger::build_read_view::DEFAULT_MAX_ENTRIES);
+    };
+    // beast::lexicalCastThrow<std::size_t>: an optional '+', then digits only.
+    let digits = raw.strip_prefix('+').unwrap_or(&raw);
+    let value = (!digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| digits.parse::<u64>().ok())
+        .flatten()
+        .ok_or_else(|| {
+            "Invalid value 'max_cached_items' in ledger_build: must be of the form '<number>' \
+             representing a count of ledger entries."
+                .to_owned()
+        })?;
+    if value > ledger::build_read_view::MAX_MAX_ENTRIES as u64 {
+        return Err(format!(
+            "Invalid value 'max_cached_items' in ledger_build: the count must be between 0 and \
+             {}, inclusive. 0 turns the cache off.",
+            ledger::build_read_view::MAX_MAX_ENTRIES
+        ));
+    }
+    Ok(value as usize)
+}
+
+/// rippled 3.5.0 `Config::localLoadFeeUpdatesEnabled` (e30982c3c3):
+/// `[local_load_fee_updates]` takes 0, 1, true or false in any letter case;
+/// default true. Any other value stops startup.
+fn config_local_load_fee_updates(config: &BasicConfig) -> Result<bool, String> {
+    match config_single_legacy(config, "local_load_fee_updates")? {
+        None => Ok(true),
+        Some(raw) => config_bool(&raw).ok_or_else(|| {
+            "Invalid value in [local_load_fee_updates]: must be 0, 1, true or false.".to_owned()
+        }),
+    }
+}
+
 fn config_bool(raw: &str) -> Option<bool> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "1" | "true" => Some(true),
@@ -7184,6 +7266,71 @@ mod tests {
         assert!(check(&[("compression", "1")]).is_ok());
         assert!(check(&[("ledger_replay", "yes")]).is_err());
         assert!(check(&[("beta_rpc_api", "maybe")]).is_err());
+    }
+
+    fn ledger_build_config(value: &str) -> basics::basic_config::BasicConfig {
+        let mut config = basics::basic_config::BasicConfig::new();
+        config
+            .section_mut("ledger_build")
+            .set("max_cached_items", value);
+        config
+    }
+
+    /// rippled 3.5.0 aa479f18c8 `[ledger_build] max_cached_items`.
+    #[test]
+    fn ledger_build_max_cached_items_is_parsed_like_rippled() {
+        let parse =
+            |value: &str| super::config_ledger_build_max_cached_items(&ledger_build_config(value));
+        assert_eq!(
+            super::config_ledger_build_max_cached_items(&basics::basic_config::BasicConfig::new()),
+            Ok(250_000)
+        );
+        assert_eq!(parse("0"), Ok(0));
+        assert_eq!(parse("+12"), Ok(12));
+        assert_eq!(parse("10000000"), Ok(10_000_000));
+        let not_a_count = Err(
+            "Invalid value 'max_cached_items' in ledger_build: must be of the form \
+             '<number>' representing a count of ledger entries."
+                .to_owned(),
+        );
+        for bad in ["-1", "ten", "", "1.5", "99999999999999999999999"] {
+            assert_eq!(parse(bad), not_a_count, "{bad}");
+        }
+        assert_eq!(
+            parse("10000001"),
+            Err(
+                "Invalid value 'max_cached_items' in ledger_build: the count must be between 0 \
+                 and 10000000, inclusive. 0 turns the cache off."
+                    .to_owned()
+            )
+        );
+    }
+
+    /// rippled 3.5.0 e30982c3c3 `[local_load_fee_updates]`: 0, 1, true or
+    /// false in any case, default true; another value or a repeated section
+    /// stops startup.
+    #[test]
+    fn local_load_fee_updates_is_parsed_like_rippled() {
+        let parse = |entries: &[(&str, &str)]| {
+            super::config_local_load_fee_updates(&legacy_config(entries))
+        };
+        assert_eq!(parse(&[]), Ok(true));
+        assert_eq!(parse(&[("local_load_fee_updates", "0")]), Ok(false));
+        assert_eq!(parse(&[("local_load_fee_updates", "FALSE")]), Ok(false));
+        assert_eq!(parse(&[("local_load_fee_updates", "True")]), Ok(true));
+        assert_eq!(parse(&[("local_load_fee_updates", "1")]), Ok(true));
+        assert_eq!(
+            parse(&[("local_load_fee_updates", "yes")]),
+            Err(
+                "Invalid value in [local_load_fee_updates]: must be 0, 1, true or false."
+                    .to_owned()
+            )
+        );
+        let repeated = legacy_config(&[
+            ("local_load_fee_updates", "0"),
+            ("local_load_fee_updates", "1"),
+        ]);
+        assert!(super::validate_rippled_config_values(&repeated).is_err());
     }
 
     /// A peer asks for state nodes of a ledger whose backed map has released
@@ -7927,6 +8074,40 @@ mod tests {
                 "allocator_trim",
             ]
         );
+    }
+
+    /// rippled 3.5.0 0c90967606 `loadLedgerFromFile`: `close_time_resolution`
+    /// must be one of {10, 20, 30, 60, 90, 120}.
+    #[test]
+    fn bootstrap_ledger_file_rejects_an_invalid_close_time_resolution() {
+        let dir = TempDir::new().expect("tempdir");
+        for (resolution, valid) in [
+            (10, true),
+            (120, true),
+            (15, false),
+            (0, false),
+            (286, false),
+        ] {
+            let path = dir.path().join(format!("ledger-{resolution}.json"));
+            fs::write(
+                &path,
+                format!(r#"{{"ledger_index": 1, "close_time_resolution": {resolution}, "accountState": []}}"#),
+            )
+            .expect("ledger fixture");
+            let loaded = load_bootstrap_ledger_from_file(path.to_str().expect("UTF-8 path"));
+            if valid {
+                if let Err(error) = &loaded {
+                    assert!(!error.contains("close_time_resolution"), "{error}");
+                }
+            } else {
+                assert_eq!(
+                    loaded.err(),
+                    Some(format!(
+                        "Ledger file has an invalid close_time_resolution: {resolution}"
+                    ))
+                );
+            }
+        }
     }
 
     #[test]

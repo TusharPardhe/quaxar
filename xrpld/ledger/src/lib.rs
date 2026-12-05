@@ -64,6 +64,7 @@ pub use history_runtime::replayer;
 pub use views::apply_state_table;
 pub use views::apply_view;
 pub use views::cached_sles;
+pub use views::build_read_view;
 pub use views::cached_view;
 pub use views::directory as apply_directory;
 pub use views::flow_sandbox;
@@ -107,6 +108,7 @@ pub use basics::sha_map_hash::SHAMapHash;
 use basics::tagged_cache::CacheClock;
 pub use book_listeners::{BookListenerSubscriber, BookListeners};
 pub use cached_sles::CachedSles;
+pub use build_read_view::BuildReadView;
 pub use cached_view::CachedView;
 /// rippled `CachedLedger`: a ledger read through the application's shared
 /// `CachedSLEs`, which the open ledger uses as its base
@@ -1466,6 +1468,39 @@ impl Ledger {
                 .expect("ledger tx snapshot leaf nodes should carry an item");
             if let Some(decoded) = decode_tx_node(self.header.seq, &node)? {
                 snapshot.push(decoded);
+            }
+            current = self
+                .tx_map
+                .peek_next_item(item.key(), &mut stack, &mut |_| None)?;
+        }
+
+        Ok(snapshot)
+    }
+
+    /// rippled 3.5.0 `collectFeeLevels` (cddc9cef27) walks the transaction
+    /// map and parses each leaf under its own `try`, so one leaf that does
+    /// not parse is left out instead of aborting the walk. This returns one
+    /// entry per leaf: the decoded transaction or why it did not decode. A
+    /// traversal failure (a missing node) still fails the whole walk.
+    pub fn tx_snapshot_per_leaf(
+        &self,
+    ) -> Result<Vec<Result<LedgerTxRead, LedgerTxReadError>>, TraversalError> {
+        let mut stack: Vec<NodePathEntry> = Vec::new();
+        let mut snapshot = Vec::new();
+        let mut current = self.tx_map.peek_first_item(&mut stack, &mut |_| None)?;
+
+        while let Some(node) = current {
+            if !node.is_leaf() {
+                break;
+            }
+
+            let item = node
+                .peek_item()
+                .expect("ledger tx snapshot leaf nodes should carry an item");
+            match decode_tx_node(self.header.seq, &node) {
+                Ok(Some(decoded)) => snapshot.push(Ok(decoded)),
+                Ok(None) => {}
+                Err(error) => snapshot.push(Err(error)),
             }
             current = self
                 .tx_map
@@ -3348,16 +3383,24 @@ where
     ))
 }
 
+/// rippled 3.5.0 `isValidTimeResolution` (0c90967606): whether a close time
+/// resolution is one of the protocol's bins {10, 20, 30, 60, 90, 120}.
+pub fn is_valid_time_resolution(resolution: u8) -> bool {
+    LEDGER_POSSIBLE_TIME_RESOLUTIONS.contains(&resolution)
+}
+
 pub fn get_next_ledger_time_resolution(
     previous_resolution: u8,
     previous_agree: bool,
     ledger_seq: u32,
 ) -> u8 {
+    // rippled 3.5.0 (0c90967606): an invalid previous resolution yields the
+    // default (30 s), not itself.
     let Some(index) = LEDGER_POSSIBLE_TIME_RESOLUTIONS
         .iter()
         .position(|&resolution| resolution == previous_resolution)
     else {
-        return previous_resolution;
+        return LEDGER_DEFAULT_TIME_RESOLUTION;
     };
 
     if !previous_agree && ledger_seq.is_multiple_of(DECREASE_LEDGER_TIME_RESOLUTION_EVERY) {

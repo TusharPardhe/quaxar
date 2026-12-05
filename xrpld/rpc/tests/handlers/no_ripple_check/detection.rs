@@ -69,7 +69,7 @@ fn no_ripple_check_reports_account_role_and_request_errors() {
     );
     assert_eq!(
         error_fields(&invalid_role),
-        ("invalidParams", 31, "Invalid field 'role'.")
+        ("invalidParams", 31, "Invalid field 'role', not string.")
     );
 
     let bad_limit = do_no_ripple_check(
@@ -107,11 +107,7 @@ fn no_ripple_check_reports_account_role_and_request_errors() {
     );
     assert_eq!(
         error_fields(&bad_transactions),
-        (
-            "invalidParams",
-            31,
-            "Invalid field 'transactions', not bool."
-        )
+        ("invalidParams", 31, "Invalid field 'transactions'.")
     );
 
     let malformed = do_no_ripple_check(

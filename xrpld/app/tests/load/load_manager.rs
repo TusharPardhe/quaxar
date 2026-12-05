@@ -71,7 +71,7 @@ impl LoadManagerJournal for RecordingJournal {
 }
 
 #[test]
-fn load_manager_warns_on_stall_and_raises_fee_on_stop_when_queue_is_overloaded() {
+fn load_manager_warns_on_stall_and_raises_fee_each_tick_when_queue_is_overloaded() {
     let queue = JobQueue::default();
     // rippled's overload signal: a job type over its latency target.
     queue.add_load_events(JobType::JtClientRpc, 1, Duration::from_secs(10));
@@ -81,7 +81,7 @@ fn load_manager_warns_on_stall_and_raises_fee_on_stop_when_queue_is_overloaded()
     let events = Arc::new(RecordingEvents::default());
     let journal = Arc::new(RecordingJournal::default());
     let manager = LoadManager::with_timing(
-        queue,
+        queue.clone(),
         fees.clone(),
         events.clone(),
         journal.clone(),
@@ -90,6 +90,7 @@ fn load_manager_warns_on_stall_and_raises_fee_on_stop_when_queue_is_overloaded()
             reporting_interval: Duration::from_millis(10),
             stall_fatal_log_limit: Duration::from_millis(30),
             stall_logic_error_limit: Duration::from_millis(60),
+            local_load_fee_updates: true,
         },
     );
 
@@ -109,13 +110,17 @@ fn load_manager_warns_on_stall_and_raises_fee_on_stop_when_queue_is_overloaded()
             .iter()
             .any(|entry| entry.contains("Raising local fee"))
     );
-    assert_eq!(fees.raised.load(Ordering::Relaxed), 1);
+    // rippled 3.5.0 (e30982c3c3): every tick raises the fee, and each
+    // change is reported from a job.
+    queue.rendezvous();
+    let raised = fees.raised.load(Ordering::Relaxed);
+    assert!(raised >= 2, "raised {raised} times");
     assert_eq!(fees.lowered.load(Ordering::Relaxed), 0);
-    assert_eq!(events.reports.load(Ordering::Relaxed), 1);
+    assert_eq!(events.reports.load(Ordering::Relaxed), raised);
 }
 
 #[test]
-fn load_manager_can_raise_real_load_fee_track_on_stop() {
+fn load_manager_raises_the_real_load_fee_track_while_overloaded() {
     let queue = JobQueue::default();
     // rippled's overload signal: a job type over its latency target.
     queue.add_load_events(JobType::JtClientRpc, 1, Duration::from_secs(10));
@@ -134,6 +139,7 @@ fn load_manager_can_raise_real_load_fee_track_on_stop() {
             reporting_interval: Duration::from_millis(10),
             stall_fatal_log_limit: Duration::from_millis(30),
             stall_logic_error_limit: Duration::from_millis(60),
+            local_load_fee_updates: true,
         },
     );
 
@@ -142,8 +148,9 @@ fn load_manager_can_raise_real_load_fee_track_on_stop() {
     std::thread::sleep(Duration::from_millis(18));
     manager.stop();
 
+    // One overloaded tick marks the server loaded; the next raises the fee.
     let snapshot = fees.snapshot();
-    assert_eq!(snapshot.raise_count, 1);
-    assert_eq!(snapshot.local_fee, fees.load_base());
+    assert!(snapshot.raise_count >= 2, "{snapshot:?}");
+    assert!(snapshot.local_fee > fees.load_base(), "{snapshot:?}");
     assert!(fees.is_loaded_local());
 }

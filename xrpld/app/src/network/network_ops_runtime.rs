@@ -112,6 +112,17 @@ pub struct AppNetworkOpsApplyReport {
     pub tail: NetworkOpsApplyBatchTail,
 }
 
+/// The open-ledger checks rippled 3.5.0 `NetworkOPsImp::holdTransaction`
+/// (a2e85db565) runs before holding a transaction. The application installs
+/// one backed by its current open ledger.
+pub trait HeldTransactionGate: Send + Sync {
+    /// `Transactor::checkSignerAuthorization` against the open ledger.
+    fn check_signer_authorization(&self, transaction: &STTx) -> Ter;
+    /// `checkSeqProxy` against the open ledger is `tefPAST_SEQ` or
+    /// `tefNO_TICKET`.
+    fn seq_proxy_already_used(&self, transaction: &STTx) -> bool;
+}
+
 pub struct AppNetworkOpsRuntime {
     state: Mutex<NetworkOpsRuntimeState<AppNetworkOpsPendingTransaction>>,
     /// Mirrors rippled NetworkOPsImp::cond_: local synchronous submission
@@ -128,6 +139,9 @@ pub struct AppNetworkOpsRuntime {
     /// The application consumes this one-shot request to enqueue a fresh
     /// guarded batch instead of leaving recovered work dormant.
     pending_batch_panic_recovery: AtomicBool,
+    /// Open-ledger checks for held transactions. Without one (unit tests),
+    /// the signer check is skipped and nothing counts as already used.
+    held_transaction_gate: Mutex<Option<Arc<dyn HeldTransactionGate>>>,
     #[cfg_attr(not(test), allow(dead_code))] // read only by the dormant current_net_time helper
     time_keeper: Arc<TimeKeeper<SystemTimeKeeperClock>>,
 }
@@ -192,8 +206,66 @@ impl AppNetworkOpsRuntime {
             ledger_master_state,
             consensus_bootstrap_started: AtomicBool::new(false),
             pending_batch_panic_recovery: AtomicBool::new(false),
+            held_transaction_gate: Mutex::new(None),
             time_keeper,
         }
+    }
+
+    pub fn set_held_transaction_gate(&self, gate: Arc<dyn HeldTransactionGate>) {
+        *self
+            .held_transaction_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(gate);
+    }
+
+    fn held_transaction_gate(&self) -> Option<Arc<dyn HeldTransactionGate>> {
+        self.held_transaction_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// rippled 3.5.0 `NetworkOPsImp::holdTransaction` (a2e85db565): anyone
+    /// can sign a future-sequence transaction for an account they do not
+    /// control, and it would be held and replayed at every close, so only a
+    /// transaction whose signer is authorized in the open ledger is held,
+    /// and only while its account has room. Returns whether it was held.
+    fn hold_transaction(
+        &self,
+        ledger_master_runtime: &AppLedgerMasterRuntime,
+        gate: Option<&Arc<dyn HeldTransactionGate>>,
+        transaction: &SharedTransaction,
+        local: bool,
+    ) -> bool {
+        let (id, sttx) = read_transaction(transaction, |transaction| {
+            (
+                transaction.get_id(),
+                Arc::clone(transaction.get_s_transaction()),
+            )
+        });
+        if let Some(gate) = gate {
+            let authorized = gate.check_signer_authorization(&sttx);
+            if !protocol::is_tes_success(authorized) {
+                tracing::debug!(
+                    target: "network",
+                    tx_id = %id,
+                    "Not holding transaction {id}: signer not authorized, {}",
+                    protocol::trans_token(authorized)
+                );
+                return false;
+            }
+        }
+        let held = ledger_master_runtime.try_add_held_sttx(sttx, local, |held| {
+            gate.is_some_and(|gate| gate.seq_proxy_already_used(held))
+        });
+        if !held {
+            tracing::debug!(
+                target: "network",
+                tx_id = %id,
+                "Not holding transaction {id}: its account holds too many"
+            );
+        }
+        held
     }
 
     /// The current network-adjusted time, matching the reference's
@@ -676,32 +748,62 @@ impl AppNetworkOpsRuntime {
         tail
     }
 
-    fn abort_apply_batch_after_panic(
+    /// rippled 3.5.0 `NetworkOPsImp::recover` (7396c2e846): once the open
+    /// ledger has been modified the results are final, so a transaction keeps
+    /// its result. Before that, it gets `tefEXCEPTION`. The transaction mutex
+    /// may be poisoned by the panic, so it is recovered and cleared.
+    fn recover_transaction_after_panic(
+        entry: &NetworkOpsApplyBatchEntry<SharedTransaction>,
+        results_set: bool,
+    ) {
+        let mut transaction = entry
+            .transaction
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match entry.result {
+            Some(result) if results_set => {
+                if entry.applied {
+                    transaction.set_applied();
+                }
+                transaction.set_result(result);
+            }
+            _ => {
+                transaction.clear_submit_result();
+                transaction.set_result(Ter::TEF_EXCEPTION);
+            }
+        }
+        drop(transaction);
+        entry.transaction.clear_poison();
+    }
+
+    /// rippled 3.5.0 `NetworkOPsImp::apply` (7396c2e846): an exception while
+    /// applying the batch gives every transaction its result (see
+    /// [`Self::recover_transaction_after_panic`]), then the batch tail runs
+    /// as usual: the applying bits are cleared, dispatch returns to `None`
+    /// and waiters are woken. The transactions are not requeued, so one that
+    /// panics deterministically cannot be retried forever.
+    fn recover_apply_batch_after_panic(
         &self,
         transactions: &[NetworkOpsApplyBatchEntry<SharedTransaction>],
+        results_set: bool,
     ) {
-        // ../rippled/src/xrpld/app/misc/NetworkOPs.cpp::NetworkOPsImp::transactionBatch (lines 1514-1524) retains batch work until the queue drain completes.
+        for entry in transactions {
+            Self::recover_transaction_after_panic(entry, results_set);
+        }
         let mut state = match self.state.lock() {
             Ok(state) => state,
             Err(poisoned) => poisoned.into_inner(),
         };
-        let mut requeued = transactions.to_vec();
-        for entry in &mut requeued {
-            entry.applied = false;
-            entry.result = None;
-            let mut transaction = entry
-                .transaction
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            transaction.clear_applying();
-            drop(transaction);
-            entry.transaction.clear_poison();
-        }
-        let empty: &[NetworkOpsApplyBatchEntry<SharedTransaction>] = &[];
-        let _ = state.finish_apply_batch(empty, || {}, |_tx| {}, || {});
-        let mut pending = std::mem::take(state.pending_transactions_mut());
-        requeued.append(&mut pending);
-        *state.pending_transactions_mut() = requeued;
+        let _ = state.finish_apply_batch(
+            transactions,
+            || {},
+            |tx| {
+                tx.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clear_applying()
+            },
+            || {},
+        );
         drop(state);
         self.batch_complete.notify_all();
         self.state.clear_poison();
@@ -757,8 +859,12 @@ impl AppNetworkOpsRuntime {
         }
 
         let (mut transactions, start) = self.begin_apply_batch();
+        // rippled `resultsSet`: the results are final once the open ledger
+        // has been modified.
+        let mut results_set = false;
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             let changed = apply_batch(&mut transactions);
+            results_set = true;
             let fee_change_reported = if changed {
                 report_fee_change();
                 true
@@ -789,10 +895,12 @@ impl AppNetworkOpsRuntime {
                     target: "network",
                     %message,
                     batch_size = transactions.len(),
-                    "NetworkOps batch panicked; requeued in-flight transactions and reset dispatch state"
+                    results_set,
+                    "Unable to apply transactions"
                 );
-                // ../rippled/src/xrpld/app/misc/NetworkOPs.cpp::NetworkOPsImp::transactionBatch (lines 1514-1524): preserve the drained batch and schedule another guarded drain after recovery.
-                self.abort_apply_batch_after_panic(&transactions);
+                self.recover_apply_batch_after_panic(&transactions, results_set);
+                // Transactions submitted while this batch ran are still
+                // pending; ask for a fresh guarded batch to drain them.
                 self.pending_batch_panic_recovery
                     .store(true, Ordering::Release);
                 None
@@ -827,115 +935,156 @@ impl AppNetworkOpsRuntime {
         let mut current_ledger_state = current_ledger_state;
         let mut entries = Vec::with_capacity(transactions.len());
 
+        let gate = self.held_transaction_gate();
         for entry in transactions.iter_mut() {
-            let preamble = run_networkops_apply_result_preamble(
-                entry,
-                |tx| mutate_transaction(tx, |transaction| transaction.clear_submit_result()),
-                |tx, result| publish_proposed(tx, result),
-                |tx| mutate_transaction(tx, |transaction| transaction.set_applied()),
-                |tx, result| mutate_transaction(tx, |transaction| transaction.set_result(result)),
-                |tx| {
-                    set_bad_flag(tx);
-                },
-            );
-
-            let status_branch = run_networkops_apply_status_branch(
-                entry,
-                |tx| {
-                    let _ = self.promote_included_transaction(tx);
-                },
-                |tx| {
-                    mutate_transaction(tx, |transaction| {
-                        transaction.set_status(TransStatus::INCLUDED)
-                    })
-                },
-                |tx| {
-                    mutate_transaction(tx, |transaction| {
-                        transaction.set_status(TransStatus::OBSOLETE)
-                    })
-                },
-                |tx| {
-                    mutate_transaction(tx, |transaction| transaction.set_status(TransStatus::HELD))
-                },
-                |tx| add_held_transaction(&ledger_master_runtime, tx),
-                |tx| mutate_transaction(tx, |transaction| transaction.set_queued()),
-                |tx| mutate_transaction(tx, |transaction| transaction.set_kept()),
-                |tx| {
-                    mutate_transaction(tx, |transaction| {
-                        transaction.set_status(TransStatus::INVALID)
-                    })
-                },
-            );
-
-            let retry_hold_branch = if status_branch == NetworkOpsApplyStatusBranch::RetryCandidate
-            {
-                Some(run_networkops_retry_hold_branch(
+            let local = entry.local;
+            let processed = catch_unwind(AssertUnwindSafe(|| {
+                let preamble = run_networkops_apply_result_preamble(
                     entry,
-                    current_ledger_index,
-                    last_ledger_sequence(&entry.transaction),
-                    |tx| set_held_flag(tx),
+                    |tx| mutate_transaction(tx, |transaction| transaction.clear_submit_result()),
+                    |tx, result| publish_proposed(tx, result),
+                    |tx| mutate_transaction(tx, |transaction| transaction.set_applied()),
+                    |tx, result| {
+                        mutate_transaction(tx, |transaction| transaction.set_result(result))
+                    },
+                    |tx| {
+                        set_bad_flag(tx);
+                    },
+                );
+
+                let status_branch = run_networkops_apply_status_branch(
+                    entry,
+                    |tx| {
+                        let _ = self.promote_included_transaction(tx);
+                    },
+                    |tx| {
+                        mutate_transaction(tx, |transaction| {
+                            transaction.set_status(TransStatus::INCLUDED)
+                        })
+                    },
+                    |tx| {
+                        mutate_transaction(tx, |transaction| {
+                            transaction.set_status(TransStatus::OBSOLETE)
+                        })
+                    },
                     |tx| {
                         mutate_transaction(tx, |transaction| {
                             transaction.set_status(TransStatus::HELD)
                         })
                     },
-                    |tx| add_held_transaction(&ledger_master_runtime, tx),
+                    // rippled 3.5.0: a queued transaction is held only if
+                    // holdTransaction allows it; it stays queued either way.
+                    |tx| {
+                        let _ =
+                            self.hold_transaction(&ledger_master_runtime, gate.as_ref(), tx, local);
+                    },
+                    |tx| mutate_transaction(tx, |transaction| transaction.set_queued()),
                     |tx| mutate_transaction(tx, |transaction| transaction.set_kept()),
-                ))
-            } else {
-                None
-            };
+                    |tx| {
+                        mutate_transaction(tx, |transaction| {
+                            transaction.set_status(TransStatus::INVALID)
+                        })
+                    },
+                );
 
-            let result = entry
-                .result
-                .expect("network ops apply report requires populated results");
-            let local_kept = run_networkops_local_keep(
-                entry,
-                result,
-                |tx| push_local_transaction(&ledger_master_runtime, current_ledger_index, tx),
-                |tx| mutate_transaction(tx, |transaction| transaction.set_kept()),
-            );
-            let relay_branch = run_networkops_relay_branch(
-                entry,
-                operating_mode_full,
-                result,
-                inner_batch_flag_set(&entry.transaction),
-                |tx| should_relay(tx),
-                |tx, deferred, skip| relay(tx, deferred, skip),
-                |tx| mutate_transaction(tx, |transaction| transaction.set_broadcast()),
-            );
-            let current_ledger_state_set = run_networkops_set_current_ledger_state(
-                entry,
-                validated_ledger_index,
-                |tx| current_ledger_state(tx),
-                |tx, validated_ledger, state| {
-                    mutate_transaction(tx, |transaction| {
-                        transaction.set_current_ledger_state(
-                            validated_ledger,
-                            state.fee,
-                            state.account_seq,
-                            state.available_seq,
-                        )
-                    })
-                },
-            );
+                let retry_hold_branch = if status_branch
+                    == NetworkOpsApplyStatusBranch::RetryCandidate
+                {
+                    Some(run_networkops_retry_hold_branch(
+                        entry,
+                        current_ledger_index,
+                        last_ledger_sequence(&entry.transaction),
+                        |tx| {
+                            let id = read_transaction(tx, |transaction| transaction.get_id());
+                            (self.hash_router.get_flags(id) & HashRouterFlags::HELD)
+                                != HashRouterFlags::UNDEFINED
+                        },
+                        |tx| set_held_flag(tx),
+                        |tx| {
+                            mutate_transaction(tx, |transaction| {
+                                transaction.set_status(TransStatus::HELD)
+                            })
+                        },
+                        |tx| {
+                            self.hold_transaction(&ledger_master_runtime, gate.as_ref(), tx, local)
+                        },
+                        |tx| mutate_transaction(tx, |transaction| transaction.set_kept()),
+                    ))
+                } else {
+                    None
+                };
 
-            entries.push(read_transaction(&entry.transaction, |transaction| {
-                AppNetworkOpsAppliedTransactionReport {
-                    transaction_id: transaction.get_id(),
+                let result = entry
+                    .result
+                    .expect("network ops apply report requires populated results");
+                let local_kept = run_networkops_local_keep(
+                    entry,
                     result,
-                    applied: entry.applied,
-                    preamble,
-                    status_branch,
-                    retry_hold_branch,
-                    local_kept,
-                    relay_branch,
-                    current_ledger_state_set,
-                    final_status: transaction.get_status(),
-                    submit_result: transaction.get_submit_result(),
-                    current_ledger_state: transaction.get_current_ledger_state(),
-                }
+                    |tx| push_local_transaction(&ledger_master_runtime, current_ledger_index, tx),
+                    |tx| mutate_transaction(tx, |transaction| transaction.set_kept()),
+                );
+                let relay_branch = run_networkops_relay_branch(
+                    entry,
+                    operating_mode_full,
+                    result,
+                    inner_batch_flag_set(&entry.transaction),
+                    |tx| should_relay(tx),
+                    |tx, deferred, skip| relay(tx, deferred, skip),
+                    |tx| mutate_transaction(tx, |transaction| transaction.set_broadcast()),
+                );
+                let current_ledger_state_set = run_networkops_set_current_ledger_state(
+                    entry,
+                    validated_ledger_index,
+                    |tx| current_ledger_state(tx),
+                    |tx, validated_ledger, state| {
+                        mutate_transaction(tx, |transaction| {
+                            transaction.set_current_ledger_state(
+                                validated_ledger,
+                                state.fee,
+                                state.account_seq,
+                                state.available_seq,
+                            )
+                        })
+                    },
+                );
+
+                read_transaction(&entry.transaction, |transaction| {
+                    AppNetworkOpsAppliedTransactionReport {
+                        transaction_id: transaction.get_id(),
+                        result,
+                        applied: entry.applied,
+                        preamble,
+                        status_branch,
+                        retry_hold_branch,
+                        local_kept,
+                        relay_branch,
+                        current_ledger_state_set,
+                        final_status: transaction.get_status(),
+                        submit_result: transaction.get_submit_result(),
+                        current_ledger_state: transaction.get_current_ledger_state(),
+                    }
+                })
             }));
+            match processed {
+                Ok(report) => entries.push(report),
+                Err(payload) => {
+                    // rippled 3.5.0 `applyTransactions` (7396c2e846): an
+                    // exception while finishing one transaction keeps its
+                    // result and moves on to the next one.
+                    let transaction_id = entry
+                        .transaction
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .get_id();
+                    tracing::error!(
+                        target: "network",
+                        %transaction_id,
+                        message = %panic_message(payload.as_ref()),
+                        "Unable to finish transaction"
+                    );
+                    Self::recover_transaction_after_panic(entry, true);
+                }
+            }
         }
 
         let tail = self.finish_apply_batch(transactions);
@@ -1100,14 +1249,6 @@ fn set_transaction_applying(transaction: &SharedTransaction) {
         .lock()
         .expect("transaction mutex must not be poisoned")
         .set_applying();
-}
-
-fn add_held_transaction(
-    ledger_master_runtime: &AppLedgerMasterRuntime,
-    transaction: &SharedTransaction,
-) {
-    let sttx = read_transaction(transaction, |tx| Arc::clone(tx.get_s_transaction()));
-    ledger_master_runtime.add_held_sttx(sttx);
 }
 
 fn push_local_transaction(
@@ -1792,8 +1933,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_panic_cleanup_requeues_inflight_work_and_merges_submit_held() {
-        // ../rippled/src/xrpld/app/misc/NetworkOPs.cpp::NetworkOPsImp::doTransactionAsync (lines 1378-1398) and NetworkOPsImp::transactionBatch (lines 1514-1524): applying work remains queued for a batch drain.
+    fn runtime_panic_before_results_gives_tef_exception_without_requeue() {
         let ledger_master_runtime = Arc::new(AppLedgerMasterRuntime::default());
         let runtime = runtime(
             NetworkOpsOperatingMode::Full,
@@ -1852,67 +1992,213 @@ mod tests {
             report.is_none(),
             "a panicking batch must not publish a report"
         );
+        // rippled 3.5.0 7396c2e846 `NetworkOPsImp::recover`: the open ledger
+        // was not modified, so the in-flight transaction gets tefEXCEPTION
+        // and is not requeued. Only the submit-held work stays pending.
         assert_eq!(
             runtime.snapshot(),
             AppNetworkOpsRuntimeSnapshot {
-                pending_transactions: 2,
+                pending_transactions: 1,
                 submit_held: 0,
                 dispatch_state: NetworkOpsDispatchState::None,
             }
+        );
+        assert_eq!(
+            read_transaction(&failing, |transaction| transaction.get_result()),
+            Ter::TEF_EXCEPTION
         );
         assert!(
             !read_transaction(&failing, |transaction| transaction.get_applying()),
             "the in-flight transaction must be released after panic"
         );
-
         assert!(
             !read_transaction(&included, |transaction| transaction.get_applying()),
             "all restored entries must clear their in-flight applying bit"
         );
         assert!(
             runtime.take_pending_batch_panic_recovery(),
-            "a caught batch panic must request a fresh guarded recovery batch"
+            "a caught batch panic must request a fresh guarded batch for the pending work"
         );
-        // The abort leaves dispatch at None, so the recovery request can
-        // queue exactly one fresh guarded job.
         let scheduled = std::cell::Cell::new(0usize);
         assert!(
             runtime.schedule_pending_transaction_batch(|| {
                 scheduled.set(scheduled.get() + 1);
                 true
             }),
-            "recovered work must be schedulable after the panic abort"
-        );
-        assert!(
-            !runtime.schedule_pending_transaction_batch(|| {
-                scheduled.set(scheduled.get() + 1);
-                true
-            }),
-            "a second job is rejected while the first is scheduled"
+            "pending work must be schedulable after the panic"
         );
         assert_eq!(scheduled.get(), 1);
-        assert_eq!(runtime.dispatch_state(), NetworkOpsDispatchState::Scheduled);
         assert!(runtime.release_scheduled_transaction_batch_for_retry());
-        assert!(
-            !runtime.take_pending_batch_panic_recovery(),
-            "the recovery request must be consumed exactly once"
-        );
 
         let (pending, start) = runtime.begin_apply_batch();
         assert_eq!(start.dispatch_state, NetworkOpsDispatchState::Running);
-        assert_eq!(pending.len(), 2);
+        assert_eq!(pending.len(), 1);
         assert_eq!(
             read_transaction(&pending[0].transaction, |transaction| transaction.get_id()),
-            read_transaction(&failing, |transaction| transaction.get_id()),
-            "the interrupted in-flight transaction must be restored first"
-        );
-        assert_eq!(
-            read_transaction(&pending[1].transaction, |transaction| transaction.get_id()),
             promoted.get_transaction_id(),
-            "submit-held work must follow the restored in-flight transaction"
         );
         let tail = runtime.finish_apply_batch(&pending);
         assert_eq!(tail.dispatch_state, NetworkOpsDispatchState::None);
+    }
+
+    /// rippled 3.5.0 7396c2e846: once the open ledger was modified the
+    /// results are final, so a panic while finishing keeps them, and a panic
+    /// while finishing one transaction does not stop the others.
+    #[test]
+    fn runtime_panic_after_results_keeps_results_and_finishes_the_rest() {
+        let ledger_master_runtime = Arc::new(AppLedgerMasterRuntime::default());
+        let runtime = runtime(
+            NetworkOpsOperatingMode::Full,
+            Arc::clone(&ledger_master_runtime),
+        );
+        let source = account("BCBCBCBCBCBCBCBCBCBCBCBCBCBCBCBCBCBCBCBC");
+        let first = shared_transaction(payment_tx(
+            source,
+            account("BDBDBDBDBDBDBDBDBDBDBDBDBDBDBDBDBDBDBDBD"),
+            1,
+            None,
+            10,
+        ));
+        let second = shared_transaction(payment_tx(
+            source,
+            account("BEBEBEBEBEBEBEBEBEBEBEBEBEBEBEBEBEBEBEBE"),
+            2,
+            None,
+            11,
+        ));
+        assert!(runtime.stage_transaction(Arc::clone(&first), false, false, false));
+        assert!(runtime.stage_transaction(Arc::clone(&second), false, false, false));
+        let first_id = read_transaction(&first, |transaction| transaction.get_id());
+
+        let report = runtime
+            .apply_pending_with(
+                700,
+                Some(701),
+                |_tx, _flags| ApplyResult::new(Ter::TES_SUCCESS, true, false),
+                || {},
+                |tx, _result| {
+                    if read_transaction(tx, |transaction| transaction.get_id()) == first_id {
+                        panic!("publish failure");
+                    }
+                },
+                |_tx| {},
+                |_tx| false,
+                |_tx| None::<u8>,
+                |_tx, _deferred, _skip| {},
+                |_tx| NetworkOpsCurrentLedgerState {
+                    fee: XRPAmount::from_drops(10),
+                    account_seq: 3,
+                    available_seq: 3,
+                },
+            )
+            .expect("the batch finishes");
+
+        assert_eq!(report.entries.len(), 1, "only the second finished normally");
+        assert_eq!(report.entries[0].final_status, TransStatus::INCLUDED);
+        assert_eq!(
+            read_transaction(&first, |transaction| transaction.get_result()),
+            Ter::TES_SUCCESS
+        );
+        assert!(read_transaction(&first, |transaction| transaction
+            .get_submit_result()
+            .applied));
+        assert!(!read_transaction(&first, |transaction| transaction.get_applying()));
+        assert_eq!(runtime.dispatch_state(), NetworkOpsDispatchState::None);
+    }
+
+    /// rippled 3.5.0 a2e85db565 `NetworkOPsImp::holdTransaction`: a queued or
+    /// retry transaction whose signer is not authorized is not held.
+    #[test]
+    fn runtime_holds_only_transactions_whose_signer_is_authorized() {
+        use super::HeldTransactionGate;
+        let ledger_master_runtime = Arc::new(AppLedgerMasterRuntime::default());
+        let runtime = runtime(
+            NetworkOpsOperatingMode::Full,
+            Arc::clone(&ledger_master_runtime),
+        );
+        let source = account("C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1");
+        let forged = shared_transaction(payment_tx(
+            source,
+            account("C2C2C2C2C2C2C2C2C2C2C2C2C2C2C2C2C2C2C2C2"),
+            5,
+            None,
+            10,
+        ));
+        let queued_forged = shared_transaction(payment_tx(
+            source,
+            account("C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3"),
+            6,
+            None,
+            10,
+        ));
+        let honest = shared_transaction(payment_tx(
+            account("C4C4C4C4C4C4C4C4C4C4C4C4C4C4C4C4C4C4C4C4"),
+            account("C5C5C5C5C5C5C5C5C5C5C5C5C5C5C5C5C5C5C5C5"),
+            7,
+            None,
+            10,
+        ));
+        let forged_id = read_transaction(&forged, |transaction| transaction.get_id());
+        let queued_forged_id = read_transaction(&queued_forged, |transaction| transaction.get_id());
+        struct TwoRejected(Uint256, Uint256);
+        impl HeldTransactionGate for TwoRejected {
+            fn check_signer_authorization(&self, transaction: &STTx) -> Ter {
+                let id = transaction.get_transaction_id();
+                if id == self.0 || id == self.1 {
+                    Ter::TEF_BAD_AUTH
+                } else {
+                    Ter::TES_SUCCESS
+                }
+            }
+            fn seq_proxy_already_used(&self, _transaction: &STTx) -> bool {
+                false
+            }
+        }
+        runtime.set_held_transaction_gate(Arc::new(TwoRejected(forged_id, queued_forged_id)));
+
+        for transaction in [&forged, &queued_forged, &honest] {
+            assert!(runtime.stage_transaction(Arc::clone(transaction), false, false, false));
+        }
+        let report = runtime
+            .apply_pending_with(
+                100,
+                Some(99),
+                |tx, _flags| {
+                    if read_transaction(tx, |transaction| transaction.get_id()) == queued_forged_id
+                    {
+                        ApplyResult::new(Ter::TER_QUEUED, false, false)
+                    } else {
+                        ApplyResult::new(Ter::TER_PRE_SEQ, false, false)
+                    }
+                },
+                || {},
+                |_tx, _result| {},
+                |_tx| {},
+                |_tx| true,
+                |_tx| None::<u8>,
+                |_tx, _deferred, _skip| {},
+                |_tx| NetworkOpsCurrentLedgerState {
+                    fee: XRPAmount::from_drops(10),
+                    account_seq: 1,
+                    available_seq: 1,
+                },
+            )
+            .expect("batch applies");
+
+        assert_eq!(
+            report.entries[0].retry_hold_branch,
+            Some(NetworkOpsRetryHoldBranch::NotHeld { ledgers_left: None })
+        );
+        assert_eq!(
+            report.entries[1].status_branch,
+            NetworkOpsApplyStatusBranch::Queued
+        );
+        assert_eq!(
+            report.entries[2].retry_hold_branch,
+            Some(NetworkOpsRetryHoldBranch::Held { ledgers_left: None })
+        );
+        // Only the honest transaction is held.
+        assert_eq!(ledger_master_runtime.held_transaction_count(), 1);
     }
 
     #[test]

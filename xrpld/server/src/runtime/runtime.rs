@@ -530,6 +530,9 @@ impl ServerRuntime<BuiltinDispatcher<ApplicationServerInfo<OwnedApplicationServe
         >,
         String,
     > {
+        // rippled 3.5.0 `checkDisabledPublicRpcs`, before
+        // `setupServerHandler`: an unknown method stops startup.
+        rpc::check_disabled_public_rpcs(app.disabled_public_rpcs().iter().map(String::as_str))?;
         let setup = app
             .server_ports_setup()
             .ok_or_else(|| "application root does not have a server ports setup".to_owned())?;
@@ -1126,6 +1129,21 @@ mod tests {
         assert_eq!(tuning.search, 2);
         assert_eq!(tuning.fast, 2);
         assert_eq!(tuning.max, 3);
+    }
+
+    /// rippled 3.5.0 `checkDisabledPublicRpcs` runs before the server
+    /// handler is set up: an unknown method stops startup.
+    #[test]
+    fn server_runtime_refuses_unknown_disabled_public_rpcs() {
+        let mut app = ApplicationRoot::new(1).expect("root shell should build");
+        app.set_disabled_public_rpcs(["ping".to_owned(), "no_such_method".to_owned()].into());
+        let error = ServerRuntime::from_application_root(&app)
+            .err()
+            .expect("an unknown method must stop startup");
+        assert_eq!(
+            error,
+            "Unknown methods in [disabled_public_rpcs]: 'no_such_method'"
+        );
     }
 
     #[test]

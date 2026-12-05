@@ -376,3 +376,51 @@ fn amount_forms_follow_amount_from_json() {
         Some(&json!({ "currency": "USD", "issuer": GENESIS, "value": "1.5" }))
     );
 }
+
+/// rippled 3.5.0 (8241d09073) `getFailHard`: `submit_multisigned`, `sign`
+/// and `sign_for` reject a `fail_hard` that is not a boolean, as `submit`
+/// does. Before, `"false"` was coerced.
+#[test]
+fn fail_hard_must_be_a_boolean() {
+    let app = standalone_app();
+    let bad = RpcStatus::expected_field_error("fail_hard", "boolean");
+    let params = request(payment(&[]), &[("fail_hard", json!("false"))]);
+
+    let ctx = context(&app, &params, &SignSource, RpcRole::Admin);
+    assert_eq!(do_sign(&ctx), Err(bad.clone()));
+    let ctx = context(&app, &params, &rpc::SignForSource, RpcRole::Admin);
+    assert_eq!(rpc::do_sign_for(&ctx), Err(bad.clone()));
+    let ctx = context(&app, &params, &rpc::SubmitMultiSignedSource, RpcRole::Admin);
+    assert_eq!(rpc::do_submit_multisigned(&ctx), Err(bad.clone()));
+    let ctx = context(&app, &params, &SubmitSource, RpcRole::Admin);
+    assert_eq!(do_submit(&ctx), Err(bad.clone()));
+
+    // A boolean is accepted.
+    let params = request(payment(&[]), &[("fail_hard", json!(false))]);
+    let ctx = context(&app, &params, &SignSource, RpcRole::Admin);
+    assert!(do_sign(&ctx).is_ok());
+}
+
+/// rippled 3.5.0 (e591f13864): with `build_path`, an Amount or SendMax whose
+/// asset path finding could not search is an invalid field, as in
+/// `path_find`. `badCurrency()` ("XRP" as an issued currency code) is one.
+#[test]
+fn build_path_rejects_invalid_assets() {
+    let app = standalone_app();
+    let bad_currency = json!({
+        "currency": "0000000000000000000000005852500000000000",
+        "issuer": DESTINATION,
+        "value": "1",
+    });
+    let tx = payment(&[("Amount", bad_currency.clone())]);
+    assert_eq!(
+        sign(&app, &request(tx, &[("build_path", json!(true))])).unwrap_err(),
+        RpcStatus::invalid_field_error("tx_json.Amount")
+    );
+    let usd = json!({"currency": "USD", "issuer": DESTINATION, "value": "1"});
+    let tx = payment(&[("Amount", usd), ("SendMax", bad_currency)]);
+    assert_eq!(
+        sign(&app, &request(tx, &[("build_path", json!(true))])).unwrap_err(),
+        RpcStatus::invalid_field_error("tx_json.SendMax")
+    );
+}

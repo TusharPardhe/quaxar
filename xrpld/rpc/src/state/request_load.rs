@@ -100,10 +100,15 @@ pub fn with_load_type_scope<R>(f: impl FnOnce() -> R) -> (R, RpcLoadType) {
 }
 
 /// rippled `callMethod` (src/xrpld/rpc/detail/RPCHandler.cpp): when a handler
-/// throws, `if (context.loadType == kFeeReferenceRpc) context.loadType =
-/// kFeeExceptionRpc`.
+/// throws, rippled 3.5.0 (97b6019519) sets `context.loadType =
+/// std::max(context.loadType, kFeeExceptionRpc)`, comparing by cost. Before,
+/// only a `kFeeReferenceRpc` load type was raised. With quaxar's load types
+/// (Reference 20, Exception 100, MediumBurden 400, HeavyBurden 3000) both
+/// rules give the same charge.
 pub fn mark_handler_exception() {
-    if current_load_type() == Some(RpcLoadType::Reference) {
+    if let Some(current) = current_load_type()
+        && current.charge().cost() < RpcLoadType::Exception.charge().cost()
+    {
         set_load_type(RpcLoadType::Exception);
     }
 }

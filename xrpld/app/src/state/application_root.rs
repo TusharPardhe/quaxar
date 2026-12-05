@@ -1408,6 +1408,56 @@ fn batch_preclaim_ter(view: &impl ReadView, tx: &STTx, _flags: ApplyFlags) -> Te
 }
 
 #[derive(Debug)]
+/// rippled 3.5.0 `NetworkOPsImp::holdTransaction` (a2e85db565) checks the
+/// transaction against the current open ledger. That is the persistent submit
+/// sandbox; while a batch has it checked out, or before one exists, the
+/// latest closed ledger stands in. `try_lock` keeps a caller that already
+/// holds the sandbox from deadlocking.
+struct AppOpenLedgerHeldTransactionGate {
+    sandbox: Arc<std::sync::Mutex<Option<Sandbox<ledger::OpenView<ledger::CachedLedger>>>>>,
+    ledger_master_state: Arc<crate::ledger::ledger_master_state::SharedLedgerMasterState>,
+}
+
+impl AppOpenLedgerHeldTransactionGate {
+    fn read<R>(
+        &self,
+        tx: &STTx,
+        on_sandbox: impl FnOnce(&Sandbox<ledger::OpenView<ledger::CachedLedger>>, &STTx) -> R,
+        on_ledger: impl FnOnce(&Ledger, &STTx) -> R,
+        missing: R,
+    ) -> R {
+        if let Ok(guard) = self.sandbox.try_lock()
+            && let Some(view) = guard.as_ref()
+        {
+            return on_sandbox(view, tx);
+        }
+        match self.ledger_master_state.latest_ledger() {
+            Some(ledger) => on_ledger(ledger.as_ref(), tx),
+            None => missing,
+        }
+    }
+}
+
+impl crate::network::network_ops_runtime::HeldTransactionGate for AppOpenLedgerHeldTransactionGate {
+    fn check_signer_authorization(&self, transaction: &STTx) -> protocol::Ter {
+        self.read(
+            transaction,
+            |view, tx| crate::state::invoke_preclaim::check_signer_authorization(view, tx),
+            |view, tx| crate::state::invoke_preclaim::check_signer_authorization(view, tx),
+            protocol::Ter::TEF_BAD_LEDGER,
+        )
+    }
+
+    fn seq_proxy_already_used(&self, transaction: &STTx) -> bool {
+        self.read(
+            transaction,
+            |view, tx| crate::state::invoke_preclaim::seq_proxy_already_used(view, tx),
+            |view, tx| crate::state::invoke_preclaim::seq_proxy_already_used(view, tx),
+            false,
+        )
+    }
+}
+
 struct PersistentSubmitSandbox {
     holder: Arc<std::sync::Mutex<Option<Sandbox<ledger::OpenView<ledger::CachedLedger>>>>>,
     sandbox: Option<Sandbox<ledger::OpenView<ledger::CachedLedger>>>,
@@ -4815,14 +4865,36 @@ pub(crate) fn closed_ledger_fee_sample_from_entries<V: ReadView>(
             }
             continue;
         }
-        let Ok(calculated_base_fee) = calculate_sttx_base_fee(ledger, &tx) else {
+        // rippled 3.5.0 `getFeeLevelPaid` (cddc9cef27): a Fee that is not
+        // XRP is temBAD_FEE and the transaction is left out, where reading it
+        // as XRP used to throw out of the whole update.
+        let fee = tx
+            .is_field_present(fee_field)
+            .then(|| tx.get_field_amount(fee_field));
+        if fee.as_ref().is_some_and(|fee| !fee.native()) {
+            tracing::debug!(
+                target: "txq",
+                "Unable to compute the fee level for a validated transaction {} in ledger {}: {}",
+                tx.get_transaction_id(),
+                ledger.header().seq,
+                protocol::trans_token(Ter::TEM_BAD_FEE)
+            );
             continue;
+        }
+        let calculated_base_fee = match calculate_sttx_base_fee(ledger, &tx) {
+            Ok(fee) => fee,
+            Err(error) => {
+                tracing::debug!(
+                    target: "txq",
+                    "Unable to compute the fee level for a validated transaction {} in ledger {}: {}",
+                    tx.get_transaction_id(),
+                    ledger.header().seq,
+                    protocol::trans_token(error)
+                );
+                continue;
+            }
         };
-        let fee_paid_drops = if tx.is_field_present(fee_field) {
-            tx.get_field_amount(fee_field).xrp().drops()
-        } else {
-            0
-        };
+        let fee_paid_drops = fee.map_or(0, |fee| fee.xrp().drops());
         let level = evaluate_fee_level_paid(QueueFeeLevelPaidInputs {
             calculated_base_fee_drops: fee_drops_as_i64(calculated_base_fee),
             fee_paid_drops,
@@ -4837,10 +4909,12 @@ pub(crate) fn closed_ledger_fee_sample_from_entries<V: ReadView>(
         if let Some(level) = batch_fee_levels.get(&parent) {
             levels.extend(std::iter::repeat_n(*level, inner_count));
         } else {
-            tracing::error!(
+            // rippled 3.5.0 (cddc9cef27): the outer Batch was left out above,
+            // so its inners can't be sampled either.
+            tracing::debug!(
                 target: "txq",
-                parent_batch = %parent,
-                "fee metrics: outer batch of an inner transaction not found"
+                "Unable to find the outer batch {parent} in ledger {}",
+                ledger.header().seq
             );
         }
     }
@@ -5975,11 +6049,30 @@ impl ApplicationRoot {
     /// count, and the fee level paid by each transaction whose base fee can
     /// be calculated (`getFeeLevelPaid`). A transaction whose base fee
     /// calculation fails is counted but left out of the median sample.
+    ///
+    /// rippled 3.5.0 (cddc9cef27): the count is every transaction leaf, and a
+    /// leaf that does not parse is logged and left out of the sample instead
+    /// of discarding the whole ledger's sample.
     fn closed_ledger_fee_sample(&self, ledger: &Ledger) -> (usize, Vec<u64>) {
-        let Ok(entries) = ledger.tx_snapshot() else {
+        let Ok(leaves) = ledger.tx_snapshot_per_leaf() else {
             return (0, Vec::new());
         };
-        closed_ledger_fee_sample_from_entries(ledger, entries)
+        let count = leaves.len();
+        let seq = ledger.header().seq;
+        let entries = leaves
+            .into_iter()
+            .filter_map(|leaf| {
+                leaf.map_err(|error| {
+                    tracing::debug!(
+                        target: "txq",
+                        "Unable to parse a transaction leaf in ledger {seq}: {error:?}"
+                    );
+                })
+                .ok()
+            })
+            .collect();
+        let (_, levels) = closed_ledger_fee_sample_from_entries(ledger, entries);
+        (count, levels)
     }
 
     pub(crate) fn process_closed_ledger_txq(
@@ -6863,6 +6956,20 @@ impl ApplicationRoot {
 
     pub fn set_signing_support(&mut self, signing_support: bool) -> bool {
         std::mem::replace(&mut self.registry.config.signing_support, signing_support)
+    }
+
+    /// rippled 3.5.0 `Config::disabledPublicRpcs` (`[disabled_public_rpcs]`).
+    pub fn disabled_public_rpcs(&self) -> &std::collections::BTreeSet<String> {
+        &self.registry.config.disabled_public_rpcs
+    }
+
+    /// True if `[disabled_public_rpcs]` lists `method`.
+    pub fn is_public_rpc_disabled(&self, method: &str) -> bool {
+        self.registry.config.disabled_public_rpcs.contains(method)
+    }
+
+    pub fn set_disabled_public_rpcs(&mut self, methods: std::collections::BTreeSet<String>) {
+        self.registry.config.disabled_public_rpcs = methods;
     }
 
     /// rippled `Config::FEES.reference_fee` (`[voting] reference_fee`).
@@ -7854,6 +7961,10 @@ impl ApplicationRoot {
             Arc::clone(&self.ledger_master_state),
             self.shared_time_keeper(),
         ));
+        runtime.set_held_transaction_gate(Arc::new(AppOpenLedgerHeldTransactionGate {
+            sandbox: Arc::clone(&self.open_ledger_sandbox),
+            ledger_master_state: Arc::clone(&self.ledger_master_state),
+        }));
         let _ = self.attach_network_ops_runtime(Arc::clone(&runtime));
         runtime
     }

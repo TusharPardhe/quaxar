@@ -23,6 +23,10 @@ use crate::handlers::ledger_lookup::{
     LedgerLookupContext, LedgerLookupLedger, LedgerLookupSource, RpcRole, RpcStatus,
     lookup_ledger_with_result,
 };
+use crate::handlers::owner_dir_marker::{
+    for_each_owner_dir_item_after, format_account_marker, get_owner_dir_page, is_on_owner_dir_page,
+    owner_dir_walk_charge, parse_account_marker,
+};
 use crate::state::tuning::Tuning;
 use crate::status::RpcErrorCode;
 
@@ -91,7 +95,8 @@ fn role_string(params: &JsonValue) -> Result<String, JsonValue> {
         return Err(crate::commands::rpc_helpers::missing_field_error("role"));
     };
     let JsonValue::String(role) = role else {
-        return Err(invalid_field_error("role"));
+        // rippled #6303: `expectedFieldError(jss::role, "string")`.
+        return Err(expected_field_error("role", "string"));
     };
 
     Ok(role.clone())
@@ -106,8 +111,10 @@ fn transactions_requested(params: &JsonValue, api_version: u32) -> Result<bool, 
         return Ok(false);
     };
 
+    // rippled: API v1 silently accepts any value; v2+ requires a bool and
+    // returns `invalidFieldError(jss::transactions)`.
     if api_version > 1 && !matches!(value, JsonValue::Bool(_)) {
-        return Err(expected_field_error("transactions", "bool"));
+        return Err(invalid_field_error("transactions"));
     }
 
     Ok(match value {
@@ -133,106 +140,6 @@ fn is_account_gateway(role: &str) -> Option<bool> {
         "gateway" => Some(true),
         "user" => Some(false),
         _ => None,
-    }
-}
-
-fn for_each_item_after<S, F>(
-    source: &S,
-    ledger: &LedgerLookupLedger,
-    account_id: AccountID,
-    after: Uint256,
-    hint: u64,
-    mut limit: u32,
-    mut f: F,
-) -> bool
-where
-    S: NoRippleCheckSource,
-    F: FnMut(&STLedgerEntry) -> bool,
-{
-    let mut current_index = 0u64;
-
-    if !after.is_zero() {
-        let hint_index = hint;
-        if let Some(page) = source.read_owner_dir_page(ledger, account_id, hint_index)
-            && page
-                .get_field_v256(get_field_by_symbol("sfIndexes"))
-                .value()
-                .iter()
-                .any(|entry| *entry == after)
-        {
-            current_index = hint_index;
-        }
-
-        let mut found = false;
-        loop {
-            let Some(owner_dir) = source.read_owner_dir_page(ledger, account_id, current_index)
-            else {
-                return found;
-            };
-
-            for entry in owner_dir
-                .get_field_v256(get_field_by_symbol("sfIndexes"))
-                .value()
-                .iter()
-                .copied()
-            {
-                if !found {
-                    if entry == after {
-                        found = true;
-                    }
-                    continue;
-                }
-
-                let Some(sle) = source.read_child_entry(ledger, entry) else {
-                    return false;
-                };
-
-                let keep = f(&sle);
-                if keep && limit <= 1 {
-                    return true;
-                }
-                if keep {
-                    limit -= 1;
-                }
-            }
-
-            let next = owner_dir.get_field_u64(get_field_by_symbol("sfIndexNext"));
-            if next == 0 {
-                return found;
-            }
-            current_index = next;
-        }
-    }
-
-    loop {
-        let Some(owner_dir) = source.read_owner_dir_page(ledger, account_id, current_index) else {
-            return true;
-        };
-
-        for entry in owner_dir
-            .get_field_v256(get_field_by_symbol("sfIndexes"))
-            .value()
-            .iter()
-            .copied()
-        {
-            let Some(sle) = source.read_child_entry(ledger, entry) else {
-                return false;
-            };
-
-            let keep = f(&sle);
-            if keep && limit <= 1 {
-                return true;
-            }
-            if keep {
-                limit -= 1;
-            }
-        }
-
-        let next = owner_dir.get_field_u64(get_field_by_symbol("sfIndexNext"));
-        if next == 0 {
-            return true;
-        }
-        current_index = next;
     }
 }
 
@@ -341,87 +248,117 @@ fn maybe_report_default_ripple(
     }
 }
 
-fn maybe_report_trustline_problem(
-    role_gateway: bool,
-    transactions: bool,
-    txs: &mut Vec<JsonValue>,
+/// What `check_trust_line_rippling`'s walk found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrustLineRippling {
+    /// The last entry inspected and the page holding it, to resume after, if
+    /// entries remain.
+    pub next: Option<(Uint256, u64)>,
+    /// How many owner directory entries were inspected.
+    pub entries: usize,
+}
+
+/// rippled 3.5.0 `detail::checkTrustLineRippling` (efb3a1eb82): walk the
+/// owner directory after `start_after`, reporting each trust line whose no
+/// ripple flag does not suit the role. Stops after `limit` problems or
+/// `max_entries` inspected entries, whichever comes first; the entry after
+/// that only shows that more remain. Zero for either is treated as one.
+/// `on_problem` gets the message, the account's side of the limit issued by
+/// the peer, and whether the line has no ripple set.
+#[allow(clippy::too_many_arguments)]
+pub fn check_trust_line_rippling(
     account_id: AccountID,
-    sequence: &mut u32,
-    fee_drops: u64,
-    line: &STLedgerEntry,
-    result: &mut JsonValue,
-) -> bool {
-    if line.get_type() != LedgerEntryType::RippleState {
-        return false;
-    }
+    role_gateway: bool,
+    start_after: Uint256,
+    start_hint: u64,
+    limit: u32,
+    max_entries: usize,
+    read_owner_dir_page: impl Fn(u64) -> Option<STLedgerEntry>,
+    read_child_entry: impl Fn(Uint256) -> Option<STLedgerEntry>,
+    mut on_problem: impl FnMut(String, STAmount, bool),
+) -> TrustLineRippling {
+    let limit = limit.max(1);
+    let max_entries = max_entries.max(1);
+    let mut entries = 0usize;
+    let mut found = 0u32;
+    let mut last: Option<STLedgerEntry> = None;
+    let mut more = false;
 
-    let b_low = account_id
-        == line
-            .get_field_amount(get_field_by_symbol("sfLowLimit"))
-            .issue()
-            .account;
-    let b_no_ripple = line.get_field_u32(get_field_by_symbol("sfFlags"))
-        & if b_low {
-            lsfLowNoRipple
-        } else {
-            lsfHighNoRipple
-        }
-        != 0;
+    // The callback returns `true` only for the entry after the walk is done,
+    // which, with a limit of one, stops the walk there.
+    for_each_owner_dir_item_after(
+        start_after,
+        start_hint,
+        1,
+        &read_owner_dir_page,
+        read_child_entry,
+        |owned| {
+            if found == limit || entries == max_entries {
+                more = true;
+                return true;
+            }
+            let Some(owned) = owned else {
+                return false;
+            };
+            entries += 1;
+            last = Some(owned.clone());
 
-    let needs_fix = if b_no_ripple && role_gateway {
-        Some("clear")
-    } else if !role_gateway && !b_no_ripple {
-        Some("probably set")
+            if owned.get_type() != LedgerEntryType::RippleState {
+                return false;
+            }
+            let low = account_id
+                == owned
+                    .get_field_amount(get_field_by_symbol("sfLowLimit"))
+                    .issue()
+                    .account;
+            let no_ripple = owned.get_field_u32(get_field_by_symbol("sfFlags"))
+                & if low { lsfLowNoRipple } else { lsfHighNoRipple }
+                != 0;
+            let action = if no_ripple && role_gateway {
+                "clear"
+            } else if !role_gateway && !no_ripple {
+                "probably set"
+            } else {
+                return false;
+            };
+
+            let peer_limit = owned.get_field_amount(get_field_by_symbol(if low {
+                "sfHighLimit"
+            } else {
+                "sfLowLimit"
+            }));
+            let peer = peer_limit.issue().account;
+            let mut limit_amount = owned.get_field_amount(get_field_by_symbol(if low {
+                "sfLowLimit"
+            } else {
+                "sfHighLimit"
+            }));
+            limit_amount.set_issuer(peer);
+            found += 1;
+            on_problem(
+                format!(
+                    "You should {action} the no ripple flag on your {} line to {}",
+                    currency_to_string(peer_limit.issue().currency),
+                    to_base58(peer)
+                ),
+                limit_amount,
+                no_ripple,
+            );
+            false
+        },
+    );
+
+    let next = if more {
+        last.map(|last| {
+            (
+                *last.key(),
+                get_owner_dir_page(&last, account_id, &read_owner_dir_page),
+            )
+        })
     } else {
         None
     };
-
-    let Some(problem_verb) = needs_fix else {
-        return false;
-    };
-
-    let peer_limit = line.get_field_amount(if b_low {
-        get_field_by_symbol("sfHighLimit")
-    } else {
-        get_field_by_symbol("sfLowLimit")
-    });
-    let peer = peer_limit.issue().account;
-
-    let problems = ensure_object(result)
-        .entry("problems".to_owned())
-        .or_insert_with(|| JsonValue::Array(Vec::new()));
-    let JsonValue::Array(problems) = problems else {
-        unreachable!("problems should be an array");
-    };
-    problems.push(JsonValue::String(format!(
-        "You should {problem_verb} the no ripple flag on your {} line to {}",
-        currency_to_string(peer_limit.issue().currency),
-        to_base58(peer)
-    )));
-
-    if transactions {
-        let mut limit_amount = line.get_field_amount(if b_low {
-            get_field_by_symbol("sfLowLimit")
-        } else {
-            get_field_by_symbol("sfHighLimit")
-        });
-        limit_amount.set_issuer(peer);
-
-        append_trust_set_transaction(
-            txs,
-            account_id,
-            sequence,
-            fee_drops,
-            limit_amount,
-            if b_no_ripple {
-                tfClearNoRipple
-            } else {
-                tfSetNoRipple
-            },
-        );
-    }
-
-    true
+    TrustLineRippling { next, entries }
 }
 
 pub fn do_no_ripple_check<S: NoRippleCheckSource>(
@@ -432,6 +369,12 @@ pub fn do_no_ripple_check<S: NoRippleCheckSource>(
     let account_text = match account_string(request.params) {
         Ok(account) => account,
         Err(error) => return error,
+    };
+
+    // rippled #6303: a malformed account is rejected before the ledger is
+    // looked up, so the error carries no ledger fields.
+    let Some(account_id) = parse_base58_account_id(&account_text) else {
+        return rpc_error(RpcErrorCode::ActMalformed);
     };
 
     let role_text = match role_string(request.params) {
@@ -447,6 +390,13 @@ pub fn do_no_ripple_check<S: NoRippleCheckSource>(
     let limit = match read_limit_field(request.params, request.role, Tuning::NO_RIPPLE_CHECK) {
         Ok(limit) => limit,
         Err(status) => return json_to_error(status),
+    };
+
+    // rippled 3.5.0 (efb3a1eb82): a marker that is not a string is
+    // "not string"; one that does not parse is "Invalid field 'marker'.".
+    let marker = match marker_param(request.params) {
+        Ok(marker) => marker,
+        Err(error) => return error,
     };
 
     let transactions = match transactions_requested(request.params, request.api_version) {
@@ -466,14 +416,16 @@ pub fn do_no_ripple_check<S: NoRippleCheckSource>(
         Err(status) => return json_to_error(status),
     };
 
-    let Some(account_id) = parse_base58_account_id(&account_text) else {
-        crate::commands::rpc_helpers::inject_error(RpcErrorCode::ActMalformed, &mut result);
-        return result;
-    };
-
     let Some(account_root) = source.read_account_root(&ledger, account_id) else {
         return rpc_error(RpcErrorCode::ActNotFound);
     };
+
+    let read_page = |page| source.read_owner_dir_page(&ledger, account_id, page);
+    if let Some((key, page)) = marker
+        && !is_on_owner_dir_page(&key, page, read_page)
+    {
+        return rpc_error(RpcErrorCode::InvalidParams);
+    }
 
     let mut sequence = account_root.get_field_u32(get_field_by_symbol("sfSequence"));
     let fee_drops = if transactions {
@@ -486,46 +438,83 @@ pub fn do_no_ripple_check<S: NoRippleCheckSource>(
     let b_default_ripple = account_root.is_flag(lsfDefaultRipple);
     ensure_object(&mut result).insert("problems".to_owned(), JsonValue::Array(Vec::new()));
 
-    maybe_report_default_ripple(
-        role_gateway,
-        transactions,
-        &mut txs,
-        account_id,
-        &mut sequence,
-        fee_drops,
-        &mut result,
-        b_default_ripple,
-    );
+    // The account-level problem is reported on the first page only.
+    if marker.is_none() {
+        maybe_report_default_ripple(
+            role_gateway,
+            transactions,
+            &mut txs,
+            account_id,
+            &mut sequence,
+            fee_drops,
+            &mut result,
+            b_default_ripple,
+        );
+    }
 
-    let _ = for_each_item_after(
-        source,
-        &ledger,
+    let mut problems = Vec::new();
+    let (start_after, start_hint) = marker.unwrap_or((Uint256::zero(), 0));
+    let walked = check_trust_line_rippling(
         account_id,
-        Uint256::zero(),
-        0,
+        role_gateway,
+        start_after,
+        start_hint,
         limit,
-        |sle| {
-            maybe_report_trustline_problem(
-                role_gateway,
-                transactions,
-                &mut txs,
-                account_id,
-                &mut sequence,
-                fee_drops,
-                sle,
-                &mut result,
-            )
+        Tuning::NO_RIPPLE_CHECK_MAX_ENTRIES,
+        read_page,
+        |key| source.read_child_entry(&ledger, key),
+        |message, limit_amount, no_ripple| {
+            problems.push(JsonValue::String(message));
+            if transactions {
+                append_trust_set_transaction(
+                    &mut txs,
+                    account_id,
+                    &mut sequence,
+                    fee_drops,
+                    limit_amount,
+                    if no_ripple {
+                        tfClearNoRipple
+                    } else {
+                        tfSetNoRipple
+                    },
+                );
+            }
         },
     );
 
-    // rippled `doNoRippleCheck`: `context.loadType = kFeeMediumBurdenRpc` on
-    // success.
-    crate::state::request_load::set_load_type(crate::state::context::RpcLoadType::MediumBurden);
+    let object = ensure_object(&mut result);
+    if let Some(JsonValue::Array(existing)) = object.get_mut("problems") {
+        existing.append(&mut problems);
+    }
+    if let Some((key, page)) = walked.next {
+        object.insert("limit".to_owned(), JsonValue::Unsigned(u64::from(limit)));
+        object.insert(
+            "marker".to_owned(),
+            JsonValue::String(format_account_marker(key, page)),
+        );
+    }
     // rippled NoRippleCheck.cpp adds `problems` and, when requested,
     // `transactions` to the lookupLedger result; there is no top-level
-    // `account`.
+    // `account`. Error responses never carry `transactions` (#6303).
     if transactions {
-        ensure_object(&mut result).insert("transactions".to_owned(), JsonValue::Array(txs));
+        object.insert("transactions".to_owned(), JsonValue::Array(txs));
     }
+    // rippled 3.5.0: medium for at most 400 inspected entries, else heavy.
+    crate::state::request_load::set_load_type(owner_dir_walk_charge(walked.entries));
     result
+}
+
+fn marker_param(params: &JsonValue) -> Result<Option<(Uint256, u64)>, JsonValue> {
+    let JsonValue::Object(object) = params else {
+        return Ok(None);
+    };
+    let Some(marker) = object.get("marker") else {
+        return Ok(None);
+    };
+    let JsonValue::String(marker) = marker else {
+        return Err(expected_field_error("marker", "string"));
+    };
+    parse_account_marker(marker)
+        .map(Some)
+        .ok_or_else(|| invalid_field_error("marker"))
 }

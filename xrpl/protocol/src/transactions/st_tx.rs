@@ -229,8 +229,8 @@ impl STTx {
     }
 
     /// rippled `STTx(SerialIter&)`: returns the exception text rippled throws
-    /// ("Transaction length invalid", STObject/STArray parse errors,
-    /// "Transaction contains an object terminator", or applyTemplate's
+    /// ("Transaction length invalid", STObject/STArray parse errors such as
+    /// "Illegal end-of-object marker in top-level object", or applyTemplate's
     /// FieldErr) instead of a transaction.
     pub fn try_from_serial_iter(sit: &mut SerialIter<'_>) -> Result<Self, String> {
         let length = sit.get_bytes_left();
@@ -239,15 +239,14 @@ impl STTx {
         }
 
         let mut object = STObject::new(get_field_by_symbol("sfTransaction"));
-        let (has_object_terminator, parse_error) =
-            crate::serialization::st_object::with_parse_errors(|| {
-                object.set_from_serial_iter(sit, 0)
-            });
+        // rippled 3.5.0 (de786eadd5) moved the top-level terminator check
+        // into STObject::set: "Illegal end-of-object marker in top-level
+        // object" replaces "Transaction contains an object terminator".
+        let ((), parse_error) = crate::serialization::st_object::with_parse_errors(|| {
+            object.set_from_serial_iter(sit, 0);
+        });
         if let Some(error) = parse_error {
             return Err(error);
-        }
-        if has_object_terminator {
-            return Err("Transaction contains an object terminator".to_owned());
         }
         let tx_type_field = get_field_by_symbol("sfTransactionType");
         if !object.is_field_present(tx_type_field) {

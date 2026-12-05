@@ -11,6 +11,11 @@ pub struct LoadManagerTiming {
     pub reporting_interval: Duration,
     pub stall_fatal_log_limit: Duration,
     pub stall_logic_error_limit: Duration,
+    /// rippled 3.5.0 `Config::localLoadFeeUpdatesEnabled`
+    /// (`[local_load_fee_updates]`, default true, e30982c3c3): whether each
+    /// tick raises or lowers the local load fee. When false the fee stays at
+    /// baseline; the stall checks still run.
+    pub local_load_fee_updates: bool,
 }
 
 impl Default for LoadManagerTiming {
@@ -20,6 +25,7 @@ impl Default for LoadManagerTiming {
             reporting_interval: Duration::from_secs(10),
             stall_fatal_log_limit: Duration::from_secs(90),
             stall_logic_error_limit: Duration::from_secs(600),
+            local_load_fee_updates: true,
         }
     }
 }
@@ -214,19 +220,43 @@ impl LoadManager {
         self.inner.timing
     }
 
+    /// rippled 3.5.0 `LoadManager::run` (e30982c3c3): once a tick, check for
+    /// a stall when armed, then, if `local_load_fee_updates`, raise the local
+    /// fee while the job queue is overloaded and lower it otherwise. A
+    /// change is reported from a `JtClientFeeChange` job, so a stall holding
+    /// the TxQ lock cannot block this thread. Before 3.5.0 the fee was
+    /// updated only once, after the loop ended.
     fn run(&self) {
+        let timing = self.inner.timing;
+        let mut next_tick = Instant::now();
         loop {
+            // After a late wakeup, wait a full interval from now rather than
+            // replaying every missed tick back to back, which would raise
+            // the fee several times at once.
+            next_tick += timing.tick_interval;
+            let now = Instant::now();
+            if next_tick < now {
+                next_tick = now + timing.tick_interval;
+            }
+
             let (stop, armed, last_heartbeat, last_report_multiple) = {
-                let control = self
+                let mut control = self
                     .inner
                     .control
                     .lock()
                     .expect("load manager control mutex must not be poisoned");
-                let (control, _) = self
-                    .inner
-                    .condvar
-                    .wait_timeout(control, self.inner.timing.tick_interval)
-                    .expect("load manager condvar wait must not be poisoned");
+                while !control.stop {
+                    let now = Instant::now();
+                    if now >= next_tick {
+                        break;
+                    }
+                    control = self
+                        .inner
+                        .condvar
+                        .wait_timeout(control, next_tick - now)
+                        .expect("load manager condvar wait must not be poisoned")
+                        .0;
+                }
                 (
                     control.stop,
                     control.armed,
@@ -239,71 +269,93 @@ impl LoadManager {
                 break;
             }
 
-            let time_spent_stalled = Instant::now().saturating_duration_since(last_heartbeat);
-            if !armed || time_spent_stalled < self.inner.timing.reporting_interval {
-                continue;
-            }
-
-            let multiple =
-                duration_multiple(time_spent_stalled, self.inner.timing.reporting_interval);
-            if multiple <= last_report_multiple {
-                continue;
-            }
-
-            {
-                let mut control = self
-                    .inner
-                    .control
-                    .lock()
-                    .expect("load manager control mutex must not be poisoned");
-                if multiple > control.last_report_multiple {
-                    control.last_report_multiple = multiple;
-                }
-            }
-
-            let seconds = time_spent_stalled.as_secs();
-            if time_spent_stalled < self.inner.timing.stall_fatal_log_limit {
-                self.inner
-                    .journal
-                    .warn(&format!("Server stalled for {seconds} seconds."));
-                if self.inner.job_queue.is_overloaded() {
-                    self.inner
-                        .journal
-                        .warn(&format!("JobQueue: {}", self.inner.job_queue.get_json(0)));
-                }
-            } else {
-                self.inner
-                    .journal
-                    .fatal(&format!("Server stalled for {seconds} seconds."));
-                self.inner
-                    .journal
-                    .fatal(&format!("JobQueue: {}", self.inner.job_queue.get_json(0)));
-            }
-
-            if time_spent_stalled >= self.inner.timing.stall_logic_error_limit {
-                self.inner.journal.fatal(&format!(
-                    "LogicError: Fatal server stall detected. Stalled time: {seconds}s"
-                ));
-                self.inner
-                    .journal
-                    .fatal(&format!("JobQueue: {}", self.inner.job_queue.get_json(0)));
+            if self.check_stall(armed, last_heartbeat, last_report_multiple) {
                 break;
             }
+
+            if !timing.local_load_fee_updates {
+                continue;
+            }
+
+            let change = if self.inner.job_queue.is_overloaded() {
+                self.inner.journal.info(&format!(
+                    "Raising local fee (JQ overload): {}",
+                    self.inner.job_queue.get_json(0)
+                ));
+                self.inner.fee_control.raise_local_fee()
+            } else {
+                self.inner.fee_control.lower_local_fee()
+            };
+
+            if change {
+                let events = Arc::clone(&self.inner.events);
+                let _ = self.inner.job_queue.add_job(
+                    crate::job::job_types::JobType::JtClientFeeChange,
+                    "ReportFee",
+                    move || events.report_fee_change(),
+                );
+            }
+        }
+    }
+
+    /// The stall checks of one tick. Returns true once the stall passes the
+    /// logic-error limit, which ends the thread.
+    fn check_stall(
+        &self,
+        armed: bool,
+        last_heartbeat: Instant,
+        last_report_multiple: u128,
+    ) -> bool {
+        let time_spent_stalled = Instant::now().saturating_duration_since(last_heartbeat);
+        if !armed || time_spent_stalled < self.inner.timing.reporting_interval {
+            return false;
         }
 
-        let change = if self.inner.job_queue.is_overloaded() {
-            self.inner.journal.info(&format!(
-                "Raising local fee (JQ overload): {}",
-                self.inner.job_queue.get_json(0)
-            ));
-            self.inner.fee_control.raise_local_fee()
+        let multiple = duration_multiple(time_spent_stalled, self.inner.timing.reporting_interval);
+        if multiple <= last_report_multiple {
+            return false;
+        }
+
+        {
+            let mut control = self
+                .inner
+                .control
+                .lock()
+                .expect("load manager control mutex must not be poisoned");
+            if multiple > control.last_report_multiple {
+                control.last_report_multiple = multiple;
+            }
+        }
+
+        let seconds = time_spent_stalled.as_secs();
+        if time_spent_stalled < self.inner.timing.stall_fatal_log_limit {
+            self.inner
+                .journal
+                .warn(&format!("Server stalled for {seconds} seconds."));
+            if self.inner.job_queue.is_overloaded() {
+                self.inner
+                    .journal
+                    .warn(&format!("JobQueue: {}", self.inner.job_queue.get_json(0)));
+            }
         } else {
-            self.inner.fee_control.lower_local_fee()
-        };
-
-        if change {
-            self.inner.events.report_fee_change();
+            self.inner
+                .journal
+                .fatal(&format!("Server stalled for {seconds} seconds."));
+            self.inner
+                .journal
+                .fatal(&format!("JobQueue: {}", self.inner.job_queue.get_json(0)));
         }
+
+        if time_spent_stalled >= self.inner.timing.stall_logic_error_limit {
+            self.inner.journal.fatal(&format!(
+                "LogicError: Fatal server stall detected. Stalled time: {seconds}s"
+            ));
+            self.inner
+                .journal
+                .fatal(&format!("JobQueue: {}", self.inner.job_queue.get_json(0)));
+            return true;
+        }
+        false
     }
 }
 
@@ -330,7 +382,6 @@ mod tests {
     use crate::job::job_queue::JobQueue;
     use crate::job::job_types::JobType;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -398,57 +449,76 @@ mod tests {
         }
     }
 
-    fn run_once_and_stop(queue: JobQueue) -> (Arc<RecordingFees>, Arc<RecordingEvents>) {
+    /// Runs the manager for `ticks` ticks of 5 ms, then stops it and waits
+    /// for the fee-change jobs.
+    fn run_ticks(
+        queue: JobQueue,
+        ticks: u32,
+        local_load_fee_updates: bool,
+    ) -> (Arc<RecordingFees>, Arc<RecordingEvents>) {
         let fees = Arc::new(RecordingFees::default());
         let events = Arc::new(RecordingEvents::default());
+        let tick = Duration::from_millis(5);
         let manager = LoadManager::with_timing(
-            queue,
+            queue.clone(),
             fees.clone(),
             events.clone(),
             Arc::new(RecordingJournal::default()),
             LoadManagerTiming {
-                tick_interval: Duration::from_millis(5),
+                tick_interval: tick,
+                local_load_fee_updates,
                 ..LoadManagerTiming::default()
             },
         );
         manager.start();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while local_load_fee_updates
+            && fees.raised.load(Ordering::Relaxed) + fees.lowered.load(Ordering::Relaxed)
+                < ticks as usize
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(tick);
+        }
+        if !local_load_fee_updates {
+            std::thread::sleep(tick * ticks);
+        }
         manager.stop();
+        queue.rendezvous();
         (fees, events)
     }
 
-    /// rippled `LoadManager::run`: once its loop ends, raise the local fee
-    /// if the job queue is overloaded (a job type over its latency target),
-    /// otherwise lower it.
+    /// rippled 3.5.0 e30982c3c3: every tick raises the local fee while a job
+    /// type is over its latency target, and reports the change from a job.
+    /// Before, the fee changed only once, after the loop ended.
     #[test]
-    fn load_manager_raises_fee_on_stop_when_a_job_type_is_over_its_latency_target() {
+    fn load_manager_raises_the_fee_on_every_tick_while_overloaded() {
         let queue = JobQueue::default();
         queue.add_load_events(JobType::JtClientRpc, 1, Duration::from_secs(10));
         assert!(queue.is_overloaded());
-        let (fees, events) = run_once_and_stop(queue);
-        assert_eq!(fees.raised.load(Ordering::Relaxed), 1);
+        let (fees, events) = run_ticks(queue, 3, true);
+        let raised = fees.raised.load(Ordering::Relaxed);
+        assert!(raised >= 3, "raised {raised} times");
         assert_eq!(fees.lowered.load(Ordering::Relaxed), 0);
-        assert_eq!(events.reports.load(Ordering::Relaxed), 1);
+        assert_eq!(events.reports.load(Ordering::Relaxed), raised);
     }
 
     #[test]
-    fn load_manager_lowers_fee_on_stop_after_a_deferral_without_slow_jobs() {
+    fn load_manager_lowers_the_fee_on_every_tick_without_slow_jobs() {
         let queue = JobQueue::default();
-        let (gate_tx, gate_rx) = mpsc::channel::<()>();
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-        assert!(queue.add_job(JobType::JtPack, "first", move || {
-            gate_tx.send(()).unwrap();
-            release_rx.recv().unwrap();
-        }));
-        gate_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("first JtPack job should start");
-        assert!(queue.add_job(JobType::JtPack, "second, deferred", || {}));
-        release_tx.send(()).unwrap();
-        queue.rendezvous();
         assert!(!queue.is_overloaded());
-        let (fees, events) = run_once_and_stop(queue);
+        let (fees, _) = run_ticks(queue, 3, true);
+        assert!(fees.lowered.load(Ordering::Relaxed) >= 3);
         assert_eq!(fees.raised.load(Ordering::Relaxed), 0);
-        assert_eq!(fees.lowered.load(Ordering::Relaxed), 1);
-        assert_eq!(events.reports.load(Ordering::Relaxed), 1);
+    }
+
+    /// `[local_load_fee_updates] 0`: the fee is never touched.
+    #[test]
+    fn load_manager_leaves_the_fee_alone_when_updates_are_off() {
+        let queue = JobQueue::default();
+        queue.add_load_events(JobType::JtClientRpc, 1, Duration::from_secs(10));
+        let (fees, events) = run_ticks(queue, 3, false);
+        assert_eq!(fees.raised.load(Ordering::Relaxed), 0);
+        assert_eq!(fees.lowered.load(Ordering::Relaxed), 0);
+        assert_eq!(events.reports.load(Ordering::Relaxed), 0);
     }
 }
