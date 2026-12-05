@@ -64,6 +64,7 @@ pub use history_runtime::replayer;
 pub use views::apply_state_table;
 pub use views::apply_view;
 pub use views::cached_sles;
+pub use views::build_read_view;
 pub use views::cached_view;
 pub use views::directory as apply_directory;
 pub use views::flow_sandbox;
@@ -107,6 +108,7 @@ pub use basics::sha_map_hash::SHAMapHash;
 use basics::tagged_cache::CacheClock;
 pub use book_listeners::{BookListenerSubscriber, BookListeners};
 pub use cached_sles::CachedSles;
+pub use build_read_view::BuildReadView;
 pub use cached_view::CachedView;
 /// rippled `CachedLedger`: a ledger read through the application's shared
 /// `CachedSLEs`, which the open ledger uses as its base

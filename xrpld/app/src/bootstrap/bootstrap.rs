@@ -819,6 +819,9 @@ pub fn build_bootstrap_root(
     }
     .max(1);
     validate_rippled_config_values(config)?;
+    ledger::build_read_view::set_configured_max_entries(config_ledger_build_max_cached_items(
+        config,
+    )?);
     protocol::set_beta_rpc_api(
         config_single_legacy(config, "beta_rpc_api")?
             .and_then(|raw| config_bool(&raw))
@@ -6364,6 +6367,39 @@ fn configure_outbound_tls_from_config(config: &BasicConfig) -> Result<(), String
 }
 
 /// `beast::lexicalCastThrow<bool>`: 0/1 and true/false.
+/// rippled 3.5.0 `[ledger_build] max_cached_items` (aa479f18c8): the most
+/// ledger entries a ledger build parses once and reuses. Default 250,000; 0
+/// turns the cache off; at most 10,000,000. A value that is not a count, or
+/// is out of range, stops startup.
+fn config_ledger_build_max_cached_items(config: &BasicConfig) -> Result<usize, String> {
+    let section = config.section("ledger_build");
+    let raw = section
+        .get::<String>("max_cached_items")
+        .ok()
+        .flatten();
+    let Some(raw) = raw else {
+        return Ok(ledger::build_read_view::DEFAULT_MAX_ENTRIES);
+    };
+    // beast::lexicalCastThrow<std::size_t>: an optional '+', then digits only.
+    let digits = raw.strip_prefix('+').unwrap_or(&raw);
+    let value = (!digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| digits.parse::<u64>().ok())
+        .flatten()
+        .ok_or_else(|| {
+            "Invalid value 'max_cached_items' in ledger_build: must be of the form '<number>' \
+             representing a count of ledger entries."
+                .to_owned()
+        })?;
+    if value > ledger::build_read_view::MAX_MAX_ENTRIES as u64 {
+        return Err(format!(
+            "Invalid value 'max_cached_items' in ledger_build: the count must be between 0 and \
+             {}, inclusive. 0 turns the cache off.",
+            ledger::build_read_view::MAX_MAX_ENTRIES
+        ));
+    }
+    Ok(value as usize)
+}
+
 /// rippled 3.5.0 `Config::localLoadFeeUpdatesEnabled` (e30982c3c3):
 /// `[local_load_fee_updates]` takes 0, 1, true or false in any letter case;
 /// default true. Any other value stops startup.
@@ -6841,6 +6877,37 @@ mod tests {
         assert!(check(&[("compression", "1")]).is_ok());
         assert!(check(&[("ledger_replay", "yes")]).is_err());
         assert!(check(&[("beta_rpc_api", "maybe")]).is_err());
+    }
+
+    fn ledger_build_config(value: &str) -> basics::basic_config::BasicConfig {
+        let mut config = basics::basic_config::BasicConfig::new();
+        config.section_mut("ledger_build").set("max_cached_items", value);
+        config
+    }
+
+    /// rippled 3.5.0 aa479f18c8 `[ledger_build] max_cached_items`.
+    #[test]
+    fn ledger_build_max_cached_items_is_parsed_like_rippled() {
+        let parse = |value: &str| super::config_ledger_build_max_cached_items(&ledger_build_config(value));
+        assert_eq!(
+            super::config_ledger_build_max_cached_items(&basics::basic_config::BasicConfig::new()),
+            Ok(250_000)
+        );
+        assert_eq!(parse("0"), Ok(0));
+        assert_eq!(parse("+12"), Ok(12));
+        assert_eq!(parse("10000000"), Ok(10_000_000));
+        let not_a_count = Err("Invalid value 'max_cached_items' in ledger_build: must be of the form \
+             '<number>' representing a count of ledger entries."
+            .to_owned());
+        for bad in ["-1", "ten", "", "1.5", "99999999999999999999999"] {
+            assert_eq!(parse(bad), not_a_count, "{bad}");
+        }
+        assert_eq!(
+            parse("10000001"),
+            Err("Invalid value 'max_cached_items' in ledger_build: the count must be between 0 \
+                 and 10000000, inclusive. 0 turns the cache off."
+                .to_owned())
+        );
     }
 
     /// rippled 3.5.0 e30982c3c3 `[local_load_fee_updates]`: 0, 1, true or

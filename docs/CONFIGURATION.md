@@ -266,6 +266,29 @@ reports `fjall_effective_base_mb` (the value the store was created with),
 state grows or after `online_delete` is raised. Rebuild the store with the
 recommended value before stalls begin.
 
+### `[ledger_build]`
+
+Options for building ledgers after consensus and when replaying. They change
+how fast a ledger is built and how much memory the build takes, not the
+ledger that is built.
+
+```ini
+[ledger_build]
+max_cached_items = 250000
+```
+
+`max_cached_items`: while a ledger is built, each ledger entry is parsed once
+and reused for later reads in the same build, for at most this many entries
+(and as many successor lookups). Once the cache is full, other entries are
+read from the ledger without caching. `0` turns the cache off. The default is
+250,000 and the maximum is 10,000,000. A value that is not a count, or is out
+of range, stops startup. A cached entry takes about 2 KB, so the default
+usually holds under 500 MB, and only while a ledger is being built.
+
+The live consensus close in quaxar also reads through the shared parsed-entry
+cache (`CachedView`); this setting applies to the replay and acquired-ledger
+builders.
+
 ### `[database_path]`
 
 Directory for the relational (SQLite) databases, including `wallet.db`, which
