@@ -25,6 +25,7 @@ pub mod sponsorship;
 pub mod status_metrics;
 pub mod status_rpc_state;
 pub mod stop_tree;
+pub mod subscription_routing;
 pub mod time_keeper;
 pub mod transactor_apply_bridge;
 pub mod transactor_dispatcher;
