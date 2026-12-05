@@ -874,6 +874,17 @@ pub fn build_bootstrap_root(
             .and_then(|raw| config_bool(&raw))
             .unwrap_or(false),
     );
+    // rippled 3.5.0 `[disabled_public_rpcs]` (12a1d6fd7b), one method per
+    // line. The server runtime checks that each names a method.
+    root.set_disabled_public_rpcs(
+        config
+            .section("disabled_public_rpcs")
+            .lines()
+            .iter()
+            .map(|line| line.trim().to_owned())
+            .filter(|line| !line.is_empty())
+            .collect(),
+    );
     for (section, is_validation) in [("relay_validations", true), ("relay_proposals", false)] {
         if config.exists(section) {
             let value = config.section(section).legacy().unwrap_or_default();

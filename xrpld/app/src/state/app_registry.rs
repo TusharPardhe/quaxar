@@ -1191,6 +1191,9 @@ pub struct AppConfig {
     /// rippled `Config::canSign`: `[signing_support]`, default false. Lets
     /// non-admin callers use `sign`, `sign_for` and `submit` with a secret.
     pub signing_support: bool,
+    /// rippled 3.5.0 `Config::disabledPublicRpcs` (`[disabled_public_rpcs]`,
+    /// 12a1d6fd7b): methods the server does not run for non-admin callers.
+    pub disabled_public_rpcs: std::collections::BTreeSet<String>,
 }
 
 impl Default for AppConfig {
@@ -1214,6 +1217,7 @@ impl Default for AppConfig {
             validation_seed: None,
             validator_token: None,
             signing_support: false,
+            disabled_public_rpcs: std::collections::BTreeSet::new(),
         }
     }
 }
@@ -1606,6 +1610,7 @@ impl ApplicationRegistryOwners {
                 validation_seed: None,
                 validator_token: None,
                 signing_support: false,
+                disabled_public_rpcs: std::collections::BTreeSet::new(),
             },
         })
     }

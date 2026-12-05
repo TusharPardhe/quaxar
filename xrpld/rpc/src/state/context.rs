@@ -114,6 +114,13 @@ pub trait RpcRuntime {
         protocol::beta_rpc_api()
     }
 
+    /// rippled 3.5.0 `Config::disabledPublicRpcs().contains(name)`
+    /// (`[disabled_public_rpcs]`).
+    fn is_public_rpc_disabled(&self, method: &str) -> bool {
+        self.app()
+            .is_some_and(|app| app.is_public_rpc_disabled(method))
+    }
+
     fn client_job_count(&self) -> u32 {
         0
     }

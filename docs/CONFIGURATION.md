@@ -431,6 +431,24 @@ single JSON-RPC request.
 Default `0`: they get `notSupported` ("Signing is not supported by this
 server."), as in rippled. Admin callers can always sign.
 
+### `[disabled_public_rpcs]`
+
+A list of RPC methods, one per line, that the server does not run for
+non-admin callers. A non-admin request for a listed method gets
+`notSupported`. Admin callers can still run every method. If any line is not
+the name of a method, the server logs all such lines ("Unknown methods in
+[disabled_public_rpcs]: 'a', 'b'") and does not start. The list applies to
+JSON-RPC and WebSocket requests.
+
+```ini
+[disabled_public_rpcs]
+gateway_balances
+simulate
+```
+
+rippled 3.5.0 has no `[simulate_support]` section; list `simulate` here to
+keep non-admin callers from simulating transactions.
+
 ### `[transaction_queue]`
 
 Optional `key = value` overrides: `ledgers_in_queue`, `minimum_queue_size`,

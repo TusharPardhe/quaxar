@@ -6865,6 +6865,20 @@ impl ApplicationRoot {
         std::mem::replace(&mut self.registry.config.signing_support, signing_support)
     }
 
+    /// rippled 3.5.0 `Config::disabledPublicRpcs` (`[disabled_public_rpcs]`).
+    pub fn disabled_public_rpcs(&self) -> &std::collections::BTreeSet<String> {
+        &self.registry.config.disabled_public_rpcs
+    }
+
+    /// True if `[disabled_public_rpcs]` lists `method`.
+    pub fn is_public_rpc_disabled(&self, method: &str) -> bool {
+        self.registry.config.disabled_public_rpcs.contains(method)
+    }
+
+    pub fn set_disabled_public_rpcs(&mut self, methods: std::collections::BTreeSet<String>) {
+        self.registry.config.disabled_public_rpcs = methods;
+    }
+
     /// rippled `Config::FEES.reference_fee` (`[voting] reference_fee`).
     pub fn reference_fee_drops(&self) -> u64 {
         u64::try_from(self.fee_vote_setup.reference_fee.drops()).unwrap_or(0)

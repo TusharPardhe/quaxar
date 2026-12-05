@@ -655,12 +655,38 @@ pub fn fill_handler<Runtime: RpcRuntime>(
         return Err(Status::new(RpcErrorCode::NoPermission));
     }
 
+    // rippled 3.5.0 `fillHandler` (12a1d6fd7b): a method listed in
+    // `[disabled_public_rpcs]` is `notSupported` for any non-admin role.
+    if role != Role::Admin && runtime.is_public_rpc_disabled(handler.name) {
+        return Err(Status::new(RpcErrorCode::NotSupported));
+    }
+
     let condition = meets_condition(handler.condition, runtime);
     if !condition.is_ok() {
         return Err(condition);
     }
 
     Ok(handler)
+}
+
+/// rippled 3.5.0 `checkDisabledPublicRpcs` (12a1d6fd7b): every line of
+/// `[disabled_public_rpcs]` must name a method. The error names every
+/// unknown line, in order, and the server does not start.
+pub fn check_disabled_public_rpcs<'a>(
+    methods: impl IntoIterator<Item = &'a str>,
+) -> Result<(), String> {
+    let unknown = methods
+        .into_iter()
+        .filter(|name| !HANDLER_MAP.contains_key(*name))
+        .map(|name| format!("'{name}'"))
+        .collect::<Vec<_>>();
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "Unknown methods in [disabled_public_rpcs]: {}",
+        unknown.join(", ")
+    ))
 }
 
 pub fn role_required(api_version: u32, _beta_enabled: bool, method: &str) -> Role {
@@ -678,7 +704,7 @@ pub fn method_from_params(params: &JsonValue) -> Result<&str, Status> {
 
 #[cfg(test)]
 mod tests {
-    use super::{HandlerCondition, fill_handler, role_required};
+    use super::{HandlerCondition, check_disabled_public_rpcs, fill_handler, role_required};
     use crate::state::role::Role;
     use crate::{RpcErrorCode, RpcRuntime};
     use protocol::JsonValue;
@@ -700,9 +726,14 @@ mod tests {
         max_jobs: Cell<u32>,
         has_current_ledger: Cell<bool>,
         has_closed_ledger: Cell<bool>,
+        disabled: Vec<&'static str>,
     }
 
     impl RpcRuntime for FakeRuntime {
+        fn is_public_rpc_disabled(&self, method: &str) -> bool {
+            self.disabled.contains(&method)
+        }
+
         fn client_job_count(&self) -> u32 {
             self.jobs.get()
         }
@@ -807,6 +838,37 @@ mod tests {
         assert_eq!(handler.required_role, Role::User);
         assert_eq!(handler.condition, HandlerCondition::None);
         assert_eq!(role_required(2, false, "ripple_path_find"), Role::User);
+    }
+
+    /// rippled 3.5.0 DisabledPublicRpcs_test::testDispatch: a listed method
+    /// is `notSupported` for non-admin roles, others still run, and an admin
+    /// may still run it.
+    #[test]
+    fn disabled_public_rpcs_are_not_supported_for_non_admins() {
+        let runtime = FakeRuntime {
+            max_jobs: Cell::new(50),
+            disabled: vec!["ping"],
+            ..FakeRuntime::default()
+        };
+        let ping = object([("command", JsonValue::String("ping".to_owned()))]);
+        for role in [Role::Guest, Role::User, Role::Identified, Role::Proxy] {
+            let error = fill_handler(&ping, role, 2, &runtime).expect_err("disabled");
+            assert_eq!(error.error_code(), Some(RpcErrorCode::NotSupported));
+        }
+        assert!(fill_handler(&ping, Role::Admin, 2, &runtime).is_ok());
+        let server_info = object([("command", JsonValue::String("server_info".to_owned()))]);
+        assert!(fill_handler(&server_info, Role::User, 2, &runtime).is_ok());
+    }
+
+    /// rippled 3.5.0 DisabledPublicRpcs_test::testStartupCheck.
+    #[test]
+    fn disabled_public_rpcs_must_name_methods() {
+        assert_eq!(check_disabled_public_rpcs(["ping", "simulate"]), Ok(()));
+        assert_eq!(
+            check_disabled_public_rpcs(["no_such_method", "ping", "unknown_method"]),
+            Err("Unknown methods in [disabled_public_rpcs]: 'no_such_method', 'unknown_method'"
+                .to_owned())
+        );
     }
 
     /// rippled 3.5.0 c849e95ea0: `owner_info` is admin-only, so a non-admin
