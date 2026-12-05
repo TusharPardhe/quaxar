@@ -1788,6 +1788,26 @@ impl Ledger {
         })
     }
 
+    /// Like [`Self::visit_state_sles_while`], but reports a state item that
+    /// does not parse as a ledger entry as `Err(key)` instead of skipping it
+    /// silently, so a caller can account for it (rippled 463779a158).
+    pub fn visit_state_entries_while<V>(&self, visit: &mut V) -> Result<(), TraversalError>
+    where
+        V: FnMut(Result<&STLedgerEntry, Uint256>) -> bool,
+    {
+        self.state_map.visit_nodes(&mut |_| None, &mut |node| {
+            if !node.is_leaf() {
+                return true;
+            }
+
+            let item = node.peek_item().expect("leaf nodes should carry an item");
+            match parse_state_sle_any(item.data(), item.key()) {
+                Some(sle) => visit(Ok(&sle)),
+                None => visit(Err(item.key())),
+            }
+        })
+    }
+
     pub fn visit_state_sles_with_family<CLOCK, S, C, F, MR, NS, V>(
         &self,
         family: &SHAMapFamily<CLOCK, S, C, F, MR, NS>,
