@@ -812,10 +812,15 @@ pub fn repair_nftoken_directory_links(
 
     // Walk physical ledger order, repairing both links between every pair.
     // This deliberately does not trust the links being repaired.
+    // rippled b0d74afe24: under fixCleanup3_5_0 the walk starts from the
+    // current page key itself (succ returns the first key after it), so a
+    // page at key + 1 is no longer skipped.
+    let fix_cleanup = view.rules().enabled(&protocol::fix_cleanup_3_5_0());
+    let succ_from = |key: Uint256| if fix_cleanup { key } else { key.next() };
     let mut next_page = None;
     loop {
         let next_key = view
-            .succ(page.key().next(), Some(last.key.next()))?
+            .succ(succ_from(*page.key()), Some(last.key.next()))?
             .unwrap_or(last.key);
         let Some(mut next) = view.peek(Keylet::new(LedgerEntryType::NFTokenPage, next_key))? else {
             break;
