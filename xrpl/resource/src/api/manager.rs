@@ -332,6 +332,19 @@ impl fmt::Display for Consumer {
     }
 }
 
+/// rippled `Consumer::operator==`: both consumers refer to the same resource
+/// entry (rippled ebc499e908).
+impl PartialEq for Consumer {
+    fn eq(&self, other: &Self) -> bool {
+        let same_manager = match (&self.inner, &other.inner) {
+            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+            (None, None) => true,
+            _ => false,
+        };
+        same_manager && self.key == other.key
+    }
+}
+
 impl Consumer {
     #[allow(clippy::inherent_to_string_shadow_display)]
     pub fn to_string(&self) -> String {
@@ -878,5 +891,23 @@ mod tests {
 
         assert_eq!(sample.add(10_000, start), 312);
         assert_eq!(sample.value(later), 0);
+    }
+
+    // rippled ebc499e908 `Consumer::operator==`.
+    #[test]
+    fn consumers_are_equal_when_they_share_an_entry() {
+        use crate::{NullCollector, NullJournal};
+        use std::sync::Arc;
+        let manager = crate::make_manager(Arc::new(NullCollector), Arc::new(NullJournal));
+        let address = "10.0.0.1:1".parse().expect("address");
+        let first = manager.new_inbound_endpoint(address);
+        let second = manager.new_inbound_endpoint("10.0.0.1:2".parse().expect("address"));
+        let other = manager.new_inbound_endpoint("10.0.0.2:1".parse().expect("address"));
+        assert!(first == second, "inbound entries are keyed by IP");
+        assert!(first == first.clone());
+        assert!(first != other);
+
+        let elsewhere = crate::make_manager(Arc::new(NullCollector), Arc::new(NullJournal));
+        assert!(first != elsewhere.new_inbound_endpoint(address));
     }
 }

@@ -1018,9 +1018,8 @@ impl MessageRouter for OverlayInboundRouter<'_> {
                             .ok()
                             .map(|ip| SocketAddr::new(ip, 0))
                     })?;
-                    // rippled `item.balance = node.cost()`: uint32 into int.
                     Some(resource::GossipItem::new(
-                        i64::from(source.cost as i32),
+                        load_source_balance(source.cost),
                         address,
                     ))
                 })

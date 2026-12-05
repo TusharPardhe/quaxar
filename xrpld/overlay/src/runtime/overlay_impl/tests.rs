@@ -3099,3 +3099,13 @@ fn a_squelch_with_an_out_of_range_duration_is_charged_but_one_past_the_cap_is_no
     assert_eq!(charges[1].0, *resource::FEE_INVALID_DATA);
     assert_eq!(charges[1].1, "squelch bad pubkey");
 }
+
+#[test]
+fn a_cluster_load_source_cost_is_clamped_to_the_int_range() {
+    assert_eq!(super::load_source_balance(5), 5);
+    assert_eq!(
+        super::load_source_balance(i32::MAX as u32),
+        i64::from(i32::MAX)
+    );
+    assert_eq!(super::load_source_balance(u32::MAX), i64::from(i32::MAX));
+}
