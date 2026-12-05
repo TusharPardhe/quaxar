@@ -26,6 +26,7 @@ pub use logic::{
     ResourceClock, ResourceCollector, ResourceJournal, ResourceMeter, SECONDS_UNTIL_EXPIRATION,
 };
 pub use manager::{ResourceManager, make_manager};
+pub use types::DecayingSample;
 pub use types::GOSSIP_EXPIRATION_SECONDS;
 pub use types::{
     DROP_THRESHOLD as dropThreshold, FEE_DROP as feeDrop, FEE_EXCEPTION_RPC as feeExceptionRPC,

@@ -13,10 +13,10 @@ use ledger::uses_aggressive_by_hash_timeout;
 use ledger::{
     FetchPackCache, FetchPackContainer, FetchPackStore, InboundLedgerDataType,
     InboundLedgerJournal, InboundLedgerLocal, InboundLedgerObjectType, InboundLedgerPacket,
-    InboundLedgerPacketError, InboundLedgerPeerScore, InboundLedgerReason,
-    InboundLedgerRequestTrigger, InboundLedgerStore, InboundLedgerTimerResult, Ledger, TreeAdvance,
-    TreeKind, TreePlan, TreePlanId, make_get_ledger_with_node_ids,
-    make_inbound_needed_by_hash_request, select_inbound_ledger_reply_peers,
+    InboundLedgerPeerScore, InboundLedgerReason, InboundLedgerRequestTrigger, InboundLedgerStore,
+    InboundLedgerTimerResult, Ledger, TreeAdvance, TreeKind, TreePlan, TreePlanId,
+    make_get_ledger_with_node_ids, make_inbound_needed_by_hash_request,
+    select_inbound_ledger_reply_peers,
 };
 use nodestore::database::{PersistenceIdentity, PersistenceOutcome, PersistenceWork};
 use overlay::{Peer, PeerSet as _};
@@ -3515,15 +3515,13 @@ fn process_one_data_job(state: &Arc<AcquisitionState>) {
             .stats
             .malformed_packets
             .fetch_add(1, Ordering::Relaxed);
-        charge_malformed_packet(state, peer_id, packet_type, error);
+        // rippled 3.5.0 e6137b4f8d: ledger data is not charged, since an
+        // older relay forwards its requester's data unchecked.
+        tracing::debug!(target: "inbound_ledger", peer_id, ?packet_type, ?error,
+            "malformed ledger data");
     }
     if invalid {
-        charge_invalid_data_packet(
-            state,
-            peer_id,
-            packet_type,
-            InboundLedgerPacketError::InvalidData,
-        );
+        tracing::debug!(target: "inbound_ledger", peer_id, ?packet_type, "invalid ledger data");
     }
 
     if terminal {
@@ -3650,6 +3648,28 @@ fn process_persistence_event(state: &Arc<AcquisitionState>) {
     }
 }
 
+/// What a header record read from the local store is (rippled 3.5.0
+/// 58cf8c5f55 `InboundLedger::tryDB`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalHeaderRecord {
+    /// Not the preimage of the hash: local damage, treated as a miss.
+    Corrupted,
+    /// The preimage of the hash, but not a ledger header: the hash names no
+    /// ledger, so the acquisition fails.
+    NotALedger,
+    Header,
+}
+
+fn local_header_record(target: Uint256, data: &[u8], is_ledger: bool) -> LocalHeaderRecord {
+    if protocol::sha512_half(data) != target {
+        LocalHeaderRecord::Corrupted
+    } else if !is_ledger {
+        LocalHeaderRecord::NotALedger
+    } else {
+        LocalHeaderRecord::Header
+    }
+}
+
 fn process_local_probe(state: &Arc<AcquisitionState>, probe: LocalProbe, ready: ReadReady) {
     let ReadOutcome::Found(object) = ready.outcome else {
         // A miss/cancel/fault is an explicit completed local probe. It permits
@@ -3659,6 +3679,32 @@ fn process_local_probe(state: &Arc<AcquisitionState>, probe: LocalProbe, ready: 
     };
     let mut verified = false;
     let mut invalid_local_root = false;
+    if probe.kind == LocalProbeKind::Header {
+        // rippled 3.5.0 58cf8c5f55: the store does not verify what it returns.
+        // A record that is not the preimage of the hash is local damage and
+        // says nothing about the ledger, so it is a miss; the preimage of the
+        // hash that is not a ledger header means the hash names no ledger.
+        let target = ready.ticket.key().hash;
+        match local_header_record(
+            target,
+            object.data(),
+            object.get_type() == nodestore::NodeObjectType::Ledger,
+        ) {
+            LocalHeaderRecord::Corrupted => {
+                tracing::error!(target: "inbound_ledger", hash = %target,
+                    "Local record for ledger is corrupted");
+                trigger(state, probe.reason, probe.peer);
+                return;
+            }
+            LocalHeaderRecord::NotALedger => {
+                tracing::warn!(target: "inbound_ledger", hash = %target,
+                    "Object under hash is not a ledger header");
+                state.mark_failed();
+                return;
+            }
+            LocalHeaderRecord::Header => {}
+        }
+    }
     let writes = match probe.kind {
         LocalProbeKind::Header => {
             let Some(mut mutable) = state.lock_mutable("brokered local header") else {
@@ -4220,50 +4266,6 @@ fn process_tree_plan_turn(state: &Arc<AcquisitionState>, budget: &TurnBudget) {
     }
 }
 
-fn charge_malformed_packet(
-    state: &AcquisitionState,
-    peer_id: u64,
-    packet_type: ledger::InboundLedgerDataType,
-    error: InboundLedgerPacketError,
-) {
-    let Some(peer) = state.peer_set.find_peer(peer_id as u32) else {
-        return;
-    };
-    let context = match (packet_type, error) {
-        (ledger::InboundLedgerDataType::Base, InboundLedgerPacketError::EmptyNodes) => {
-            "ledger_data empty header"
-        }
-        (_, InboundLedgerPacketError::EmptyNodes) => "ledger_data no nodes",
-        (_, InboundLedgerPacketError::EmptyNodeData) => "ledger_data empty node",
-        (_, InboundLedgerPacketError::InvalidHeader) => "ledger_data invalid header",
-        (_, InboundLedgerPacketError::MissingNodeId) => "ledger_data missing node id",
-        (_, InboundLedgerPacketError::InvalidNodeId) => "ledger_data invalid node id",
-        (_, InboundLedgerPacketError::InvalidNodeData) => "ledger_data malformed node data",
-        (_, InboundLedgerPacketError::InvalidData) => "ledger_data invalid data",
-    };
-    peer.charge(
-        (*resource::FEE_MALFORMED_REQUEST).clone(),
-        context.to_owned(),
-    );
-}
-
-fn charge_invalid_data_packet(
-    state: &AcquisitionState,
-    peer_id: u64,
-    packet_type: ledger::InboundLedgerDataType,
-    error: InboundLedgerPacketError,
-) {
-    let Some(peer) = state.peer_set.find_peer(peer_id as u32) else {
-        return;
-    };
-    let context = match (packet_type, error) {
-        (ledger::InboundLedgerDataType::Base, _) => "ledger_data invalid root",
-        (_, InboundLedgerPacketError::InvalidData) => "ledger_data invalid node",
-        (_, _) => "ledger_data invalid data",
-    };
-    peer.charge((*resource::FEE_INVALID_DATA).clone(), context.to_owned());
-}
-
 fn process_timeout_job(state: &Arc<AcquisitionState>) {
     if state.is_done() {
         return;
@@ -4631,27 +4633,29 @@ fn finalize_durable_acquisition(state: &Arc<AcquisitionState>) {
         "LEDGER ACQUIRED"
     );
 }
-/// Stash state nodes from an unroutable response in the fetch pack, matching
-/// `InboundLedgersImp::gotStaleData`.
-pub fn stash_stale_packet<FP>(packet: &InboundLedgerPacket, stale_data_store: &mut FP) -> bool
-where
-    FP: FetchPackStore,
-{
-    for node in &packet.nodes {
-        if node.node_id.is_none() {
-            return false;
-        }
-        let Ok(Some(decoded)) =
-            shamap::nodes::tree_node::SHAMapTreeNode::make_from_wire(&node.node_data)
-        else {
-            return false;
-        };
-        let Ok(prefixed) = decoded.serialize_with_prefix() else {
-            return false;
-        };
-        stale_data_store.add_fetch_pack(*decoded.get_hash().as_uint256(), prefixed);
+#[cfg(test)]
+mod local_header_record_tests {
+    use super::{LocalHeaderRecord, local_header_record};
+
+    #[test]
+    fn a_local_header_record_is_checked_against_its_hash_and_type() {
+        let data = vec![0x4c, 0x57, 0x52, 0x00, 1, 2, 3];
+        let hash = protocol::sha512_half(&data);
+        assert_eq!(
+            local_header_record(hash, &data, true),
+            LocalHeaderRecord::Header
+        );
+        assert_eq!(
+            local_header_record(hash, &data, false),
+            LocalHeaderRecord::NotALedger
+        );
+        let mut damaged = data.clone();
+        damaged[4] ^= 1;
+        assert_eq!(
+            local_header_record(hash, &damaged, true),
+            LocalHeaderRecord::Corrupted
+        );
     }
-    true
 }
 
 #[cfg(test)]

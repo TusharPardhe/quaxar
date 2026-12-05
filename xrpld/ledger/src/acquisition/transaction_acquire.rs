@@ -3,7 +3,7 @@
 
 use basics::base_uint::Uint256;
 use basics::sha_map_hash::SHAMapHash;
-use overlay::{Peer, PeerSet, ProtocolMessage, ProtocolPayload, TmGetLedger};
+use overlay::{Candidates, Peer, PeerSet, ProtocolMessage, ProtocolPayload, TmGetLedger};
 use shamap::family::NullFullBelowCache;
 use shamap::fetch::SHAMapSyncFilter;
 use shamap::node_id::{SHAMapNodeId, deserialize_shamap_node_id};
@@ -31,6 +31,15 @@ pub struct TransactionAcquire {
     stopping: bool,
     progress: bool,
     timeouts: i32,
+    /// How many peers `init` asked for, so a timer tick with none in the set
+    /// asks as many again (rippled 552bf4e0c0).
+    start_peers: usize,
+    /// Data none was asked for made progress, so the next tick asks every
+    /// peer (rippled e6137b4f8d).
+    ask_on_timer: bool,
+    /// A requested reply added nothing, so a tick without progress asks every
+    /// peer (rippled e6137b4f8d).
+    ask_after_duplicate: bool,
 }
 
 impl TransactionAcquire {
@@ -56,6 +65,9 @@ impl TransactionAcquire {
             stopping: false,
             progress: false,
             timeouts: 0,
+            start_peers: 1,
+            ask_on_timer: false,
+            ask_after_duplicate: false,
         }
     }
 
@@ -95,15 +107,24 @@ impl TransactionAcquire {
         if self.is_done() {
             return;
         }
-        self.add_peers(start_peers);
+        self.start_peers = start_peers;
+        self.add_peers(start_peers, Candidates::WithItem);
     }
 
+    /// Asked for again by consensus. A running acquisition keeps the wait it
+    /// has; a failed one is revived (rippled e6137b4f8d).
     pub fn still_need(&mut self) {
         if self.stopping {
             return;
         }
         self.timeouts = self.timeouts.min(TX_ACQUIRE_NORM_TIMEOUTS);
         self.failed = false;
+    }
+
+    /// Whether `take_nodes` would use nodes for this set now, so data for a
+    /// complete or failed set is not parsed (rippled 485a5d689f).
+    pub fn wants_nodes(&self) -> bool {
+        !self.is_done()
     }
 
     pub fn stop(&mut self) {
@@ -128,6 +149,7 @@ impl TransactionAcquire {
         &mut self,
         data: &[(SHAMapNodeId, Vec<u8>)],
         peer: Option<Arc<dyn Peer>>,
+        requested: bool,
     ) -> SHAMapAddNode {
         if self.is_done() {
             return SHAMapAddNode::default();
@@ -141,31 +163,50 @@ impl TransactionAcquire {
         let full_below = NullFullBelowCache::new(1);
         let mut fetch = |_| None;
 
+        let mut san = SHAMapAddNode::default();
         for (node_id, raw_node) in data {
             if node_id.is_root() {
                 if self.have_root {
+                    san.inc_duplicate();
                     continue;
                 }
-                if self
-                    .map
-                    .add_root_node(SHAMapHash::new(self.hash), raw_node, &mut no_filter)
-                    .is_good()
-                {
-                    self.have_root = true;
+                let result =
+                    self.map
+                        .add_root_node(SHAMapHash::new(self.hash), raw_node, &mut no_filter);
+                if !result.is_good() {
+                    return SHAMapAddNode::invalid();
                 }
+                self.have_root = true;
+                san += result;
             } else {
-                let accepted = Self::with_built_filter(self.filter_factory.clone(), |filter| {
+                let result = Self::with_built_filter(self.filter_factory.clone(), |filter| {
                     self.map
                         .add_known_node(*node_id, raw_node, filter, &full_below, &mut fetch)
                 });
-                if !accepted.is_good() {
+                if !result.is_good() {
                     return SHAMapAddNode::invalid();
                 }
+                san += result;
             }
         }
 
-        self.trigger(peer);
+        // Nodes already held are not progress. Another peer may have sent them
+        // first, so a requested reply has the next tick without progress ask
+        // every peer once. Whether the set is now complete is still checked,
+        // without asking anyone (rippled 552bf4e0c0, e6137b4f8d).
+        if !san.is_useful() {
+            if requested {
+                self.ask_after_duplicate = true;
+            }
+            self.trigger(peer, false);
+            return SHAMapAddNode::duplicate();
+        }
+
         self.progress = true;
+        // Only a peer whose data answers a request is asked for the rest;
+        // otherwise the next tick asks every peer.
+        self.ask_on_timer = !requested;
+        self.trigger(peer, requested);
         SHAMapAddNode::useful()
     }
 
@@ -173,8 +214,11 @@ impl TransactionAcquire {
         &mut self,
         packet: &overlay::TmLedgerData,
         peer: Option<Arc<dyn Peer>>,
+        requested: bool,
     ) -> TransactionAcquireDataResult {
-        if self.is_done() {
+        // A complete or failed set uses none of the nodes, so they are not
+        // parsed (rippled 485a5d689f).
+        if !self.wants_nodes() {
             return TransactionAcquireDataResult::Applied(SHAMapAddNode::default());
         }
 
@@ -190,28 +234,49 @@ impl TransactionAcquire {
             data.push((parsed, node.nodedata.clone()));
         }
 
-        TransactionAcquireDataResult::Applied(self.take_nodes(&data, peer))
+        TransactionAcquireDataResult::Applied(self.take_nodes(&data, peer, requested))
     }
 
-    fn on_timer(&mut self, _progress: bool) {
+    fn on_timer(&mut self, progress: bool) {
         if self.timeouts > TX_ACQUIRE_MAX_TIMEOUTS {
             self.failed = true;
             return;
         }
 
-        if self.timeouts >= TX_ACQUIRE_NORM_TIMEOUTS {
-            self.trigger(None);
+        let ask_again = std::mem::take(&mut self.ask_on_timer);
+        // A reply that added nothing asks every peer only once a tick passes
+        // without progress, so the peer being asked is not hedged against
+        // while it delivers.
+        let after_duplicate = !progress && std::mem::take(&mut self.ask_after_duplicate);
+        if ask_again || after_duplicate || self.timeouts >= TX_ACQUIRE_NORM_TIMEOUTS {
+            self.trigger(None, true);
         }
 
-        self.add_peers(1);
+        // A tick without progress also asks peers that did not announce the
+        // set: a hub that relays a proposal it does not trust never announces
+        // the set, and an announcer may never send it (rippled ee216bc48a).
+        let limit = if self.peer_set.peer_count() == 0 {
+            self.start_peers
+        } else {
+            1
+        };
+        let candidates = if progress {
+            Candidates::WithItem
+        } else {
+            Candidates::Any
+        };
+        self.add_peers(limit, candidates);
     }
 
-    fn trigger(&mut self, peer: Option<Arc<dyn Peer>>) {
+    fn trigger(&mut self, peer: Option<Arc<dyn Peer>>, ask: bool) {
         if self.is_done() {
             return;
         }
 
         if !self.have_root {
+            if !ask {
+                return;
+            }
             let request = ProtocolMessage::new(ProtocolPayload::GetLedger(TmGetLedger {
                 itype: LI_TS_CANDIDATE,
                 ltype: None,
@@ -222,14 +287,9 @@ impl TransactionAcquire {
                 query_type: (self.timeouts != 0).then_some(QT_INDIRECT),
                 query_depth: Some(QUERY_DEPTH),
             }));
-            // Broadcast the root request to ALL peers (pass None to
-            // send_request which triggers the broadcast path). This ensures
-            // the request reaches the one peer that actually has the set,
-            // even if TMHaveTransactionSet hasn't been processed yet due to
-            // message ordering. For a 5-node cluster this is just 4 extra
-            // messages per acquisition — negligible overhead, and critical
-            // for dispute resolution to complete within the round time.
-            self.send_request(&request, None);
+            // As rippled's `sendRequest`: the peer just added, or every peer
+            // in the set when there is none.
+            self.send_request(&request, peer);
             return;
         }
 
@@ -241,9 +301,11 @@ impl TransactionAcquire {
         let full_below = NullFullBelowCache::new(1);
         let mut fetch = |_| None;
         let mut next_first_child = || 0;
+        // Without asking, only whether any node is missing matters.
+        let max = if ask { 256 } else { 1 };
         let missing = Self::with_built_filter(self.filter_factory.clone(), |filter| {
             self.map
-                .get_missing_nodes(256, filter, &full_below, &mut fetch, &mut next_first_child)
+                .get_missing_nodes(max, filter, &full_below, &mut fetch, &mut next_first_child)
         });
 
         if missing.is_empty() {
@@ -252,6 +314,10 @@ impl TransactionAcquire {
             } else {
                 self.failed = true;
             }
+            return;
+        }
+
+        if !ask {
             return;
         }
 
@@ -271,19 +337,21 @@ impl TransactionAcquire {
         self.send_request(&request, peer);
     }
 
-    fn add_peers(&mut self, limit: usize) {
+    fn add_peers(&mut self, limit: usize, candidates: Candidates) {
         if self.is_done() {
             return;
         }
 
         let mut peers = Vec::new();
-        self.peer_set
-            .add_peers(limit, &mut |peer| peer.has_tx_set(self.hash), &mut |peer| {
-                peers.push(Arc::clone(peer))
-            });
+        self.peer_set.add_peers_from(
+            limit,
+            candidates,
+            &mut |peer| peer.has_tx_set(self.hash),
+            &mut |peer| peers.push(Arc::clone(peer)),
+        );
 
         for peer in peers {
-            self.trigger(Some(peer));
+            self.trigger(Some(peer), true);
         }
     }
 

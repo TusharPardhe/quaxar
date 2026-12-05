@@ -2107,10 +2107,18 @@ impl Ledger {
             return false;
         }
 
+        // rippled 3.5.0 0baab3b60c: the maps are already immutable and the
+        // header may have been rehashed, so a setup failure cannot be undone;
+        // every caller that checks the result discards the ledger. A ledger
+        // acquired from peers can carry an entry setup cannot read, so this
+        // is an error, not a panic. A missing node is not a failure, as in
+        // rippled's `setup()`.
         if let Err(error) = self.setup_from_state_map()
             && !matches!(error, LedgerSetupError::Traversal(_))
         {
-            panic!("xrpl::Ledger::setImmutable : setup failed: {error:?}");
+            tracing::error!(target: "ledger", seq = self.header.seq, ?error,
+                "Ledger setup failed");
+            return false;
         }
         true
     }

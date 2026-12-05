@@ -520,7 +520,9 @@ fn relay_history_entry<'a>(
         *last_expiry = Some(now);
     }
     match history.entry(key) {
-        std::collections::hash_map::Entry::Vacant(vacant) => (vacant.insert(RelayHistoryEntry::default()), true),
+        std::collections::hash_map::Entry::Vacant(vacant) => {
+            (vacant.insert(RelayHistoryEntry::default()), true)
+        }
         std::collections::hash_map::Entry::Occupied(occupied) => {
             let entry = occupied.into_mut();
             if entry.is_live(now) {
@@ -1235,6 +1237,15 @@ impl MessageRouter for OverlayInboundRouter<'_> {
             {
                 return self.reject_malformed("get_ledger invalid node ids");
             }
+        } else if !message.node_i_ds.is_empty() && message.request_cookie.is_none() {
+            // rippled 3.5.0 b8dedb8aae: a request for a ledger's header names
+            // no nodes. A relayed one is not charged, as an older relay
+            // forwards its requester's node IDs unchanged; they are never read.
+            self.peer.charge(
+                (*resource::FEE_INVALID_DATA).clone(),
+                "get_ledger Ledger base request lists node IDs".to_owned(),
+            );
+            return crate::router::RouteAction::Continue;
         }
         // rippled accepts only qtINDIRECT when querytype is present.
         if message.query_type.is_some_and(|query_type| query_type != 0) {
@@ -1544,7 +1555,7 @@ impl MessageRouter for OverlayInboundRouter<'_> {
             .iter()
             .map(|hash| Uint256::from_slice(hash))
             .collect::<Option<Vec<_>>>();
-        let Some(hashes) = hashes else {
+        let Some(mut hashes) = hashes else {
             tracing::trace!(
                 target: "overlay",
                 peer_id = %self.peer.id(),
@@ -1552,6 +1563,10 @@ impl MessageRouter for OverlayInboundRouter<'_> {
             );
             return self.reject_malformed("have_transactions malformed hash");
         };
+        // rippled 3.5.0 76e2ddd917: a hash announced more than once is
+        // requested once.
+        let mut seen = std::collections::HashSet::with_capacity(hashes.len());
+        hashes.retain(|hash| seen.insert(*hash));
 
         tracing::trace!(
             target: "overlay",
@@ -1563,8 +1578,10 @@ impl MessageRouter for OverlayInboundRouter<'_> {
             self.peer,
             QueuedHaveTransactions {
                 peer_id: self.peer.id(),
+                message: crate::message::TmHaveTransactions {
+                    hashes: hashes.iter().map(|hash| hash.data().to_vec()).collect(),
+                },
                 hashes,
-                message: message.clone(),
             },
         );
         crate::router::RouteAction::Continue
@@ -3324,12 +3341,17 @@ impl OverlayImpl {
     pub fn suppress_validation(&self, uid: Uint256) {
         let now = Instant::now();
         let mut history = self.relay_history.lock().expect("relay history lock");
-        let mut last_expiry = self.relay_history_last_expiry.lock().expect("relay expiry lock");
+        let mut last_expiry = self
+            .relay_history_last_expiry
+            .lock()
+            .expect("relay expiry lock");
         let key = RelayKey {
             kind: RelayKind::Validation,
             uid,
         };
-        relay_history_entry(&mut history, &mut last_expiry, key, now).0.last_touched = Some(now);
+        relay_history_entry(&mut history, &mut last_expiry, key, now)
+            .0
+            .last_touched = Some(now);
     }
 
     pub fn relay_proposal(
@@ -3492,7 +3514,10 @@ impl OverlayImpl {
     fn register_relay_source(&self, kind: RelayKind, uid: Uint256, peer_id: PeerId) -> bool {
         let now = Instant::now();
         let mut history = self.relay_history.lock().expect("relay history lock");
-        let mut last_expiry = self.relay_history_last_expiry.lock().expect("relay expiry lock");
+        let mut last_expiry = self
+            .relay_history_last_expiry
+            .lock()
+            .expect("relay expiry lock");
         let (state, inserted) =
             relay_history_entry(&mut history, &mut last_expiry, RelayKey { kind, uid }, now);
         state.last_touched = Some(now);
@@ -3540,7 +3565,10 @@ impl OverlayImpl {
         let mut relayed = BTreeSet::new();
         let now = Instant::now();
         let mut history = self.relay_history.lock().expect("relay history lock");
-        let mut last_expiry = self.relay_history_last_expiry.lock().expect("relay expiry lock");
+        let mut last_expiry = self
+            .relay_history_last_expiry
+            .lock()
+            .expect("relay expiry lock");
         // `HashRouter::emplace` expires aged entries before admitting a new
         // key. This is time-based retention, not arbitrary eviction; an aged
         // entry is treated as absent and the full walk is amortized.

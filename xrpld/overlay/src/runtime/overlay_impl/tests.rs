@@ -840,6 +840,71 @@ fn rippled_hardening_rejects_oversized_get_ledger_node_list_before_routing() {
     assert_eq!(charges[0].1, "get_ledger too many node ids");
 }
 
+// rippled 3.5.0 b8dedb8aae: a ledger base request names no nodes. One that
+// does is charged as invalid data and not routed, unless it was relayed.
+#[test]
+fn ledger_base_request_listing_node_ids_is_refused_unless_relayed() {
+    let overlay = OverlayImpl::new(test_setup(), Arc::new(TestHandoff)).expect("overlay");
+    let peer = peer(101, 101);
+    let mut router = OverlayInboundRouter {
+        overlay: &overlay,
+        peer: &peer,
+        ledger_data_deferred: false,
+    };
+    let root_id = vec![0u8; 33];
+    let direct = TmGetLedger {
+        itype: 0,
+        ltype: Some(2),
+        node_i_ds: vec![root_id.clone()],
+        ..Default::default()
+    };
+    let _ = router.on_get_ledger(&direct);
+    assert!(overlay.queued_inbound_snapshot().get_ledgers.is_empty());
+    let charges = peer.charges();
+    assert_eq!(charges.len(), 1);
+    assert_eq!(charges[0].0, *resource::FEE_INVALID_DATA);
+    assert_eq!(
+        charges[0].1,
+        "get_ledger Ledger base request lists node IDs"
+    );
+
+    let relayed = TmGetLedger {
+        request_cookie: Some(7),
+        ..direct
+    };
+    let _ = router.on_get_ledger(&relayed);
+    assert_eq!(overlay.queued_inbound_snapshot().get_ledgers.len(), 1);
+    assert_eq!(peer.charges().len(), 1);
+}
+
+// rippled 3.5.0 76e2ddd917: a transaction hash announced more than once is
+// requested once.
+#[test]
+fn have_transactions_repeats_are_requested_once() {
+    let overlay = OverlayImpl::new(test_setup(), Arc::new(TestHandoff)).expect("overlay");
+    let peer = peer(102, 102);
+    peer.set_tx_reduce_relay_enabled(true);
+    let mut router = OverlayInboundRouter {
+        overlay: &overlay,
+        peer: &peer,
+        ledger_data_deferred: false,
+    };
+    let first = Uint256::from_u64(1);
+    let second = Uint256::from_u64(2);
+    let message = crate::message::TmHaveTransactions {
+        hashes: vec![
+            first.data().to_vec(),
+            second.data().to_vec(),
+            first.data().to_vec(),
+        ],
+    };
+    let _ = router.on_have_transactions(&message);
+    let snapshot = overlay.queued_inbound_snapshot();
+    assert_eq!(snapshot.have_transactions[0].hashes, vec![first, second]);
+    assert_eq!(snapshot.have_transactions[0].message.hashes.len(), 2);
+    assert!(peer.charges().is_empty());
+}
+
 #[test]
 fn rippled_hardening_rejects_oversized_transactions_and_charges_invalid_entries() {
     let overlay = OverlayImpl::new(test_setup(), Arc::new(TestHandoff)).expect("overlay");

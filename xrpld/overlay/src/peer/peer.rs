@@ -88,4 +88,10 @@ pub trait Peer: Send + Sync {
         _ttl: Duration,
     ) {
     }
+    /// What this peer was asked for and what requests relayed through it
+    /// cost (rippled 3.5.0 `PeerRequests`). A peer without this state, such as
+    /// a test double, accepts no reply as requested.
+    fn requests(&self) -> Option<&crate::peer::peer_requests::PeerRequestState> {
+        None
+    }
 }

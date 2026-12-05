@@ -87,7 +87,7 @@ fn inbound_transactions_acquires_and_caches_transaction_sets() {
     assert_eq!(queued.len(), 1);
 
     let packet = tx_data_packet(hash, root_bytes);
-    let status = inbound.got_data(hash, Some(peer_dyn), &packet);
+    let status = inbound.got_data(hash, Some(peer_dyn), &packet, true);
     assert_eq!(
         status,
         InboundTransactionsDataStatus::Applied(SHAMapAddNode::useful())
@@ -108,6 +108,23 @@ fn inbound_transactions_acquires_and_caches_transaction_sets() {
     assert!(inbound.give_set(hash, Arc::clone(&set), true));
     assert!(inbound.acquire(hash).is_none());
     assert!(inbound.get_set(hash, false).is_some());
+}
+
+// rippled 485a5d689f: a failed acquisition stays registered, so consensus
+// asking for the set again revives it rather than leaving it unacquirable.
+#[test]
+fn inbound_transactions_keep_a_failed_acquisition_for_revival() {
+    let hash = Uint256::from_array([0x5A; 32]);
+    let mut inbound = InboundTransactions::new(Arc::new(SimplePeerSetBuilder::new(Vec::new())));
+    assert!(inbound.get_set(hash, true).is_none());
+    for _ in 0..=ledger::TX_ACQUIRE_MAX_TIMEOUTS + 1 {
+        inbound.tick_pending_acquires();
+    }
+    assert!(inbound.acquire(hash).expect("kept").is_failed());
+    assert!(inbound.is_acquiring(hash));
+
+    assert!(inbound.get_set(hash, true).is_none());
+    assert!(!inbound.acquire(hash).expect("kept").is_failed());
 }
 
 #[test]
