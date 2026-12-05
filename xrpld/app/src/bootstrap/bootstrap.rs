@@ -3531,13 +3531,16 @@ fn apply_validator_list_collection_from_peer(
 }
 
 /// Whether a validator-list message carries a collection or blob manifest
-/// over `kMaxManifestBytes` (rippled 3.5.0 a41c0679f2 compares the base64
-/// form against `kMaxManifestBase64`, the same bound).
+/// over `kMaxManifestBase64` (rippled 3.5.0 a41c0679f2). rippled puts the
+/// site's base64 text on the wire; this bound is never exceeded by an honest
+/// peer under that encoding or under quaxar's decoded-bytes reading, so the
+/// charge cannot hit one. A manifest between the raw and base64 bounds is
+/// still refused, uncharged, by `validator_list_collection_blobs`.
 fn validator_list_manifest_oversized<'a>(
     manifest: &[u8],
     mut blob_manifests: impl Iterator<Item = &'a [u8]>,
 ) -> bool {
-    let max = crate::validator::validator_list::MAX_MANIFEST_BYTES;
+    let max = crate::validator::validator_list::MAX_MANIFEST_BASE64_BYTES;
     manifest.len() > max || blob_manifests.any(|blob_manifest| blob_manifest.len() > max)
 }
 
@@ -8096,6 +8099,27 @@ mod tests {
             ..collection
         };
         assert!(validator_list_collection_blobs(&oversized).is_none());
+    }
+
+    // rippled 3.5.0 a41c0679f2: a collection or blob manifest over
+    // kMaxManifestBase64 is charged kFeeMalformedData before hashing.
+    #[test]
+    fn oversized_validator_list_manifests_are_detected_before_hashing() {
+        let max = crate::validator::validator_list::MAX_MANIFEST_BASE64_BYTES;
+        assert_eq!(max, 480);
+        let ok = vec![0u8; max];
+        let big = vec![0u8; max + 1];
+        use super::validator_list_manifest_oversized;
+        assert!(!validator_list_manifest_oversized(&ok, std::iter::empty()));
+        assert!(validator_list_manifest_oversized(&big, std::iter::empty()));
+        assert!(!validator_list_manifest_oversized(
+            &ok,
+            [ok.as_slice()].into_iter()
+        ));
+        assert!(validator_list_manifest_oversized(
+            &ok,
+            [ok.as_slice(), big.as_slice()].into_iter()
+        ));
     }
 
     #[test]
