@@ -376,3 +376,27 @@ fn amount_forms_follow_amount_from_json() {
         Some(&json!({ "currency": "USD", "issuer": GENESIS, "value": "1.5" }))
     );
 }
+
+/// rippled 3.5.0 (8241d09073) `getFailHard`: `submit_multisigned`, `sign`
+/// and `sign_for` reject a `fail_hard` that is not a boolean, as `submit`
+/// does. Before, `"false"` was coerced.
+#[test]
+fn fail_hard_must_be_a_boolean() {
+    let app = standalone_app();
+    let bad = RpcStatus::expected_field_error("fail_hard", "boolean");
+    let params = request(payment(&[]), &[("fail_hard", json!("false"))]);
+
+    let ctx = context(&app, &params, &SignSource, RpcRole::Admin);
+    assert_eq!(do_sign(&ctx), Err(bad.clone()));
+    let ctx = context(&app, &params, &rpc::SignForSource, RpcRole::Admin);
+    assert_eq!(rpc::do_sign_for(&ctx), Err(bad.clone()));
+    let ctx = context(&app, &params, &rpc::SubmitMultiSignedSource, RpcRole::Admin);
+    assert_eq!(rpc::do_submit_multisigned(&ctx), Err(bad.clone()));
+    let ctx = context(&app, &params, &SubmitSource, RpcRole::Admin);
+    assert_eq!(do_submit(&ctx), Err(bad.clone()));
+
+    // A boolean is accepted.
+    let params = request(payment(&[]), &[("fail_hard", json!(false))]);
+    let ctx = context(&app, &params, &SignSource, RpcRole::Admin);
+    assert!(do_sign(&ctx).is_ok());
+}

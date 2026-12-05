@@ -1399,7 +1399,12 @@ pub fn run_networkops_local_keep<Tx>(
     mut push_local: impl FnMut(&Tx),
     mut set_kept: impl FnMut(&Tx),
 ) -> bool {
-    if entry.local && !networkops_enforce_fail_hard(entry.fail_hard, result) {
+    // rippled 3.5.0 (8241d09073): a tem (malformed) result is never kept in
+    // LocalTxs.
+    if entry.local
+        && !networkops_enforce_fail_hard(entry.fail_hard, result)
+        && !protocol::is_tem_malformed(result)
+    {
         push_local(&entry.transaction);
         set_kept(&entry.transaction);
         true

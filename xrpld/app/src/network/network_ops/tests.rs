@@ -638,6 +638,27 @@ fn local_keep_respects_enforce_fail_hard_gate() {
     assert!(calls.borrow().is_empty());
 }
 
+/// rippled 3.5.0 (8241d09073): a malformed (tem) local transaction is not
+/// kept in LocalTxs, so it is not retried into later open ledgers.
+#[test]
+fn local_keep_skips_tem_results() {
+    let calls = RefCell::new(Vec::new());
+    let entry = NetworkOpsApplyBatchEntry::new(14u8, false, true, false);
+    assert!(!run_networkops_local_keep(
+        &entry,
+        Ter::TEM_MALFORMED,
+        |tx| calls.borrow_mut().push(format!("push:{tx}")),
+        |tx| calls.borrow_mut().push(format!("kept:{tx}")),
+    ));
+    assert!(calls.borrow().is_empty());
+    assert!(run_networkops_local_keep(
+        &entry,
+        Ter::TEF_FAILURE,
+        |tx| calls.borrow_mut().push(format!("push:{tx}")),
+        |_| {},
+    ));
+}
+
 #[test]
 fn local_keep_pushes_and_keeps_non_fail_hard_local() {
     let calls = RefCell::new(Vec::new());

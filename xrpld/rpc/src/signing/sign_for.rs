@@ -14,5 +14,8 @@ pub fn do_sign_for<Runtime: RpcRuntime>(
     // rippled `doSignFor`: `context.loadType = kFeeHeavyBurdenRpc` after the
     // `canSign` check.
     crate::state::request_load::set_load_type(crate::state::context::RpcLoadType::HeavyBurden);
+    // rippled 3.5.0 (8241d09073): `getFailHard` rejects a non-boolean
+    // `fail_hard`.
+    crate::handlers::submit::get_fail_hard(ctx.params)?;
     transaction_sign_for(ctx)
 }
