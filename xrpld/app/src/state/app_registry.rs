@@ -934,6 +934,11 @@ impl SharedAppTxQ {
         self.lock().reconfigure_setup(setup);
     }
 
+    /// `[transaction_queue] maximum_txn_per_account`.
+    pub fn maximum_txn_per_account(&self) -> u32 {
+        self.lock().setup().maximum_txn_per_account
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, AppTxQ> {
         self.0.lock().expect("app txq mutex must not be poisoned")
     }

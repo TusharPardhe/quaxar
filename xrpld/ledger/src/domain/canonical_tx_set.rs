@@ -70,6 +70,52 @@ impl CanonicalTXSet {
         self.map.clear();
     }
 
+    /// rippled 3.5.0 `CanonicalTXSet::accountTxCount` (a2e85db565): how many
+    /// transactions the set holds from `account`.
+    pub fn account_tx_count(&self, account: AccountID) -> usize {
+        self.account_range(account).count()
+    }
+
+    /// rippled 3.5.0 `CanonicalTXSet::eraseAccountTxsIf` (a2e85db565): erases
+    /// the transactions from `account` for which `pred` returns true, and
+    /// returns how many were erased.
+    pub fn erase_account_txs_if(
+        &mut self,
+        account: AccountID,
+        mut pred: impl FnMut(&STTx) -> bool,
+    ) -> usize {
+        let doomed = self
+            .account_range(account)
+            .filter(|(_, tx)| pred(tx))
+            .map(|(key, _)| *key)
+            .collect::<Vec<_>>();
+        for key in &doomed {
+            self.map.remove(key);
+        }
+        doomed.len()
+    }
+
+    /// Every entry of the account whose salted key is `account_key(account)`:
+    /// sequences sort before tickets, so the range runs from sequence 0 to the
+    /// largest ticket.
+    fn account_range(
+        &self,
+        account: AccountID,
+    ) -> std::collections::btree_map::Range<'_, CanonicalTxSetKey, Arc<STTx>> {
+        let effective_account = self.account_key(account);
+        let first = CanonicalTxSetKey {
+            account: effective_account,
+            seq_proxy: SeqProxy::sequence(0),
+            tx_id: Uint256::zero(),
+        };
+        let last = CanonicalTxSetKey {
+            account: effective_account,
+            seq_proxy: SeqProxy::ticket(u32::MAX),
+            tx_id: !Uint256::zero(),
+        };
+        self.map.range(first..=last)
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &Arc<STTx>> {
         self.map.values()
     }

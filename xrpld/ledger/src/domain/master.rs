@@ -23,7 +23,7 @@ use protocol::STTx;
 use shamap::family::{FullBelowCache, MissingNodeReporter, SHAMapFamily, SHAMapNodeFetcher};
 use shamap::traversal::TraversalError;
 use std::hash::BuildHasher;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use time::Duration;
 
@@ -131,6 +131,10 @@ struct PathState {
     new_request: bool,
 }
 
+/// rippled TxQ `Setup::maximumTxnPerAccount` default, which 3.5.0 also uses
+/// to cap the network transactions held for one account (a2e85db565).
+pub const DEFAULT_HELD_TRANSACTIONS_PER_ACCOUNT: usize = 10;
+
 #[derive(Debug)]
 pub struct LedgerMaster<C = MonotonicClock, S = HardenedHashBuilder> {
     config: LedgerMasterConfig,
@@ -141,6 +145,8 @@ pub struct LedgerMaster<C = MonotonicClock, S = HardenedHashBuilder> {
     fetch_packs: Arc<FetchPackCache<C, S>>,
     local_txs: LocalTxs,
     held_transactions: Mutex<CanonicalTXSet>,
+    /// rippled 3.5.0 `HeldTransactions::maxPerAccount_` (a2e85db565).
+    held_max_per_account: AtomicUsize,
     complete_ledgers: Mutex<RangeSet<u32>>,
     path_state: Mutex<PathState>,
     got_fetch_pack_in_flight: AtomicBool,
@@ -204,6 +210,8 @@ where
             fetch_packs: Arc::new(fetch_packs),
             local_txs,
             held_transactions: Mutex::new(CanonicalTXSet::new(Uint256::zero())),
+            // TxQSetup's default maximum_txn_per_account.
+            held_max_per_account: AtomicUsize::new(DEFAULT_HELD_TRANSACTIONS_PER_ACCOUNT),
             complete_ledgers: Mutex::new(RangeSet::new()),
             path_state: Mutex::new(PathState::default()),
             got_fetch_pack_in_flight: AtomicBool::new(false),
@@ -243,6 +251,55 @@ where
             .lock()
             .expect("held-transactions mutex must not be poisoned")
             .insert(transaction);
+    }
+
+    /// rippled 3.5.0 `HeldTransactions` limit (a2e85db565): a network
+    /// transaction is held only while its account holds fewer than this many.
+    /// It is TxQ's `maximum_txn_per_account`, and 0 is treated as 1.
+    pub fn set_held_transactions_per_account(&self, max_per_account: usize) {
+        self.held_max_per_account
+            .store(max_per_account.max(1), Ordering::Relaxed);
+    }
+
+    pub fn held_transactions_per_account(&self) -> usize {
+        self.held_max_per_account.load(Ordering::Relaxed)
+    }
+
+    /// rippled 3.5.0 `HeldTransactions::tryInsert` (a2e85db565). A
+    /// transaction submitted by a client of this server (`local`) is always
+    /// held. A network transaction is held only while its account holds
+    /// fewer than [`Self::held_transactions_per_account`]; at the limit the
+    /// account's held transactions whose sequence or ticket the open ledger
+    /// has already used (`seq_proxy_used`) are discarded first. Returns false
+    /// if the account is still at the limit.
+    ///
+    /// The caller must already have checked that the transaction's signer may
+    /// sign for its account.
+    pub fn try_add_held_transaction(
+        &self,
+        transaction: Arc<STTx>,
+        local: bool,
+        seq_proxy_used: impl FnMut(&STTx) -> bool,
+    ) -> bool {
+        let mut held = self
+            .held_transactions
+            .lock()
+            .expect("held-transactions mutex must not be poisoned");
+        if !local {
+            let account = transaction.get_account_id(protocol::get_field_by_symbol("sfAccount"));
+            let max_per_account = self.held_transactions_per_account();
+            let held_count = held.account_tx_count(account);
+            if held_count >= max_per_account {
+                // TxQ applies queued transactions at close but leaves their
+                // held copies, which replaying would only discard.
+                let erased = held.erase_account_txs_if(account, seq_proxy_used);
+                if held_count - erased >= max_per_account {
+                    return false;
+                }
+            }
+        }
+        held.insert(transaction);
+        true
     }
 
     pub fn held_transaction_count(&self) -> usize {
@@ -1617,6 +1674,77 @@ mod tests {
             Err(FetchPackBuildError::RequestedLedgerPredecessorMissing),
             "an initial missing predecessor cannot produce a pack"
         );
+    }
+
+    fn held_tx(account: u8, sequence: u32) -> Arc<STTx> {
+        Arc::new(STTx::new(protocol::TxType::ACCOUNT_SET, |tx| {
+            tx.set_account_id(
+                protocol::get_field_by_symbol("sfAccount"),
+                protocol::AccountID::from_array([account; 20]),
+            );
+            tx.set_field_u32(protocol::get_field_by_symbol("sfSequence"), sequence);
+        }))
+    }
+
+    /// rippled 3.5.0 a2e85db565 `HeldTransactions::tryInsert`: a network
+    /// transaction is held only while its account holds fewer than
+    /// maximum_txn_per_account; a local one is always held; at the limit the
+    /// account's used-sequence copies are discarded first.
+    #[test]
+    fn held_transactions_are_capped_per_account_for_network_transactions() {
+        let master = LedgerMaster::new(MonotonicClock::default(), LedgerMasterConfig::default());
+        assert_eq!(
+            master.held_transactions_per_account(),
+            DEFAULT_HELD_TRANSACTIONS_PER_ACCOUNT
+        );
+        master.set_held_transactions_per_account(2);
+        let never_used = |_: &STTx| false;
+
+        assert!(master.try_add_held_transaction(held_tx(1, 5), false, never_used));
+        assert!(master.try_add_held_transaction(held_tx(1, 6), false, never_used));
+        assert!(!master.try_add_held_transaction(held_tx(1, 7), false, never_used));
+        // Another account has its own allowance.
+        assert!(master.try_add_held_transaction(held_tx(2, 7), false, never_used));
+        // A local transaction is not limited.
+        assert!(master.try_add_held_transaction(held_tx(1, 8), true, never_used));
+        assert_eq!(master.held_transaction_count(), 4);
+
+        // At the limit, held copies whose sequence the open ledger already
+        // used are discarded first, which makes room.
+        let used_below_7 = |tx: &STTx| tx.get_seq_proxy().value() < 7;
+        assert!(master.try_add_held_transaction(held_tx(1, 9), false, used_below_7));
+        assert_eq!(master.held_transaction_count(), 3);
+
+        // 0 is treated as 1, as TxQ queues an account's first transaction.
+        master.set_held_transactions_per_account(0);
+        assert_eq!(master.held_transactions_per_account(), 1);
+        assert!(master.try_add_held_transaction(held_tx(3, 1), false, never_used));
+        assert!(!master.try_add_held_transaction(held_tx(3, 2), false, never_used));
+    }
+
+    #[test]
+    fn canonical_tx_set_counts_and_erases_one_accounts_transactions() {
+        let mut set = CanonicalTXSet::new(Uint256::from_u64(0x1234));
+        for sequence in 1..=3 {
+            set.insert(held_tx(1, sequence));
+        }
+        set.insert(held_tx(2, 1));
+        let first = protocol::AccountID::from_array([1; 20]);
+        assert_eq!(set.account_tx_count(first), 3);
+        assert_eq!(
+            set.account_tx_count(protocol::AccountID::from_array([2; 20])),
+            1
+        );
+        assert_eq!(
+            set.account_tx_count(protocol::AccountID::from_array([9; 20])),
+            0
+        );
+        assert_eq!(
+            set.erase_account_txs_if(first, |tx| tx.get_seq_proxy().value() != 2),
+            2
+        );
+        assert_eq!(set.account_tx_count(first), 1);
+        assert_eq!(set.len(), 2);
     }
 
     #[test]

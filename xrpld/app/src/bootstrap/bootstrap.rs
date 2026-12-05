@@ -927,6 +927,12 @@ pub fn build_bootstrap_root(
     let ledger_master_runtime = Arc::new(crate::AppLedgerMasterRuntime::new(
         node_size_profile.ledger_master_config(),
     ));
+    // rippled 3.5.0 LedgerMaster (a2e85db565): a queued transaction is also
+    // held, so allow as many held network transactions per account as the
+    // queue takes from one account.
+    ledger_master_runtime.set_held_transactions_per_account(
+        root.tx_q().maximum_txn_per_account() as usize,
+    );
     let _ = root.attach_ledger_master_runtime(ledger_master_runtime);
     let _ = root.attach_default_network_ops_validation_runtime();
     let _ = root.attach_default_network_ops_runtime();

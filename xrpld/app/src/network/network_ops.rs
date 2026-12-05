@@ -1365,13 +1365,21 @@ pub fn run_networkops_apply_status_branch<Tx>(
     }
 }
 
+/// rippled 3.5.0 `NetworkOPsImp::postProcess` retry hold (a2e85db565). A
+/// retry-class transaction may be held when it was submitted locally, its
+/// `LastLedgerSequence` is at most [`NETWORKOPS_HOLD_LEDGERS`] ledgers away,
+/// or it has not used its one hold yet (HashRouter `HELD` not set).
+/// `hold_transaction` then checks the signer and the per-account limit and
+/// returns whether the transaction was held. `HELD` is set only after a hold
+/// that used the one-hold allowance succeeded.
 pub fn run_networkops_retry_hold_branch<Tx>(
     entry: &NetworkOpsApplyBatchEntry<Tx>,
     current_ledger_index: u32,
     last_ledger_seq: Option<u32>,
+    mut has_held_flag: impl FnMut(&Tx) -> bool,
     mut set_held_flag: impl FnMut(&Tx) -> bool,
     mut set_status_held: impl FnMut(&Tx),
-    mut add_held_transaction: impl FnMut(&Tx),
+    mut hold_transaction: impl FnMut(&Tx) -> bool,
     mut set_kept: impl FnMut(&Tx),
 ) -> NetworkOpsRetryHoldBranch {
     if entry.fail_hard {
@@ -1379,13 +1387,16 @@ pub fn run_networkops_retry_hold_branch<Tx>(
     }
 
     let ledgers_left = networkops_ledgers_left(last_ledger_seq, current_ledger_index);
-    let should_hold = entry.local
-        || ledgers_left.is_some_and(|left| left <= NETWORKOPS_HOLD_LEDGERS)
-        || set_held_flag(&entry.transaction);
+    let expires_soon = ledgers_left.is_some_and(|left| left <= NETWORKOPS_HOLD_LEDGERS);
+    let only_one_hold = !entry.local && !expires_soon;
 
-    if should_hold {
+    if (!only_one_hold || !has_held_flag(&entry.transaction))
+        && hold_transaction(&entry.transaction)
+    {
+        if only_one_hold {
+            let _ = set_held_flag(&entry.transaction);
+        }
         set_status_held(&entry.transaction);
-        add_held_transaction(&entry.transaction);
         set_kept(&entry.transaction);
         NetworkOpsRetryHoldBranch::Held { ledgers_left }
     } else {

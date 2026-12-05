@@ -416,6 +416,35 @@ struct LedgerPreclaimTx<'a> {
     tx: &'a STTx,
 }
 
+/// rippled 3.5.0 `Transactor::checkSignerAuthorization(view, tx, j)`
+/// (a2e85db565): whether the transaction's signer may sign for its account in
+/// `view`, through the account's (or a permitted delegate's) master key,
+/// regular key or signer list. A co-signing sponsor is checked the same way.
+/// Signatures are not verified.
+pub(crate) fn check_signer_authorization<V: ReadView>(view: &V, tx: &STTx) -> NotTec {
+    // `checkSign` asserts a signing key unless the transaction is multi-signed.
+    if tx.get_field_vl(sf("sfSigningPubKey")).is_empty() && !tx.is_field_present(sf("sfSigners"))
+    {
+        return Ter::TEF_BAD_AUTH;
+    }
+    let adapted = LedgerPreclaimTx { tx };
+    let permission = typed_check_permission(view, tx, &adapted);
+    if !protocol::is_tes_success(permission) {
+        return permission;
+    }
+    check_ledger_signer_authorization(view, &adapted, ApplyFlags::NONE, None)
+}
+
+/// rippled `Transactor::checkSeqProxy(view, tx, j)` is `tefPAST_SEQ` or
+/// `tefNO_TICKET`: `view` has already used the transaction's sequence or
+/// ticket. `HeldTransactions::tryInsert` discards such held copies first.
+pub(crate) fn seq_proxy_already_used<V: ReadView>(view: &V, tx: &STTx) -> bool {
+    matches!(
+        ledger_check_seq_proxy(view, tx),
+        Ter::TEF_PAST_SEQ | Ter::TEF_NO_TICKET
+    )
+}
+
 pub(crate) fn scale_fee_load(
     fee: i64,
     mut fee_factor: u32,
@@ -1695,5 +1724,72 @@ mod tests {
             check_loan_set_counterparty_sign(&view, &tx, ApplyFlags::NONE, || Ter::TES_SUCCESS),
             Ter::TEM_BAD_SIGNER
         );
+    }
+
+    /// rippled 3.5.0 a2e85db565 `Transactor::checkSignerAuthorization`: only
+    /// the account's own key (or a regular key / signer list) authorizes a
+    /// transaction for it; an unsigned one is tefBAD_AUTH.
+    #[test]
+    fn signer_authorization_accepts_only_the_accounts_own_key() {
+        use super::{check_signer_authorization, seq_proxy_already_used};
+        use protocol::{PublicKey, calc_account_id};
+        let key = |passphrase| {
+            protocol::generate_key_pair(
+                protocol::KeyType::Secp256k1,
+                &protocol::generate_seed(passphrase),
+            )
+            .expect("key pair")
+            .0
+        };
+        let owner_key = key("owner");
+        let stranger_key = key("stranger");
+        let owner = calc_account_id(owner_key.as_bytes());
+        let mut view = ledger::Sandbox::new(
+            Arc::new(Ledger::from_ledger_seq_and_close_time(1, 0, false)),
+            ApplyFlags::NONE,
+        );
+        insert_account(&mut view, owner, 1_000_000_000, 0);
+        let account_set = |signing_key: Option<&PublicKey>, sequence: u32| {
+            STTx::new(TxType::ACCOUNT_SET, |tx| {
+                tx.set_account_id(get_field_by_symbol("sfAccount"), owner);
+                tx.set_field_u32(get_field_by_symbol("sfSequence"), sequence);
+                tx.set_field_amount(
+                    get_field_by_symbol("sfFee"),
+                    STAmount::new_native(10, false),
+                );
+                tx.set_field_vl(
+                    get_field_by_symbol("sfSigningPubKey"),
+                    signing_key.map(|key| key.as_bytes().to_vec()).unwrap_or_default().as_slice(),
+                );
+            })
+        };
+
+        assert_eq!(
+            check_signer_authorization(&view, &account_set(Some(&owner_key), 5)),
+            Ter::TES_SUCCESS
+        );
+        assert_eq!(
+            check_signer_authorization(&view, &account_set(Some(&stranger_key), 5)),
+            Ter::TEF_BAD_AUTH
+        );
+        assert_eq!(
+            check_signer_authorization(&view, &account_set(None, 5)),
+            Ter::TEF_BAD_AUTH
+        );
+
+        // The account root is at sequence 1: an earlier sequence is used.
+        assert!(!seq_proxy_already_used(&view, &account_set(Some(&owner_key), 1)));
+        assert!(!seq_proxy_already_used(&view, &account_set(Some(&owner_key), 5)));
+        let mut advanced = STLedgerEntry::from_stobject(
+            view.peek(protocol::account_keylet(Uint160::from_void(owner.data())))
+                .expect("peek")
+                .expect("owner")
+                .clone_as_object(),
+            protocol::account_keylet(Uint160::from_void(owner.data())).key,
+        );
+        advanced.set_field_u32(get_field_by_symbol("sfSequence"), 3);
+        view.update(Arc::new(advanced)).expect("update owner");
+        assert!(seq_proxy_already_used(&view, &account_set(Some(&owner_key), 2)));
+        assert!(!seq_proxy_already_used(&view, &account_set(Some(&owner_key), 3)));
     }
 }

@@ -1408,6 +1408,56 @@ fn batch_preclaim_ter(view: &impl ReadView, tx: &STTx, _flags: ApplyFlags) -> Te
 }
 
 #[derive(Debug)]
+/// rippled 3.5.0 `NetworkOPsImp::holdTransaction` (a2e85db565) checks the
+/// transaction against the current open ledger. That is the persistent submit
+/// sandbox; while a batch has it checked out, or before one exists, the
+/// latest closed ledger stands in. `try_lock` keeps a caller that already
+/// holds the sandbox from deadlocking.
+struct AppOpenLedgerHeldTransactionGate {
+    sandbox: Arc<std::sync::Mutex<Option<Sandbox<ledger::OpenView<ledger::CachedLedger>>>>>,
+    ledger_master_state: Arc<crate::ledger::ledger_master_state::SharedLedgerMasterState>,
+}
+
+impl AppOpenLedgerHeldTransactionGate {
+    fn read<R>(
+        &self,
+        tx: &STTx,
+        on_sandbox: impl FnOnce(&Sandbox<ledger::OpenView<ledger::CachedLedger>>, &STTx) -> R,
+        on_ledger: impl FnOnce(&Ledger, &STTx) -> R,
+        missing: R,
+    ) -> R {
+        if let Ok(guard) = self.sandbox.try_lock()
+            && let Some(view) = guard.as_ref()
+        {
+            return on_sandbox(view, tx);
+        }
+        match self.ledger_master_state.latest_ledger() {
+            Some(ledger) => on_ledger(ledger.as_ref(), tx),
+            None => missing,
+        }
+    }
+}
+
+impl crate::network::network_ops_runtime::HeldTransactionGate for AppOpenLedgerHeldTransactionGate {
+    fn check_signer_authorization(&self, transaction: &STTx) -> protocol::Ter {
+        self.read(
+            transaction,
+            |view, tx| crate::state::invoke_preclaim::check_signer_authorization(view, tx),
+            |view, tx| crate::state::invoke_preclaim::check_signer_authorization(view, tx),
+            protocol::Ter::TEF_BAD_LEDGER,
+        )
+    }
+
+    fn seq_proxy_already_used(&self, transaction: &STTx) -> bool {
+        self.read(
+            transaction,
+            |view, tx| crate::state::invoke_preclaim::seq_proxy_already_used(view, tx),
+            |view, tx| crate::state::invoke_preclaim::seq_proxy_already_used(view, tx),
+            false,
+        )
+    }
+}
+
 struct PersistentSubmitSandbox {
     holder: Arc<std::sync::Mutex<Option<Sandbox<ledger::OpenView<ledger::CachedLedger>>>>>,
     sandbox: Option<Sandbox<ledger::OpenView<ledger::CachedLedger>>>,
@@ -7868,6 +7918,10 @@ impl ApplicationRoot {
             Arc::clone(&self.ledger_master_state),
             self.shared_time_keeper(),
         ));
+        runtime.set_held_transaction_gate(Arc::new(AppOpenLedgerHeldTransactionGate {
+            sandbox: Arc::clone(&self.open_ledger_sandbox),
+            ledger_master_state: Arc::clone(&self.ledger_master_state),
+        }));
         let _ = self.attach_network_ops_runtime(Arc::clone(&runtime));
         runtime
     }
