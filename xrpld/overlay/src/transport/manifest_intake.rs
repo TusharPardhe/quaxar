@@ -217,6 +217,19 @@ impl ManifestIntakeQueue {
         }
     }
 
+    /// Remove every queued message without processing it, oldest first.
+    /// The per-peer counts and byte total are reset with it.
+    pub fn take_all(&self) -> Vec<(PeerId, TmManifests)> {
+        let mut state = self.state.lock().expect("manifest intake lock");
+        state.bytes = 0;
+        state.by_peer.clear();
+        state
+            .queue
+            .drain(..)
+            .map(|item| (item.from, item.message))
+            .collect()
+    }
+
     pub fn len(&self) -> usize {
         self.state.lock().expect("manifest intake lock").queue.len()
     }

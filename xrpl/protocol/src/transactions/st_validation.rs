@@ -127,7 +127,10 @@ impl STValidation {
     ) -> Result<STObject, StValidationError> {
         let mut object = STObject::new(get_field_by_symbol("sfValidation"));
         object.reserve(validation_format().size());
-        if !object.set_from_serial_iter(sit, 0) {
+        // `set_from_serial_iter` reports whether it met an end-of-object
+        // marker, which rippled refuses in a top-level object, and clears
+        // the fields on any other parse error.
+        if object.set_from_serial_iter(sit, 0) || object.empty() {
             return Err(StValidationError::Malformed);
         }
         let mut previous_code = None;
