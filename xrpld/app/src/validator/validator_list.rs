@@ -528,16 +528,14 @@ impl<C: ValidatorListClock> ValidatorList<C> {
         }
 
         state.trusted_master_keys = trusted_master_keys;
-        state.trusted_signing_keys.clear();
-        let trusted_master_keys = state
+        // rippled 3.5.0 252bf7bccc: quorum and laggard counting use the
+        // trusted validators' NodeIDs, which derive from the master key and
+        // so survive a signing-key rotation.
+        state.trusted_node_ids = state
             .trusted_master_keys
             .iter()
-            .copied()
-            .collect::<Vec<_>>();
-        for public_key in trusted_master_keys {
-            let signing_key = self.validator_manifests.get_signing_key(&public_key);
-            state.trusted_signing_keys.insert(signing_key);
-        }
+            .map(protocol::calc_node_id)
+            .collect();
 
         let unl_size = state.trusted_master_keys.len();
         let mut effective_unl_size = unl_size;
@@ -798,9 +796,12 @@ impl<C: ValidatorListClock> ValidatorList<C> {
             .clone()
     }
 
-    pub fn get_quorum_keys(&self) -> (usize, HashSet<PublicKey>) {
+    /// The quorum and the NodeIDs of all trusted validators (rippled 3.5.0
+    /// `getQuorumKeys`, 252bf7bccc). A NodeID derives from the master key, so
+    /// a validator keeps it across signing key rotations.
+    pub fn get_quorum_keys(&self) -> (usize, HashSet<protocol::NodeId>) {
         let state = self.state.read().expect("validator list read lock");
-        (state.quorum, state.trusted_signing_keys.clone())
+        (state.quorum, state.trusted_node_ids.clone())
     }
 
     pub fn get_list_threshold(&self) -> usize {
@@ -1296,7 +1297,7 @@ struct ValidatorListState {
     key_listings: HashMap<PublicKey, usize>,
     trusted_master_keys: HashSet<PublicKey>,
     list_threshold: usize,
-    trusted_signing_keys: HashSet<PublicKey>,
+    trusted_node_ids: HashSet<protocol::NodeId>,
     local_pub_key: Option<PublicKey>,
     local_publisher_list: PublisherList,
     negative_unl: HashSet<PublicKey>,
@@ -1925,6 +1926,12 @@ mod tests {
         );
         assert!(list.trusted(validator_master));
         assert_eq!(list.quorum(), 1);
+        // rippled 3.5.0 252bf7bccc: the quorum set holds master-key NodeIDs,
+        // not signing keys, so it survives a signing-key rotation.
+        assert_eq!(
+            list.get_quorum_keys().1,
+            HashSet::from([protocol::calc_node_id(&validator_master)])
+        );
     }
 
     #[test]

@@ -14,7 +14,7 @@ use basics::chrono::{NetClockTimePoint, TimeFormat, weeks};
 use ledger::Ledger;
 use protocol::{
     AccountID, ENABLE_AMENDMENT_GOT_MAJORITY_FLAG, ENABLE_AMENDMENT_LOST_MAJORITY_FLAG, JsonValue,
-    PublicKey, RegisteredFeatureVote, STTx, STValidation, STVector256, TxType, feature_id,
+    NodeId, RegisteredFeatureVote, STTx, STValidation, STVector256, TxType, feature_id,
     feature_name, get_field_by_symbol,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -93,8 +93,11 @@ pub struct AmendmentLastVote {
 #[derive(Debug, Default)]
 struct AmendmentStatusState {
     amendments: BTreeMap<Uint256, AmendmentState>,
-    trusted_validators: HashSet<PublicKey>,
-    recorded_votes: HashMap<PublicKey, TrustedValidatorVotes>,
+    /// NodeIDs of the trusted validators. A NodeID derives from the master
+    /// key, so a signing-key rotation does not change it (rippled 3.5.0
+    /// 252bf7bccc).
+    trusted_validators: HashSet<NodeId>,
+    recorded_votes: HashMap<NodeId, TrustedValidatorVotes>,
     last_update_seq: u32,
     last_vote: Option<AmendmentLastVote>,
     majority_amendments: BTreeMap<Uint256, NetClockTimePoint>,
@@ -320,9 +323,10 @@ impl AmendmentStatus {
         }
     }
 
+    /// rippled `AmendmentTable::trustChanged`, keyed by trusted NodeID.
     pub fn set_trusted_validators<I>(&self, validators: I)
     where
-        I: IntoIterator<Item = PublicKey>,
+        I: IntoIterator<Item = NodeId>,
     {
         let validators = validators.into_iter().collect::<HashSet<_>>();
         let mut inner = self.inner.lock().expect("amendment status lock");
@@ -736,7 +740,9 @@ fn record_votes_locked(
         .iter()
         .filter(|validation| validation.is_trusted())
     {
-        let signer = *validation.get_signer_public();
+        // rippled 3.5.0 recordVotes: votes are recorded under the
+        // validation's NodeID, which a signing key rotation does not change.
+        let signer = validation.get_node_id();
         if !inner.trusted_validators.is_empty() && !inner.trusted_validators.contains(&signer) {
             continue;
         }

@@ -648,7 +648,7 @@ impl AppRclConsensusAdaptor {
             tracing::error!(target: "consensus",
                 "Voluntarily bowing out of consensus because validator list is expired");
         }
-        let validating = Self::round_validation_eligible(
+        let mut validating = Self::round_validation_eligible(
             self.validator_keys.keys.is_some(),
             prev_ledger.seq(),
             root.max_disallowed_ledger(),
@@ -658,6 +658,26 @@ impl AppRclConsensusAdaptor {
             self.validators.expires(),
             now,
         );
+
+        // rippled 3.5.0 252bf7bccc: if this node's operator publishes a
+        // manifest revoking the validator master key, or naming a different
+        // signing key for it, stop publishing validations. Peers that have
+        // processed the manifest will not trust them.
+        if validating
+            && let Some(keys) = self.validator_keys.keys.as_ref()
+            && own_signing_key_superseded(
+                root.manifest_cache(),
+                &keys.master_public_key,
+                &keys.public_key,
+            )
+        {
+            tracing::error!(target: "consensus",
+                master_key = %keys.master_public_key.to_node_public_base58(),
+                "Voluntarily bowing out of consensus process because this node's validator \
+                 signing key is not the current signing key for its master key; restart with \
+                 a current [validator_token].");
+            validating = false;
+        }
 
         self.validating.store(validating, Ordering::Release);
         validating
@@ -829,6 +849,7 @@ fn open_ledger_consensus_snapshot(
 impl consensus::algorithm::ConsensusAdaptor for AppRclConsensusAdaptor {
     type Ledger = RclCxLedger;
     type NodeId = PublicKey;
+    type TrustedNodeId = protocol::NodeId;
     type TxSet = consensus::RclTxSet;
     type PeerPos = RclCxPeerPos;
 
@@ -1561,12 +1582,14 @@ impl consensus::algorithm::ConsensusAdaptor for AppRclConsensusAdaptor {
             .valid_ledger_seq()
     }
 
-    fn quorum_keys(&self) -> (usize, HashSet<PublicKey>) {
-        let (quorum, keys) = self.validators.get_quorum_keys();
-        (quorum, keys.into_iter().collect())
+    /// rippled 3.5.0 `getQuorumKeys` (252bf7bccc): the trusted validators'
+    /// master-key NodeIDs.
+    fn quorum_keys(&self) -> (usize, HashSet<protocol::NodeId>) {
+        let (quorum, nodes) = self.validators.get_quorum_keys();
+        (quorum, nodes.into_iter().collect())
     }
 
-    fn laggards(&self, seq: u32, trusted_keys: &mut HashSet<PublicKey>) -> usize {
+    fn laggards(&self, seq: u32, trusted_keys: &mut HashSet<protocol::NodeId>) -> usize {
         // The generic consensus layer deliberately uses its hardened HashSet,
         // while the existing validation tracker predates that boundary and
         // owns a standard HashSet. Preserve rippled's mutating contract by
@@ -2084,6 +2107,16 @@ impl AppConsensus {
             }
         }
     }
+}
+
+/// Whether a manifest has revoked this node's validator master key or named
+/// a different signing key for it (rippled 3.5.0 `preStartRound`).
+fn own_signing_key_superseded(
+    manifests: &crate::state::manifest::ManifestCache,
+    master_key: &PublicKey,
+    signing_key: &PublicKey,
+) -> bool {
+    manifests.revoked(master_key) || manifests.get_signing_key(master_key) != *signing_key
 }
 
 #[cfg(test)]
@@ -3102,4 +3135,59 @@ mod consensus_info_json_tests {
             protocol::encode_base58_token(protocol::TokenType::NodePublic, public_key.as_bytes());
         assert_eq!(json.get("peer_id"), Some(&JsonValue::String(expected_peer)));
     }
+
+    // rippled 3.5.0 252bf7bccc (RCLValidations_test testOwnKeyRotated and
+    // testOwnKeyRevoked): the local validator stops validating once a
+    // manifest names a different signing key for its master key, or
+    // revokes it.
+    #[test]
+    fn own_signing_key_is_superseded_by_a_rotation_or_a_revocation() {
+        use crate::state::manifest::{ManifestCache, deserialize_manifest};
+        use protocol::{
+            HashPrefix, KeyType, PublicKey, STObject, SecretKey, Serializer, derive_public_key,
+            get_field_by_symbol, sf_generic, sign,
+        };
+
+        let master_secret = SecretKey::from_bytes([0x51; 32]);
+        let master = derive_public_key(KeyType::Ed25519, &master_secret).expect("master");
+        let manifest = |sequence: u32, signing: Option<(&PublicKey, &SecretKey)>| {
+            let mut st = STObject::new(sf_generic());
+            st.set_field_u32(get_field_by_symbol("sfSequence"), sequence);
+            st.set_field_vl(get_field_by_symbol("sfPublicKey"), master.as_bytes());
+            let signature = |st: &STObject, public: &PublicKey, secret: &SecretKey| {
+                let mut s = Serializer::default();
+                s.add32_prefix(HashPrefix::Manifest);
+                st.add_without_signing_fields(&mut s);
+                sign(public, secret, s.data()).expect("sign")
+            };
+            if let Some((public, secret)) = signing {
+                st.set_field_vl(get_field_by_symbol("sfSigningPubKey"), public.as_bytes());
+                let sig = signature(&st, public, secret);
+                st.set_field_vl(get_field_by_symbol("sfSignature"), &sig);
+            }
+            let sig = signature(&st, &master, &master_secret);
+            st.set_field_vl(get_field_by_symbol("sfMasterSignature"), &sig);
+            deserialize_manifest(st.get_serializer().data()).expect("manifest")
+        };
+        let first_secret = SecretKey::from_bytes([0x52; 32]);
+        let first = derive_public_key(KeyType::Secp256k1, &first_secret).expect("first");
+        let second_secret = SecretKey::from_bytes([0x53; 32]);
+        let second = derive_public_key(KeyType::Secp256k1, &second_secret).expect("second");
+
+        let cache = ManifestCache::new();
+        cache.apply_manifest(manifest(1, Some((&first, &first_secret))));
+        assert!(!super::own_signing_key_superseded(&cache, &master, &first));
+
+        cache.apply_manifest(manifest(2, Some((&second, &second_secret))));
+        assert!(super::own_signing_key_superseded(&cache, &master, &first));
+        assert!(!super::own_signing_key_superseded(&cache, &master, &second));
+
+        cache.apply_manifest(manifest(u32::MAX, None));
+        assert!(super::own_signing_key_superseded(&cache, &master, &second));
+
+        // A validator without a manifest signs with its master key.
+        let empty = ManifestCache::new();
+        assert!(!super::own_signing_key_superseded(&empty, &master, &master));
+    }
+
 }

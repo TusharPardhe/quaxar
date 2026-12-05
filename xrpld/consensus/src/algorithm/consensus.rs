@@ -121,6 +121,10 @@ pub trait PeerPosition<NodeId, LedgerId, TxSetId>: Clone {
 pub trait ConsensusAdaptor {
     type Ledger: ConsensusLedger;
     type NodeId: Eq + std::hash::Hash + Ord + Clone + ToString;
+    /// How a trusted validator is identified for quorum and laggard
+    /// counting: rippled 3.5.0 uses its master-key NodeID, which a
+    /// signing-key rotation does not change (252bf7bccc).
+    type TrustedNodeId: Eq + std::hash::Hash + Clone;
     type TxSet: ConsensusTxSet;
     type PeerPos: PeerPosition<
             Self::NodeId,
@@ -232,7 +236,7 @@ pub trait ConsensusAdaptor {
     /// Return the validation quorum and the currently trusted validator keys.
     /// `laggards` removes keys it has observed online from this set, leaving
     /// offline validators behind, exactly as rippled's adaptor contract does.
-    fn quorum_keys(&self) -> (usize, HashSet<Self::NodeId>) {
+    fn quorum_keys(&self) -> (usize, HashSet<Self::TrustedNodeId>) {
         (0, HashSet::default())
     }
 
@@ -242,7 +246,7 @@ pub trait ConsensusAdaptor {
     fn laggards(
         &self,
         _seq: <Self::Ledger as ConsensusLedger>::Seq,
-        _trusted_keys: &mut HashSet<Self::NodeId>,
+        _trusted_keys: &mut HashSet<Self::TrustedNodeId>,
     ) -> usize {
         0
     }
@@ -1570,6 +1574,7 @@ mod tests {
     impl ConsensusAdaptor for MockAdaptor {
         type Ledger = MockLedger;
         type NodeId = NodeId;
+        type TrustedNodeId = NodeId;
         type TxSet = MockTxSet;
         type PeerPos = MockPeerPos;
 

@@ -1341,19 +1341,22 @@ impl<A: ValidationsAdaptor> Validations<A> {
     /// Count lagging trusted proposers, removing seen-online proposers
     /// from `trusted_keys` as a side effect (matching the reference's
     /// documented behavior). Matches `laggards`.
-    pub fn laggards(&self, seq: SeqOf<A>, trusted_keys: &mut HashSet<NodeKeyOf<A>>) -> usize {
+    ///
+    /// rippled 3.5.0 (252bf7bccc) matches trusted validators by NodeID, the
+    /// key `current` is stored under, rather than by signing key.
+    pub fn laggards(&self, seq: SeqOf<A>, trusted_nodes: &mut HashSet<NodeIdOf<A>>) -> usize {
         let mut inner = self.inner.lock();
         let now = self.adaptor.now();
         let live = inner.current_live(&self.adaptor, &self.parms);
 
         let mut laggards = 0usize;
-        for (_, v) in live {
+        for (node, v) in live {
             let seen_plus_freshness = basics::chrono::NetClockTimePoint::new(
                 v.seen_time()
                     .as_seconds()
                     .saturating_add(self.parms.validation_freshness.as_secs() as u32),
             );
-            if now < seen_plus_freshness && trusted_keys.remove(&v.key()) && seq > v.seq() {
+            if now < seen_plus_freshness && trusted_nodes.remove(&node) && seq > v.seq() {
                 laggards += 1;
             }
         }
@@ -2244,6 +2247,41 @@ mod tests {
                 .acquiring
                 .contains_key(&(trusted_current.seq(), trusted_current.id()))
         );
+    }
+
+    // rippled 3.5.0 252bf7bccc (ValidationsTest.laggards_after_key_rotation):
+    // laggards are matched by NodeID, so a validator that rotated its signing
+    // key is still counted.
+    #[test]
+    fn laggards_after_key_rotation() {
+        let adaptor = MockAdaptor::new(1000);
+        let ledger_a = ledger_at(1, 10);
+        let ledger_ab = ledger_at(2, 20);
+        let validations = Validations::new(ValidationParms::default(), adaptor);
+        let (rotated, current, silent, untrusted) = (1u32, 2u32, 3u32, 4u32);
+
+        // `rotated` validates behind under a new signing key (500), `current`
+        // is up to date, `silent` sends nothing and `untrusted` validates
+        // behind but is not in the trusted set.
+        assert_eq!(
+            validations.add(rotated, val(ledger_a.id(), ledger_a.seq(), 1000, rotated, 500)),
+            ValStatus::Current
+        );
+        assert_eq!(
+            validations.add(current, val(ledger_ab.id(), ledger_ab.seq(), 1000, current, current)),
+            ValStatus::Current
+        );
+        assert_eq!(
+            validations.add(
+                untrusted,
+                val(ledger_a.id(), ledger_a.seq(), 1000, untrusted, untrusted)
+            ),
+            ValStatus::Current
+        );
+
+        let mut trusted = HashSet::from([rotated, current, silent]);
+        assert_eq!(validations.laggards(ledger_ab.seq(), &mut trusted), 1);
+        assert_eq!(trusted, HashSet::from([silent]));
     }
 
     // rippled 3.5.0 2540c3e65a: SeqEnforcer::expired and the seqEnforcers_
