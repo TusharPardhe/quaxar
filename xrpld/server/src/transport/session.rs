@@ -8,14 +8,123 @@ use std::sync::{Arc, Mutex};
 use axum::body::Body;
 use axum::extract::ws::{Message, Utf8Bytes};
 use http::{HeaderMap, Method, Request, Uri, Version};
-use protocol::{JsonValue, MPTID};
+use protocol::{AccountID, Book, JsonValue, MPTID};
 use rpc::RpcRole;
 use tokio::sync::mpsc::error::{SendError, TrySendError};
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::subscriptions::{StreamKind, SubscriptionEvent, SubscriptionManager};
+use crate::subscriptions::{
+    RoutedEvent, StreamKind, SubscriptionEvent, SubscriptionManager, exceeds_subscription_cap,
+};
+
+/// rippled `NetworkOPsImp::SubAccountHistoryIndex`, the forward part: the
+/// state one connection keeps for one `account_history_tx_stream`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccountHistoryIndex {
+    /// Transactions in this ledger and earlier are history, not stream. Zero
+    /// until a validated ledger is known (rippled `kickoffAccountHistory`).
+    pub separation_ledger_seq: u32,
+    /// `account_history_tx_index` of the next streamed transaction.
+    pub forward_tx_index: u32,
+    /// The account existed at the separation ledger, so its first transaction
+    /// is in history (rippled `haveHistorical`).
+    pub have_historical: bool,
+}
+
+/// One connection's account, real-time account, account history, order book
+/// and MPT issuance subscriptions (rippled `InfoSub::normalSubscriptions_`,
+/// `realTimeSubscriptions_`, `accountHistorySubscriptions_`,
+/// `bookSubscriptions_` and `mptSubscriptions_`).
+///
+/// The sets use std's randomly seeded SipHash, so client-chosen keys cannot
+/// force collisions (rippled 3.5.0 moved these sets to `HardenedHashSet`).
+#[derive(Debug, Default)]
+pub struct ConnectionSubscriptions {
+    normal: HashSet<AccountID>,
+    real_time: HashSet<AccountID>,
+    history: HashMap<AccountID, AccountHistoryIndex>,
+    books: HashSet<Book>,
+    mpts: HashSet<MPTID>,
+}
+
+impl ConnectionSubscriptions {
+    /// rippled `InfoSub::subscriptionCount`.
+    pub fn count(&self) -> usize {
+        self.normal.len()
+            + self.real_time.len()
+            + self.history.len()
+            + self.mpts.len()
+            + self.books.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.count() == 0
+    }
+
+    /// The messages one routed transaction produces for this connection, in
+    /// rippled's order: `pubBookTransaction`, `pubAccountTransaction` (account
+    /// subscribers, then account history), `pubMPTTransaction`. Each
+    /// publisher sends at most once per connection, so a connection
+    /// subscribed both to an affected book and to an affected account gets
+    /// the message twice, as in rippled.
+    fn deliveries(&mut self, event: &RoutedEvent) -> Vec<Utf8Bytes> {
+        let mut out = Vec::new();
+        let payload = || Utf8Bytes::try_from(event.payload.clone()).ok();
+        if !event.validated {
+            // pubProposedAccountTransaction: real-time account subscribers only.
+            if event.accounts.iter().any(|a| self.real_time.contains(a)) {
+                out.extend(payload());
+            }
+            return out;
+        }
+        if event.books.iter().any(|book| self.books.contains(book)) {
+            out.extend(payload());
+        }
+        if event
+            .accounts
+            .iter()
+            .any(|a| self.real_time.contains(a) || self.normal.contains(a))
+        {
+            out.extend(payload());
+        }
+        for account in &event.accounts {
+            let Some(index) = self.history.get_mut(account) else {
+                continue;
+            };
+            if index.separation_ledger_seq == 0 {
+                // rippled kickoffAccountHistory: the first published ledger
+                // becomes the separation ledger. Its transactions are history.
+                index.separation_ledger_seq = event.ledger_seq;
+            }
+            if event.ledger_seq <= index.separation_ledger_seq {
+                continue;
+            }
+            let mut message = event.json.clone();
+            if let JsonValue::Object(object) = &mut message {
+                if event.last_in_ledger {
+                    object.insert("account_history_boundary".to_owned(), JsonValue::Bool(true));
+                }
+                if index.forward_tx_index == 0 && !index.have_historical {
+                    object.insert("account_history_tx_first".to_owned(), JsonValue::Bool(true));
+                }
+                object.insert(
+                    "account_history_tx_index".to_owned(),
+                    JsonValue::Unsigned(u64::from(index.forward_tx_index)),
+                );
+            }
+            index.forward_tx_index = index.forward_tx_index.wrapping_add(1);
+            out.push(Utf8Bytes::from(
+                sonic_rs::to_string(&message).unwrap_or_default(),
+            ));
+        }
+        if event.mpt_ids.iter().any(|id| self.mpts.contains(id)) {
+            out.extend(payload());
+        }
+        out
+    }
+}
 
 #[derive(Debug, Default)]
 struct WsRpcState {
@@ -140,11 +249,12 @@ pub struct WSSession {
     too_slow: CancellationToken,
     subscriptions: Arc<SubscriptionManager>,
     tasks: Mutex<HashMap<StreamKind, Vec<JoinHandle<()>>>>,
-    /// rippled `InfoSub::mptSubscriptions_`, shared with the delivery task.
-    mpt_subscriptions: Arc<Mutex<HashSet<MPTID>>>,
-    mpt_task: Mutex<Option<JoinHandle<()>>>,
+    /// The account, book, account history and MPT subscriptions, shared with
+    /// the routed delivery task.
+    routed_subscriptions: Arc<Mutex<ConnectionSubscriptions>>,
+    routed_task: Mutex<Option<JoinHandle<()>>>,
     app_defined: Mutex<Option<Arc<dyn Any + Send + Sync>>>,
-    rpc_state: Mutex<WsRpcState>,
+    rpc_state: Arc<Mutex<WsRpcState>>,
 }
 
 /// Enqueue without waiting; a full queue marks the client as too slow.
@@ -177,10 +287,10 @@ impl WSSession {
             too_slow: CancellationToken::new(),
             subscriptions,
             tasks: Mutex::new(HashMap::new()),
-            mpt_subscriptions: Arc::new(Mutex::new(HashSet::new())),
-            mpt_task: Mutex::new(None),
+            routed_subscriptions: Arc::new(Mutex::new(ConnectionSubscriptions::default())),
+            routed_task: Mutex::new(None),
             app_defined: Mutex::new(None),
-            rpc_state: Mutex::new(WsRpcState::default()),
+            rpc_state: Arc::new(Mutex::new(WsRpcState::default())),
         }
     }
 
@@ -314,14 +424,61 @@ impl WSSession {
         }
     }
 
-    /// rippled `InfoSub::totalSubscriptionCount`. Quaxar tracks no account,
-    /// real-time account or account-history sets yet, so only MPT issuances
-    /// contribute.
+    /// rippled `InfoSub::totalSubscriptionCount`.
     pub fn total_subscription_count(&self) -> usize {
-        self.mpt_subscriptions
+        self.routed().count()
+    }
+
+    fn routed(&self) -> std::sync::MutexGuard<'_, ConnectionSubscriptions> {
+        self.routed_subscriptions
             .lock()
-            .expect("mpt subscriptions mutex poisoned")
-            .len()
+            .expect("routed subscriptions mutex poisoned")
+    }
+
+    /// rippled `InfoSub::tryReserveAccountSubscriptions` followed by
+    /// `NetworkOPs::subAccount` for both sets: under one lock, count the
+    /// net-new accounts of both sets together, check them against `cap`, and
+    /// insert all of them or nothing.
+    pub fn try_subscribe_accounts(
+        &self,
+        proposed: &HashSet<AccountID>,
+        normal: &HashSet<AccountID>,
+        cap: usize,
+    ) -> bool {
+        {
+            let mut held = self.routed();
+            let fresh = proposed
+                .iter()
+                .filter(|id| !held.real_time.contains(*id))
+                .count()
+                + normal
+                    .iter()
+                    .filter(|id| !held.normal.contains(*id))
+                    .count();
+            if exceeds_subscription_cap(held.count(), fresh, cap) {
+                return false;
+            }
+            held.real_time.extend(proposed.iter().copied());
+            held.normal.extend(normal.iter().copied());
+        }
+        self.ensure_routed_delivery_task();
+        true
+    }
+
+    /// rippled `NetworkOPs::unsubAccount`.
+    pub fn unsubscribe_accounts(&self, accounts: &HashSet<AccountID>, real_time: bool) {
+        {
+            let mut held = self.routed();
+            let set = if real_time {
+                &mut held.real_time
+            } else {
+                &mut held.normal
+            };
+            for account in accounts {
+                set.remove(account);
+            }
+        }
+        self.release_routed_task_if_idle();
     }
 
     /// rippled `InfoSub::tryReserveMPTSubscriptions` followed by
@@ -329,76 +486,130 @@ impl WSSession {
     /// against `cap` and insert all of them, or record nothing.
     pub fn try_subscribe_mpts(&self, mpt_ids: &HashSet<MPTID>, cap: usize) -> bool {
         {
-            let mut held = self
-                .mpt_subscriptions
-                .lock()
-                .expect("mpt subscriptions mutex poisoned");
-            let fresh = mpt_ids.iter().filter(|id| !held.contains(*id)).count();
-            if crate::subscriptions::exceeds_subscription_cap(held.len(), fresh, cap) {
+            let mut held = self.routed();
+            let fresh = mpt_ids.iter().filter(|id| !held.mpts.contains(*id)).count();
+            if exceeds_subscription_cap(held.count(), fresh, cap) {
                 return false;
             }
-            held.extend(mpt_ids.iter().copied());
+            held.mpts.extend(mpt_ids.iter().copied());
         }
-        self.ensure_mpt_delivery_task();
+        self.ensure_routed_delivery_task();
         true
     }
 
     /// rippled `NetworkOPs::unsubMPT`.
     pub fn unsubscribe_mpts(&self, mpt_ids: &HashSet<MPTID>) {
-        let now_empty = {
-            let mut held = self
-                .mpt_subscriptions
-                .lock()
-                .expect("mpt subscriptions mutex poisoned");
+        {
+            let mut held = self.routed();
             for id in mpt_ids {
-                held.remove(id);
+                held.mpts.remove(id);
             }
-            held.is_empty()
-        };
-        if now_empty
-            && let Some(handle) = self
-                .mpt_task
-                .lock()
-                .expect("mpt task mutex poisoned")
-                .take()
+        }
+        self.release_routed_task_if_idle();
+    }
+
+    /// rippled `InfoSub::tryReserveBookSubscriptions` followed by
+    /// `NetworkOPs::subBook` for each book (06ab08fc9d): the net-new books
+    /// are checked against `cap` together with every other subscription, and
+    /// all are inserted or none.
+    pub fn try_subscribe_books(&self, books: &HashSet<Book>, cap: usize) -> bool {
+        {
+            let mut held = self.routed();
+            let fresh = books
+                .iter()
+                .filter(|book| !held.books.contains(*book))
+                .count();
+            if exceeds_subscription_cap(held.count(), fresh, cap) {
+                return false;
+            }
+            held.books.extend(books.iter().copied());
+        }
+        self.ensure_routed_delivery_task();
+        true
+    }
+
+    /// rippled `NetworkOPs::unsubBook`; `false` when the book was not
+    /// subscribed.
+    pub fn unsubscribe_book(&self, book: &Book) -> bool {
+        let removed = self.routed().books.remove(book);
+        self.release_routed_task_if_idle();
+        removed
+    }
+
+    /// rippled `InfoSub::hasAccountHistorySubscription`.
+    pub fn has_account_history_subscription(&self, account: &AccountID) -> bool {
+        self.routed().history.contains_key(account)
+    }
+
+    /// rippled `NetworkOPs::subAccountHistory`: `false` if this connection
+    /// already streams `account` (rippled returns rpcINVALID_PARAMS).
+    pub fn subscribe_account_history(
+        &self,
+        account: AccountID,
+        index: AccountHistoryIndex,
+    ) -> bool {
+        {
+            let mut held = self.routed();
+            if held.history.contains_key(&account) {
+                return false;
+            }
+            held.history.insert(account, index);
+        }
+        self.ensure_routed_delivery_task();
+        true
+    }
+
+    /// rippled `NetworkOPs::unsubAccountHistory`. With `history_only` only the
+    /// historical part stops, and quaxar streams no historical part, so the
+    /// subscription is kept.
+    pub fn unsubscribe_account_history(&self, account: &AccountID, history_only: bool) {
+        if history_only {
+            return;
+        }
+        self.routed().history.remove(account);
+        self.release_routed_task_if_idle();
+    }
+
+    fn release_routed_task_if_idle(&self) {
+        if !self.routed().is_empty() {
+            return;
+        }
+        if let Some(handle) = self
+            .routed_task
+            .lock()
+            .expect("routed task mutex poisoned")
+            .take()
         {
             handle.abort();
         }
     }
 
-    fn ensure_mpt_delivery_task(&self) {
-        let mut task = self.mpt_task.lock().expect("mpt task mutex poisoned");
+    fn ensure_routed_delivery_task(&self) {
+        let mut task = self.routed_task.lock().expect("routed task mutex poisoned");
         if task.as_ref().is_some_and(|handle| !handle.is_finished()) {
             return;
         }
-        let mut rx = self.subscriptions.subscribe_mpt_transactions();
+        let mut rx = self.subscriptions.subscribe_routed();
         let sender = self.sender.clone();
         let too_slow = self.too_slow.clone();
-        let held = Arc::clone(&self.mpt_subscriptions);
+        let held = Arc::clone(&self.routed_subscriptions);
         *task = Some(tokio::spawn(async move {
             loop {
                 match rx.recv().await {
                     Ok(event) => {
-                        // One delivery per connection even when several of its
-                        // issuances are affected (rippled collects listeners
-                        // into a HashSet before sending).
-                        let wanted = {
-                            let held = held.lock().expect("mpt subscriptions mutex poisoned");
-                            event.mpt_ids.iter().any(|id| held.contains(id))
-                        };
-                        if !wanted {
-                            continue;
-                        }
-                        let Ok(text) = Utf8Bytes::try_from(event.payload) else {
-                            continue;
-                        };
-                        // Same egress policy as subscribe_stream.
-                        tokio::select! {
-                            biased;
-                            _ = too_slow.cancelled() => break,
-                            sent = sender.send(Message::Text(text)) => {
-                                if sent.is_err() {
-                                    break;
+                        let messages = held
+                            .lock()
+                            .expect("routed subscriptions mutex poisoned")
+                            .deliveries(&event);
+                        for text in messages {
+                            // Same egress policy as subscribe_stream.
+                            tokio::select! {
+                                biased;
+                                _ = too_slow.cancelled() => return,
+                                sent = sender.send(Message::Text(text)) => {
+                                    if sent.is_err() {
+                                        return;
+                                    }
                                 }
                             }
                         }
@@ -415,17 +626,14 @@ impl WSSession {
 
     pub fn complete(&self) {
         if let Some(handle) = self
-            .mpt_task
+            .routed_task
             .lock()
-            .expect("mpt task mutex poisoned")
+            .expect("routed task mutex poisoned")
             .take()
         {
             handle.abort();
         }
-        self.mpt_subscriptions
-            .lock()
-            .expect("mpt subscriptions mutex poisoned")
-            .clear();
+        *self.routed() = ConnectionSubscriptions::default();
         let mut tasks = self.tasks.lock().expect("tasks mutex poisoned");
         for handles in tasks.values_mut() {
             for handle in handles.drain(..) {
@@ -465,7 +673,45 @@ impl WSSession {
     }
 }
 
+/// The `path_find` subscriber for one WebSocket connection (rippled
+/// `WSInfoSub`). It holds the connection weakly: once the connection is
+/// gone the request it carried is dropped on the next update pass.
+struct WsPathFindSink {
+    sender: mpsc::WeakSender<Message>,
+    too_slow: CancellationToken,
+    rpc_state: std::sync::Weak<Mutex<WsRpcState>>,
+}
+
+impl rpc::PathFindSink for WsPathFindSink {
+    fn is_subscribed(&self, request_id: u64) -> bool {
+        let Some(state) = self.rpc_state.upgrade() else {
+            return false;
+        };
+        let current = state
+            .lock()
+            .expect("rpc state mutex poisoned")
+            .path_request_id;
+        current == Some(request_id) && self.sender.upgrade().is_some()
+    }
+
+    fn send(&self, update: &JsonValue) {
+        let Some(sender) = self.sender.upgrade() else {
+            return;
+        };
+        let text = sonic_rs::to_string(update).unwrap_or_default();
+        let _ = enqueue(&sender, &self.too_slow, Message::Text(text.into()));
+    }
+}
+
 impl rpc::PathFindSession for WSSession {
+    fn path_find_sink(&self) -> Option<Arc<dyn rpc::PathFindSink>> {
+        Some(Arc::new(WsPathFindSink {
+            sender: self.sender.downgrade(),
+            too_slow: self.too_slow.clone(),
+            rpc_state: Arc::downgrade(&self.rpc_state),
+        }))
+    }
+
     fn session_id(&self) -> u64 {
         self.id()
     }

@@ -170,6 +170,22 @@ mod tests {
         assert!(Seed::from_slice(&[0; 15]).is_err());
     }
 
+    /// rippled 3.5.0 6704bab975 (Seed.mnemonic_containing_you_restores_seed):
+    /// a mnemonic containing `YOU`, the last short dictionary word, restores
+    /// its seed instead of being hashed as a passphrase.
+    #[test]
+    fn mnemonic_containing_you_restores_seed() {
+        let seed_hex = "7E62AA0A1DF9FD789C6539382B0537E6";
+        let bytes = basics::string_utilities::str_unhex(seed_hex).expect("hex");
+        let seed = Seed::from_slice(&bytes).expect("seed");
+        let mnemonic = seed_as_1751(&seed);
+        assert_eq!(
+            mnemonic,
+            "SWAT MASK ALGA DAWN HEFT REID DUTY TRIO YOU FUR KERR TAD"
+        );
+        assert_eq!(parse_generic_seed(&mnemonic, true), Some(seed));
+    }
+
     #[test]
     fn seed_rfc1751_round_trips() {
         let seed = generate_seed("masterpassphrase");

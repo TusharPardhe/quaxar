@@ -9,18 +9,23 @@ use tokio::time::{Instant, timeout};
 
 use crate::Compressed;
 use crate::message::{
-    Message, MessageHeader, ProtocolMessage, ProtocolMessageError, ProtocolMessageHandler,
-    invoke_protocol_message,
+    Message, MessageHeader, MessageRejection, ProtocolMessage, ProtocolMessageError,
+    ProtocolMessageHandler, RejectedSize, invoke_protocol_message, protocol_message_name,
 };
 use crate::overlay_impl::OverlayError;
 use crate::peer::{Peer, PeerId};
 use crate::peer_imp::PeerImp;
-use crate::tuning::{READ_ACTIVITY_DEADLINE, WRITE_DEADLINE};
+use crate::tuning::{
+    MAX_FRAME_BYTES, MAX_READ_BUFFER_BYTES, READ_ACTIVITY_DEADLINE, READ_BUFFER_BYTES,
+    READ_BUFFER_HIGH_WATER, READ_BUFFER_SLACK_FACTOR, WRITE_DEADLINE,
+};
 
-/// The wire decoder already rejects a declared payload or decompressed size
-/// above `MAXIMUM_MESSAGE_SIZE`. This independent raw accumulator bound also
-/// limits partial/fragmented framing retained before a complete header/frame.
-const SESSION_RAW_BUFFER_CAPACITY: usize = crate::MAXIMUM_MESSAGE_SIZE + 10;
+/// The decoder rejects a declared payload or decompressed size above
+/// `MAXIMUM_MESSAGE_SIZE`, and every complete frame is consumed, so the read
+/// buffer holds at most one incomplete frame plus one read (rippled
+/// `tuning::kMaxReadBufferBytes`).
+const SESSION_RAW_BUFFER_CAPACITY: usize = MAX_READ_BUFFER_BYTES;
+
 /// Retry a transport-retained matching reply on rippled's documented
 /// `InboundLedger::kLedgerAcquireTimeout` cadence (3 seconds), rather than
 /// spinning at an invented one-millisecond transport interval. This is a
@@ -57,7 +62,20 @@ pub trait PeerSessionHooks: Send + Sync {
     fn retry_deferred_ledger_data(&self, _peer: &Arc<PeerImp>) -> bool {
         false
     }
-    fn on_message_unknown(&self, _peer: &Arc<PeerImp>, _message_type: u16) {}
+    /// A frame whose type has no handler. `received` is how much of its
+    /// payload arrived with its header.
+    fn on_message_unknown(&self, _peer: &Arc<PeerImp>, _message_type: u16, _received: usize) {}
+    /// A frame dropped before it was parsed (rippled `onMessageRejected`).
+    fn on_message_rejected(
+        &self,
+        _peer: &Arc<PeerImp>,
+        _message_type: u16,
+        _size: RejectedSize,
+        _reason: MessageRejection,
+    ) {
+    }
+    /// The rest of a frame handled from its header, dropped as it arrived.
+    fn on_skipped_bytes(&self, _peer: &Arc<PeerImp>, _bytes: usize) {}
     fn on_session_closed(&self, _peer: &Arc<PeerImp>) {}
 }
 
@@ -391,19 +409,19 @@ impl PeerSession {
         // Reads from the socket, parses messages, dispatches to handlers.
         let read_result = async {
             let mut deferred_retry_at = None;
+            let mut reader_state = ReadState::default();
             loop {
-                while let Some(dispatch) = dispatch_available(&buffer, &mut handler)? {
-                    buffer.drain(..dispatch.consumed);
-                    if dispatch.deferred_ledger_data {
-                        // A deferred ledger reply retains the one bounded
-                        // transport frame, but must not block protocol control
-                        // traffic behind it. In particular, PING/PONG remains
-                        // live while the coordinator retries admission.
-                        deferred_retry_at.get_or_insert_with(|| {
-                            Instant::now() + DEFERRED_LEDGER_DATA_RETRY_INTERVAL
-                        });
-                    }
+                let consumed = consume_frames(&mut buffer, &mut reader_state, &mut handler)?;
+                if consumed.deferred_ledger_data {
+                    // A deferred ledger reply retains the one bounded
+                    // transport frame, but must not block protocol control
+                    // traffic behind it. In particular, PING/PONG remains
+                    // live while the coordinator retries admission.
+                    deferred_retry_at.get_or_insert_with(|| {
+                        Instant::now() + DEFERRED_LEDGER_DATA_RETRY_INTERVAL
+                    });
                 }
+                release_read_buffer(&mut buffer, consumed.largest_frame);
 
                 if *self.stop_requested.borrow() || *self.session_stop.borrow() {
                     break;
@@ -416,7 +434,11 @@ impl PeerSession {
                     }
                 };
                 tokio::select! {
-                    result = read_message_with_deadline(&mut reader, &mut buffer) => {
+                    result = read_message_with_deadline(
+                        &mut reader,
+                        &mut buffer,
+                        reader_state.frame_bytes,
+                    ) => {
                         match result? {
                             ReadOutcome::EndOfStream => break,
                             ReadOutcome::Progress(read) => {
@@ -504,6 +526,10 @@ impl ProtocolMessageHandler for PeerSessionDispatch {
         self.hooks.max_manifests_message_size()
     }
 
+    fn cluster(&self) -> bool {
+        self.peer.cluster()
+    }
+
     fn on_message_begin(&mut self, header: &MessageHeader, compressed: bool) {
         tracing::debug!(
             target: "overlay",
@@ -523,38 +549,59 @@ impl ProtocolMessageHandler for PeerSessionDispatch {
         self.deferred_ledger_data = self.hooks.on_message_end(&self.peer, header, message);
     }
 
-    fn on_message_unknown(&mut self, message_type: u16) {
-        tracing::warn!(
+    fn on_message_unknown(&mut self, message_type: u16, received: usize) {
+        tracing::trace!(
             target: "overlay",
             peer_id = %self.peer.id(),
             msg_type = message_type,
-            "Unknown message type from peer"
+            "onMessageUnknown"
         );
-        self.hooks.on_message_unknown(&self.peer, message_type);
+        self.hooks
+            .on_message_unknown(&self.peer, message_type, received);
+    }
+
+    fn on_message_rejected(
+        &mut self,
+        message_type: u16,
+        size: RejectedSize,
+        reason: MessageRejection,
+    ) {
+        tracing::debug!(
+            target: "overlay",
+            peer_id = %self.peer.id(),
+            "onMessageRejected: {}, {} of {} wire bytes received, {} uncompressed, {}",
+            protocol_message_name(i32::from(message_type)),
+            size.received,
+            size.wire,
+            size.uncompressed,
+            reason.reason()
+        );
+        self.hooks
+            .on_message_rejected(&self.peer, message_type, size, reason);
     }
 }
 
-struct DispatchOutcome {
-    consumed: usize,
-    deferred_ledger_data: bool,
+enum DispatchOutcome {
+    /// The frame at the front is incomplete; `hint` more bytes complete it,
+    /// if its header is known.
+    Incomplete { hint: usize },
+    Consumed {
+        consumed: usize,
+        deferred_ledger_data: bool,
+    },
 }
 
 fn dispatch_available(
     buffer: &[u8],
     handler: &mut PeerSessionDispatch,
-) -> Result<Option<DispatchOutcome>, OverlayError> {
+) -> Result<DispatchOutcome, OverlayError> {
     let mut hint = 0usize;
     match invoke_protocol_message(buffer, handler, &mut hint) {
-        Ok(consumed) => {
-            if consumed == 0 {
-                Ok(None)
-            } else {
-                Ok(Some(DispatchOutcome {
-                    consumed,
-                    deferred_ledger_data: handler.take_deferred_ledger_data(),
-                }))
-            }
-        }
+        Ok(0) => Ok(DispatchOutcome::Incomplete { hint }),
+        Ok(consumed) => Ok(DispatchOutcome::Consumed {
+            consumed,
+            deferred_ledger_data: handler.take_deferred_ledger_data(),
+        }),
         Err(e) => {
             tracing::warn!(
                 target: "overlay",
@@ -562,8 +609,97 @@ fn dispatch_available(
                 error = %e,
                 "Bad data from peer"
             );
+            // A frame that cannot be read leaves no way to find the next one.
+            handler.peer.charge(
+                resource::FEE_MALFORMED_DATA.clone(),
+                "malformed frame".to_owned(),
+            );
             Err(session_error(e))
         }
+    }
+}
+
+/// The read loop's state across reads.
+#[derive(Debug, Default)]
+struct ReadState {
+    /// Bytes still to arrive of a frame handled from its header, dropped as
+    /// they arrive (rippled `skipBytes_`).
+    skip_bytes: usize,
+    /// The size of the incomplete frame at the front of the buffer, if its
+    /// header has been read, so the buffer grows to it and no further.
+    frame_bytes: Option<usize>,
+}
+
+struct ConsumedFrames {
+    /// The largest frame consumed from the buffer.
+    largest_frame: usize,
+    deferred_ledger_data: bool,
+}
+
+/// rippled `PeerImp::consumeFrames`: drop what is left of a frame handled
+/// from its header, then dispatch every complete frame in the buffer.
+fn consume_frames(
+    buffer: &mut Vec<u8>,
+    state: &mut ReadState,
+    handler: &mut PeerSessionDispatch,
+) -> Result<ConsumedFrames, OverlayError> {
+    let skipped = state.skip_bytes.min(buffer.len());
+    if skipped > 0 {
+        buffer.drain(..skipped);
+        state.skip_bytes -= skipped;
+        handler.hooks.on_skipped_bytes(&handler.peer, skipped);
+    }
+
+    let mut result = ConsumedFrames {
+        largest_frame: 0,
+        deferred_ledger_data: false,
+    };
+    let mut offset = 0;
+    state.frame_bytes = None;
+    while offset < buffer.len() {
+        match dispatch_available(&buffer[offset..], handler)? {
+            DispatchOutcome::Incomplete { hint } => {
+                if hint > 0 {
+                    state.frame_bytes = Some(buffer.len() - offset + hint);
+                }
+                break;
+            }
+            DispatchOutcome::Consumed {
+                consumed,
+                deferred_ledger_data,
+            } => {
+                // A frame handled from its header is consumed whole, the
+                // bytes yet to arrive included.
+                let buffered = consumed.min(buffer.len() - offset);
+                state.skip_bytes = consumed - buffered;
+                offset += buffered;
+                result.largest_frame = result.largest_frame.max(buffered);
+                result.deferred_ledger_data |= deferred_ledger_data;
+            }
+        }
+        // A charge may have disconnected the peer: no frame after it is
+        // handled.
+        if handler.peer.disconnect_requested() {
+            break;
+        }
+    }
+    buffer.drain(..offset);
+    Ok(result)
+}
+
+/// rippled `PeerImp::onReadMessage`'s release test and `rebuildReadBuffer`:
+/// once a large frame is consumed, or the capacity is well past what is
+/// still readable, move the readable bytes into a fresh buffer so the
+/// memory a large frame grew does not outlive it.
+fn release_read_buffer(buffer: &mut Vec<u8>, largest_frame: usize) {
+    debug_assert!(buffer.len() <= MAX_FRAME_BYTES);
+    let excess_capacity =
+        buffer.capacity() > READ_BUFFER_HIGH_WATER.max(READ_BUFFER_SLACK_FACTOR * buffer.len());
+    let drained_large_frame = largest_frame > READ_BUFFER_HIGH_WATER;
+    if excess_capacity || drained_large_frame {
+        let mut rebuilt = Vec::with_capacity(buffer.len());
+        rebuilt.extend_from_slice(buffer);
+        *buffer = rebuilt;
     }
 }
 
@@ -590,20 +726,33 @@ async fn wait_for_deferred_ledger_data(
     }
 }
 
-async fn read_message<R>(reader: &mut R, buffer: &mut Vec<u8>) -> Result<ReadOutcome, OverlayError>
+/// One read of at most `READ_BUFFER_BYTES` (rippled `kReadBufferBytes`).
+/// The buffer grows to the incomplete frame's declared size and no further,
+/// so a frame's bytes never take more than twice their size.
+async fn read_message<R>(
+    reader: &mut R,
+    buffer: &mut Vec<u8>,
+    frame_bytes: Option<usize>,
+) -> Result<ReadOutcome, OverlayError>
 where
     R: AsyncRead + Unpin,
 {
-    let mut chunk = [0u8; 65536];
+    let mut chunk = [0u8; READ_BUFFER_BYTES];
     let read = reader.read(&mut chunk).await.map_err(OverlayError::Io)?;
     if read == 0 {
         return Ok(ReadOutcome::EndOfStream);
     }
     tracing::trace!(target: "overlay", bytes = read, "Raw bytes received");
-    if buffer.len().saturating_add(read) > SESSION_RAW_BUFFER_CAPACITY {
+    let needed = buffer.len().saturating_add(read);
+    if needed > SESSION_RAW_BUFFER_CAPACITY {
         return Err(OverlayError::InvalidRequest(
             "session raw frame buffer exceeded its bounded capacity".to_owned(),
         ));
+    }
+    if needed > buffer.capacity() {
+        let doubled = buffer.capacity().saturating_mul(2).max(needed);
+        let target = frame_bytes.map_or(doubled, |frame| doubled.min(frame.max(needed)));
+        buffer.reserve_exact(target - buffer.len());
     }
     buffer.extend_from_slice(&chunk[..read]);
     Ok(ReadOutcome::Progress(read))
@@ -652,15 +801,19 @@ where
 async fn read_message_with_deadline<R>(
     reader: &mut R,
     buffer: &mut Vec<u8>,
+    frame_bytes: Option<usize>,
 ) -> Result<ReadOutcome, OverlayError>
 where
     R: AsyncRead + Unpin,
 {
-    timeout(READ_ACTIVITY_DEADLINE, read_message(reader, buffer))
-        .await
-        .map_err(|_| {
-            OverlayError::InvalidRequest("session read activity deadline exceeded".to_owned())
-        })?
+    timeout(
+        READ_ACTIVITY_DEADLINE,
+        read_message(reader, buffer, frame_bytes),
+    )
+    .await
+    .map_err(|_| {
+        OverlayError::InvalidRequest("session read activity deadline exceeded".to_owned())
+    })?
 }
 
 fn session_error(error: ProtocolMessageError) -> OverlayError {
@@ -711,6 +864,14 @@ mod tests {
     struct RecordingHooks {
         messages: Mutex<Vec<u16>>,
         closed: AtomicBool,
+        unknown_received: AtomicUsize,
+        skipped: AtomicUsize,
+        rejected: Mutex<
+            Vec<(
+                crate::message::RejectedSize,
+                crate::message::MessageRejection,
+            )>,
+        >,
     }
 
     impl PeerSessionHooks for RecordingHooks {
@@ -721,11 +882,29 @@ mod tests {
                 .push(message.message_type as u16);
         }
 
-        fn on_message_unknown(&self, _peer: &Arc<PeerImp>, message_type: u16) {
+        fn on_message_unknown(&self, _peer: &Arc<PeerImp>, message_type: u16, received: usize) {
             self.messages
                 .lock()
                 .expect("messages lock")
                 .push(message_type);
+            self.unknown_received.fetch_add(received, Ordering::SeqCst);
+        }
+
+        fn on_message_rejected(
+            &self,
+            _peer: &Arc<PeerImp>,
+            _message_type: u16,
+            size: crate::message::RejectedSize,
+            reason: crate::message::MessageRejection,
+        ) {
+            self.rejected
+                .lock()
+                .expect("rejected lock")
+                .push((size, reason));
+        }
+
+        fn on_skipped_bytes(&self, _peer: &Arc<PeerImp>, bytes: usize) {
+            self.skipped.fetch_add(bytes, Ordering::SeqCst);
         }
 
         fn on_session_closed(&self, _peer: &Arc<PeerImp>) {
@@ -816,11 +995,11 @@ mod tests {
             None,
         );
         remote
-            .write_all(&deferred.get_buffer(Compressed::Off))
+            .write_all(deferred.get_buffer(Compressed::Off))
             .await
             .expect("write deferred ledger data");
         remote
-            .write_all(&ping.get_buffer(Compressed::Off))
+            .write_all(ping.get_buffer(Compressed::Off))
             .await
             .expect("write ping behind deferred ledger data");
         remote.flush().await.expect("flush frames");
@@ -1122,6 +1301,145 @@ mod tests {
         let hooks: Arc<dyn PeerSessionHooks> = Arc::new(NoopPeerSessionHooks);
         let peer = peer(2);
         hooks.on_session_closed(&peer);
+    }
+
+    // === rippled 3.5.0 read loop (1571eeb04c, a12eb8a9b6, 47c3541eb5, a6a82fecf1) ===
+
+    fn unknown_frame_header(payload: u32) -> Vec<u8> {
+        let mut frame = payload.to_be_bytes().to_vec();
+        frame.extend(999u16.to_be_bytes());
+        frame
+    }
+
+    fn ping_frame(seq: u32) -> Vec<u8> {
+        Message::new(
+            ProtocolMessage::new(ProtocolPayload::Ping(TmPing {
+                r#type: 0,
+                seq: Some(seq),
+                ping_time: None,
+                net_time: None,
+            })),
+            None,
+        )
+        .get_buffer(Compressed::Off)
+        .to_vec()
+    }
+
+    #[test]
+    fn a_frame_handled_from_its_header_is_skipped_as_it_arrives() {
+        let hooks = Arc::new(RecordingHooks::default());
+        let mut handler = super::PeerSessionDispatch::new(peer(40), hooks.clone());
+        let mut state = super::ReadState::default();
+
+        // A 1 MiB frame of an unknown type: only its header and 10 bytes
+        // have arrived.
+        let mut buffer = unknown_frame_header(1 << 20);
+        buffer.extend([0u8; 10]);
+        super::consume_frames(&mut buffer, &mut state, &mut handler).expect("consume");
+        assert!(buffer.is_empty(), "nothing of the frame is kept");
+        assert_eq!(state.skip_bytes, (1 << 20) - 10);
+        assert_eq!(hooks.unknown_received.load(Ordering::SeqCst), 10);
+
+        // The rest arrives with a ping behind it.
+        buffer = vec![0u8; (1 << 20) - 10];
+        buffer.extend(ping_frame(7));
+        super::consume_frames(&mut buffer, &mut state, &mut handler).expect("consume");
+        assert_eq!(state.skip_bytes, 0);
+        assert_eq!(hooks.skipped.load(Ordering::SeqCst), (1 << 20) - 10);
+        assert!(buffer.is_empty());
+        assert_eq!(
+            *hooks.messages.lock().expect("messages"),
+            vec![999, ProtocolMessageType::MtPing as u16]
+        );
+    }
+
+    #[test]
+    fn an_oversized_frame_is_rejected_before_it_is_buffered() {
+        let hooks = Arc::new(RecordingHooks::default());
+        let mut handler = super::PeerSessionDispatch::new(peer(41), hooks.clone());
+        let mut state = super::ReadState::default();
+
+        // A TMValidation declared at 8 MiB, over its 64 KiB limit.
+        let mut buffer = (8u32 << 20).to_be_bytes().to_vec();
+        buffer.extend((ProtocolMessageType::MtValidation as u16).to_be_bytes());
+        buffer.extend([0u8; 100]);
+        super::consume_frames(&mut buffer, &mut state, &mut handler).expect("consume");
+        assert!(buffer.is_empty());
+        assert_eq!(state.skip_bytes, (8 << 20) - 100);
+        let rejected = hooks.rejected.lock().expect("rejected").clone();
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].0.received, 100);
+        assert_eq!(rejected[0].1, crate::message::MessageRejection::Oversized);
+    }
+
+    #[test]
+    fn an_incomplete_frame_reports_its_size_so_the_buffer_grows_to_it() {
+        let hooks = Arc::new(RecordingHooks::default());
+        let mut handler = super::PeerSessionDispatch::new(peer(42), hooks);
+        let mut state = super::ReadState::default();
+        let frame = ping_frame(1);
+        let mut buffer = frame[..frame.len() - 1].to_vec();
+        super::consume_frames(&mut buffer, &mut state, &mut handler).expect("consume");
+        assert_eq!(state.frame_bytes, Some(frame.len()));
+        assert_eq!(buffer.len(), frame.len() - 1);
+    }
+
+    #[test]
+    fn the_read_buffer_is_rebuilt_after_a_large_frame() {
+        // A drained 1 MiB frame leaves a buffer that held it.
+        let mut buffer = Vec::with_capacity(1 << 20);
+        buffer.extend([1u8; 3]);
+        super::release_read_buffer(&mut buffer, 1 << 20);
+        assert_eq!(buffer, vec![1u8; 3]);
+        assert!(buffer.capacity() < super::READ_BUFFER_HIGH_WATER);
+
+        // Excess capacity alone also releases it.
+        let mut buffer = Vec::with_capacity(1 << 20);
+        buffer.extend([2u8; 1000]);
+        super::release_read_buffer(&mut buffer, 0);
+        assert!(buffer.capacity() < super::READ_BUFFER_HIGH_WATER);
+
+        // Ordinary traffic keeps its one block.
+        let mut buffer = Vec::with_capacity(super::READ_BUFFER_BYTES);
+        buffer.extend([3u8; 100]);
+        super::release_read_buffer(&mut buffer, 200);
+        assert_eq!(buffer.capacity(), super::READ_BUFFER_BYTES);
+
+        // A frame still arriving is not released mid-delivery.
+        let mut buffer = Vec::with_capacity(4 << 20);
+        buffer.resize(3 << 20, 0);
+        super::release_read_buffer(&mut buffer, 0);
+        assert_eq!(buffer.capacity(), 4 << 20);
+    }
+
+    #[tokio::test]
+    async fn a_malformed_frame_is_charged_and_ends_the_session() {
+        let peer = peer(43);
+        let (local, mut remote) = duplex(1024);
+        let (_stop_requested, stop_rx) = watch::channel(false);
+        let session = PeerSessionStarter::new(Box::new(local), stop_rx);
+        let handle = session.start(
+            Arc::clone(&peer),
+            Arc::new(NoopPeerSessionHooks),
+            Arc::new(move |_peer_id: PeerId| {}),
+        );
+        // A first byte that is neither header form.
+        remote
+            .write_all(&[0x40, 0, 0, 0, 0, 0])
+            .await
+            .expect("write");
+        let result = timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("session ends")
+            .expect("join");
+        assert!(result.is_err());
+        let charges = peer.charges();
+        assert!(
+            charges
+                .iter()
+                .any(|(fee, context)| fee.cost() == 2_000 && context == "malformed frame"),
+            "{charges:?}"
+        );
     }
 }
 

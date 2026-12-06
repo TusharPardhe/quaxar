@@ -191,6 +191,28 @@ fn inbound_take_header_rejects_zero_account_hash_without_publishing_header_state
     );
 }
 
+/// rippled 3.5.0 0c90967606 `failOnUnusableHeader` in `takeHeader`.
+#[test]
+fn inbound_take_header_rejects_an_invalid_close_time_resolution() {
+    let mut header = sample_header(602, sample_hash(0x36), SHAMapHash::default());
+    header.close_time_resolution = 0;
+    let wanted_hash = calculate_ledger_hash(&header);
+    let mut inbound = InboundLedgerLocal::new(wanted_hash, 0);
+    let mut store = RecordingInboundStore::default();
+    let journal = RecordingJournal::default();
+
+    assert!(inbound.take_header_with_config_and_store(
+        &raw_header_bytes(&header),
+        &LedgerConfig::default(),
+        &mut store,
+        &journal,
+    ));
+    assert!(inbound.is_failed());
+    assert!(!inbound.planner_state().have_header);
+    assert!(inbound.ledger().is_none());
+    assert!(store.stored_headers.borrow().is_empty());
+}
+
 #[test]
 fn inbound_try_db_header_load_arms_cpp_owner_flags_and_synching() {
     let header = sample_header(600, sample_hash(0x35), SHAMapHash::default());
@@ -323,7 +345,13 @@ fn inbound_ledger_refuses_to_finalize_an_invalid_shamap() {
     tx_root.update_hash();
     let mut ledger = Ledger::from_maps(
         sample_header(604, state_root.get_hash(), tx_root.get_hash()),
-        SyncTree::from_root_with_type(state_root, SHAMapType::State, false, 604, SyncState::Invalid),
+        SyncTree::from_root_with_type(
+            state_root,
+            SHAMapType::State,
+            false,
+            604,
+            SyncState::Invalid,
+        ),
         SyncTree::from_root_with_type(
             tx_root,
             SHAMapType::Transaction,

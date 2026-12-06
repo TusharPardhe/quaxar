@@ -83,6 +83,9 @@ const INLINE_METHODS: &[&str] = &["ping", "random"];
 /// default; each port uses its configured `send_queue_limit`.
 pub const WS_SEND_QUEUE_LIMIT: usize = 100;
 
+#[path = "router_batch.rs"]
+mod batch;
+
 /// rippled `rpc::tuning::kMaxRequestSize`: largest HTTP body or WebSocket
 /// message that is parsed.
 const MAX_REQUEST_SIZE: usize = rpc::state::tuning::Tuning::MAX_REQUEST_SIZE as usize;
@@ -563,6 +566,50 @@ where
         Some(consumer)
     }
 
+    /// `admit` for one element of a batch: a consumer an earlier element
+    /// found over the drop threshold is refused without another
+    /// `disconnect()`, so a batch is charged `kFeeDrop` once per consumer.
+    fn admit_in_batch(
+        &self,
+        metadata: &RequestMetadata,
+        dropped: &mut Vec<Consumer>,
+    ) -> Option<Consumer> {
+        let consumer = self.request_consumer(metadata);
+        if rpc::is_unlimited(metadata.role) {
+            return Some(consumer);
+        }
+        if dropped.contains(&consumer) {
+            return None;
+        }
+        if consumer.disconnect_with_manager_journal() {
+            tracing::debug!(target: "server", client_ip = %metadata.remote_addr.ip(), "RPC client over the resource drop threshold");
+            dropped.push(consumer);
+            return None;
+        }
+        Some(consumer)
+    }
+
+    /// The request metadata an HTTP request's address and headers give.
+    fn http_request_metadata(
+        &self,
+        remote_addr: SocketAddr,
+        headers: &HeaderMap,
+    ) -> RequestMetadata {
+        let mut metadata = RequestMetadata::from_headers(remote_addr, headers);
+        metadata.local_addr = self
+            .config
+            .port_policy
+            .as_ref()
+            .map(|policy| policy.socket_addr);
+        metadata.forwarded_for = forwarded_for(headers).unwrap_or_default();
+        metadata.user = headers
+            .get("x-user")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        metadata
+    }
+
     /// The role of a request whose method or parameters could not be read:
     /// rippled `requestRole(Role::FORBID, port, Object, remote, user)`.
     fn unparsed_request_role(&self, metadata: &RequestMetadata) -> RpcRole {
@@ -611,12 +658,17 @@ where
         // observable downstream: both representations are sorted maps.
         // rippled `processRequest`: a body over `tuning::kMaxRequestSize`
         // is answered 400 like an unparsable one.
-        if body.len() > MAX_REQUEST_SIZE {
+        let request_metadata = server.http_request_metadata(remote_addr, &headers);
+        // rippled 3.5.0 (c26b553f02): a body that is too large or does not
+        // parse is charged kFeeMalformedRpc (`chargeMalformed(kNoParams)`).
+        let parsed = if body.len() > MAX_REQUEST_SIZE {
+            None
+        } else {
+            RawRequest::parse(&body).ok()
+        };
+        let Some(payload) = parsed else {
+            server.charge_malformed(&request_metadata, &JsonValue::Object(BTreeMap::new()));
             return StatusCode::BAD_REQUEST.into_response();
-        }
-        let payload = match RawRequest::parse(&body) {
-            Ok(v) => v,
-            Err(_) => return StatusCode::BAD_REQUEST.into_response(),
         };
         if let Some(policy) = server.config.port_policy.as_ref()
             && !policy.allow_http
@@ -625,6 +677,16 @@ where
         }
         if !authorized_http(&server.auth.config, &headers) {
             return StatusCode::FORBIDDEN.into_response();
+        }
+        // rippled `processRequest`: `"method": "batch"` runs the entries in
+        // `params` (rippled c26b553f02).
+        if let RawRequest::Object { fields, .. } = &payload
+            && matches!(fields.get("method"), Some(JsonValue::String(method)) if method == "batch")
+        {
+            let RawRequest::Object { fields, .. } = payload else {
+                unreachable!("matched above");
+            };
+            return server.handle_rippled_batch(request_metadata, fields).await;
         }
 
         // ETag derived from validated ledger hash — applied post-dispatch
@@ -637,18 +699,6 @@ where
             .map(|h| format!("\"{}\"", h));
         let mut etag_val = None;
 
-        let mut request_metadata = RequestMetadata::from_headers(remote_addr, &headers);
-        request_metadata.local_addr = server
-            .config
-            .port_policy
-            .as_ref()
-            .map(|policy| policy.socket_addr);
-        request_metadata.forwarded_for = forwarded_for(&headers).unwrap_or_default();
-        request_metadata.user = headers
-            .get("x-user")
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default()
-            .to_owned();
         let mut rpc_request = match JsonRpcEnvelope::try_from(payload) {
             Ok(value) => value,
             Err(response) => {
@@ -674,6 +724,8 @@ where
         let mut metadata = request_metadata;
         metadata.api_version = Self::api_version_from_params(&params);
         if metadata.api_version == protocol::API_INVALID_VERSION {
+            // rippled 3.5.0 (c26b553f02): `chargeMalformed(credentials)`.
+            server.charge_malformed(&metadata, &params);
             return invalid_api_version_http_reply();
         }
         // rippled `requestRole(roleRequired(apiVersion, betaRpcApi, method),
@@ -872,18 +924,7 @@ where
             .map(|h| format!("\"{}\"", h));
         let etag_val = validated_etag.clone();
 
-        let mut metadata = RequestMetadata::from_headers(remote_addr, &headers);
-        metadata.local_addr = server
-            .config
-            .port_policy
-            .as_ref()
-            .map(|policy| policy.socket_addr);
-        metadata.forwarded_for = forwarded_for(&headers).unwrap_or_default();
-        metadata.user = headers
-            .get("x-user")
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default()
-            .to_owned();
+        let metadata = server.http_request_metadata(remote_addr, &headers);
 
         if let Some(ref etag) = validated_etag
             && let Some(if_none_match) = headers.get(axum::http::header::IF_NONE_MATCH)
@@ -900,13 +941,24 @@ where
             return StatusCode::NOT_MODIFIED.into_response();
         }
 
-        if body.len() > MAX_REQUEST_SIZE {
-            return StatusCode::BAD_REQUEST.into_response();
-        }
-        let requests: Vec<Value> = match sonic_rs::from_slice(&body) {
-            Ok(v) => v,
-            Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+        // rippled 3.5.0 (c26b553f02), applied to quaxar's batch endpoint: a
+        // body that is too large or does not parse is charged
+        // kFeeMalformedRpc, and a batch holds at most 100 entries, for admin
+        // clients too.
+        let no_params = JsonValue::Object(BTreeMap::new());
+        let parsed = if body.len() > MAX_REQUEST_SIZE {
+            None
+        } else {
+            sonic_rs::from_slice::<Vec<Value>>(&body).ok()
         };
+        let Some(requests) = parsed else {
+            server.charge_malformed(&metadata, &no_params);
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        if requests.len() > batch::MAX_BATCH_ENTRIES {
+            server.charge_malformed(&metadata, &no_params);
+            return http_text_reply(StatusCode::BAD_REQUEST, "Batch has too many entries");
+        }
 
         if requests.is_empty() {
             return (
@@ -918,30 +970,41 @@ where
         }
 
         let mut responses = Vec::with_capacity(requests.len());
+        // Resource consumers an earlier element of this batch found over the
+        // drop threshold (rippled ebc499e908). Since rippled c26b553f02 the
+        // batch stops at the first such entry, so kFeeDrop is charged once.
+        let mut dropped_consumers = Vec::new();
         for payload in requests {
             let payload_echo = payload.clone();
             let mut rpc_request = match JsonRpcEnvelope::try_from(RawRequest::from_value(payload)) {
                 Ok(value) => value,
                 Err(_) => {
                     // rippled batch: a non-object entry is "Method not
-                    // found" (not charged); an object without a string
-                    // `method` is "Null method", charged kFeeMalformedRpc.
+                    // found", charged kFeeMalformedRpc since 3.5.0; the batch
+                    // stops if that drops the client. An object without a
+                    // string `method` is "Null method", charged
+                    // kFeeMalformedRpc.
                     if !payload_echo.is_object() {
+                        let dropped = server.charge_malformed_and_check_drop(&metadata, &no_params);
                         responses.push(serde_json::json!({
                             "request": payload_echo,
                             "error": json_rpc_error_object(BATCH_METHOD_NOT_FOUND, "Method not found"),
                         }));
+                        if dropped {
+                            break;
+                        }
                         continue;
                     }
                     let mut unparsed = metadata.clone();
                     unparsed.role = server.unparsed_request_role(&unparsed);
-                    let Some(consumer) = server.admit(&unparsed) else {
+                    let Some(consumer) = server.admit_in_batch(&unparsed, &mut dropped_consumers)
+                    else {
                         responses.push(batch_error_entry(
                             payload_echo,
                             BATCH_SERVER_OVERLOADED,
                             "Server is overloaded",
                         ));
-                        continue;
+                        break;
                     };
                     consumer.charge(rpc::resource::FEE_MALFORMED_RPC.clone());
                     responses.push(batch_error_entry(
@@ -962,7 +1025,13 @@ where
             let mut req_metadata = metadata.clone();
             req_metadata.api_version = Self::api_version_from_params(&params);
             if req_metadata.api_version == protocol::API_INVALID_VERSION {
+                // rippled 3.5.0: charged kFeeMalformedRpc; the batch stops if
+                // that drops the client.
+                let dropped = server.charge_malformed_and_check_drop(&req_metadata, &params);
                 responses.push(invalid_api_version_batch_item(&payload_echo));
+                if dropped {
+                    break;
+                }
                 continue;
             }
             req_metadata.role = request_role(
@@ -983,14 +1052,16 @@ where
             req_metadata.unlimited =
                 matches!(req_metadata.role, RpcRole::Admin | RpcRole::Identified);
             // rippled batch: one consumer per entry; an overloaded client
-            // gets `kServerOverloaded` for the entry.
-            let Some(consumer) = server.admit(&req_metadata) else {
+            // gets `kServerOverloaded` for the entry, and since 3.5.0 the
+            // batch stops there.
+            let Some(consumer) = server.admit_in_batch(&req_metadata, &mut dropped_consumers)
+            else {
                 responses.push(batch_error_entry(
                     payload_echo,
                     BATCH_SERVER_OVERLOADED,
                     "Server is overloaded",
                 ));
-                continue;
+                break;
             };
             if req_metadata.role == RpcRole::Forbid {
                 consumer.charge(rpc::resource::FEE_MALFORMED_RPC.clone());
@@ -1058,10 +1129,16 @@ where
                     return invalid_protocol_response(StatusCode::UNAUTHORIZED);
                 }
 
-                ws.on_upgrade(move |socket| async move {
-                    server.handle_ws_socket(socket, remote_addr, headers).await;
-                })
-                .into_response()
+                // rippled 3.5.0 c05e52edf5: the transport reads at most
+                // `kMaxRequestSize`, so a larger message is refused (close
+                // 1009) and never handed to the handler. Capping the frame
+                // too refuses an uncompressed frame from its header.
+                ws.max_message_size(MAX_REQUEST_SIZE)
+                    .max_frame_size(MAX_REQUEST_SIZE)
+                    .on_upgrade(move |socket| async move {
+                        server.handle_ws_socket(socket, remote_addr, headers).await;
+                    })
+                    .into_response()
             }
             Err(_) => {
                 if let Some(policy) = server.config.port_policy.as_ref()
@@ -1178,36 +1255,55 @@ where
             let Some(result) = next else {
                 break;
             };
-            let Ok(message) = result else {
-                break;
+            let message = match result {
+                Ok(message) => message,
+                Err(error) => {
+                    // A message over the read limit: rippled's transport
+                    // fails the read with close code 1009 and no reply.
+                    if is_message_too_big(error) {
+                        tracing::debug!(target: "server", client_ip = %remote_addr.ip(), "WebSocket message over the size limit; closing");
+                        close_sent = session
+                            .close_with(axum::extract::ws::close_code::SIZE, "")
+                            .await
+                            .is_ok();
+                    }
+                    break;
+                }
             };
 
             match message {
                 Message::Text(text) => {
                     // Single-pass SIMD parse straight into the protocol
-                    // representation (see RawRequest). rippled `onWSMessage`
-                    // rejects a message over `tuning::kMaxRequestSize` like
-                    // an unparsable one.
-                    let parsed = if text.len() > MAX_REQUEST_SIZE {
-                        Err(())
-                    } else {
-                        RawRequest::parse(text.as_bytes()).map_err(|_| ())
+                    // representation (see RawRequest). The transport has
+                    // already refused a message over `kMaxRequestSize`.
+                    let parsed = match RawRequest::parse(text.as_bytes()) {
+                        Ok(raw @ RawRequest::Object { .. }) => Some(raw),
+                        _ => None,
                     };
-                    let parsed = match parsed {
-                        Ok(v) => v,
-                        Err(_) => {
-                            let response = websocket_error_response(
-                                None,
-                                None,
-                                None,
-                                rpc::RpcErrorCode::BadSyntax,
-                                rpc::RpcErrorCode::BadSyntax.message(),
-                            );
-                            let _ = session
-                                .send_reply(sonic_rs::to_string(&response).unwrap_or_default())
-                                .await;
-                            continue;
+                    let Some(parsed) = parsed else {
+                        // rippled 3.5.0 `onWSMessage` (c05e52edf5): invalid
+                        // JSON, or JSON that is not an object, is answered
+                        // `jsonInvalid` with at most 256 bytes of the
+                        // request echoed, and charged kFeeMalformedRpc. The
+                        // reply is sent before the charge can close the
+                        // session.
+                        let response = json_invalid_ws_reply(&text);
+                        let _ = session
+                            .send_reply(sonic_rs::to_string(&response).unwrap_or_default())
+                            .await;
+                        consumer.charge(rpc::resource::FEE_MALFORMED_RPC.clone());
+                        if consumer.disconnect_with_manager_journal() {
+                            tracing::info!(target: "server", client_ip = %remote_addr.ip(), "WebSocket client over the resource drop threshold; disconnecting");
+                            close_sent = session
+                                .close_with(
+                                    axum::extract::ws::close_code::POLICY,
+                                    "threshold exceeded",
+                                )
+                                .await
+                                .is_ok();
+                            break;
                         }
+                        continue;
                     };
 
                     // rippled `processSession`: a consumer over the drop
@@ -1278,8 +1374,12 @@ where
                     metadata.unlimited =
                         matches!(metadata.role, RpcRole::Admin | RpcRole::Identified);
                     let api_version = metadata.api_version;
-                    let is_subscription =
-                        envelope.method == "subscribe" || envelope.method == "unsubscribe";
+                    // path_find keeps its request on the session (rippled
+                    // `InfoSub::setRequest`) and pushes updates to it, so it
+                    // needs the session like subscribe does.
+                    let is_subscription = envelope.method == "subscribe"
+                        || envelope.method == "unsubscribe"
+                        || envelope.method == "path_find";
 
                     let (reply, params, load_type) = if metadata.role == RpcRole::Forbid {
                         // rippled `processSession`: `loadType =
@@ -1595,6 +1695,42 @@ fn invalid_api_version_batch_item(request: &Value) -> Value {
         "request": request,
         "error": {"error": {"code": -32606, "message": "invalid_API_version"}},
     })
+}
+
+/// rippled `tuning::kMaxEchoedRequestSize`: the longest prefix of a rejected
+/// WebSocket request echoed back, in bytes.
+const MAX_ECHOED_REQUEST_SIZE: usize = 256;
+
+/// rippled `buffersToStringPrefix(buffers, kMaxEchoedRequestSize)`: at most
+/// `max` bytes of `text`, cut back to the start of a character that the cut
+/// would split.
+fn echoed_request_prefix(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut cut = max;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    &text[..cut]
+}
+
+/// rippled `onWSMessage` reply to a message that is not a JSON object:
+/// `{"type": "error", "error": "jsonInvalid", "value": <prefix>}`.
+fn json_invalid_ws_reply(text: &str) -> Value {
+    serde_json::json!({
+        "type": "error",
+        "error": "jsonInvalid",
+        "value": echoed_request_prefix(text, MAX_ECHOED_REQUEST_SIZE),
+    })
+}
+
+/// True if a WebSocket read failed because the message passed the read
+/// limit (tungstenite `CapacityError`, Beast `message_too_big`).
+fn is_message_too_big(error: axum::Error) -> bool {
+    use tokio_tungstenite::tungstenite::Error as WsError;
+    let inner = error.into_inner();
+    matches!(inner.downcast_ref::<WsError>(), Some(WsError::Capacity(_)))
 }
 
 /// rippled `ServerHandler::processSession` WebSocket error for an invalid
@@ -1999,7 +2135,9 @@ pub(crate) mod tests {
             RpcServer::<NoopDispatcher>::api_version_from_params(&JsonValue::Object(object))
         };
         assert_eq!(
-            RpcServer::<NoopDispatcher>::api_version_from_params(&JsonValue::Object(BTreeMap::new())),
+            RpcServer::<NoopDispatcher>::api_version_from_params(&JsonValue::Object(
+                BTreeMap::new()
+            )),
             1
         );
         assert_eq!(version(JsonValue::Unsigned(2)), 2);
@@ -2018,7 +2156,9 @@ pub(crate) mod tests {
                    "error": {"error": {"code": -32606, "message": "invalid_API_version"}}})
         );
         assert_eq!(
-            super::invalid_api_version_ws_reply(&json!({"command": "ping", "id": 7, "api_version": 9})),
+            super::invalid_api_version_ws_reply(
+                &json!({"command": "ping", "id": 7, "api_version": 9})
+            ),
             json!({"type": "response", "status": "error", "error": "invalid_API_version",
                    "id": 7, "api_version": 9,
                    "request": {"command": "ping", "id": 7, "api_version": 9}})

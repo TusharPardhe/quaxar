@@ -252,6 +252,25 @@ pub fn check_amm_precision_loss(
     }
 }
 
+/// rippled `checkLPTokenFloor` (291be0270e), given the pool balances that
+/// `ammPoolHolds(IgnoreFreeze, IgnoreAuth)` returns. The mirror of
+/// [`check_amm_precision_loss`] for a burn that leaves the pool unchanged
+/// (AMMBid): `tecAMM_FAILED` if
+/// `new_lp_token_balance < sqrt(amount * amount2) / LP_TOKEN_FLOOR_DIVISOR`,
+/// compared squared to avoid the square root.
+pub fn check_lp_token_floor(
+    amount: &STAmount,
+    amount2: &STAmount,
+    new_lp_token_balance: &STAmount,
+) -> protocol::Ter {
+    let floor_scaled = stamount_as_number(new_lp_token_balance)
+        * number_from_i64(i64::from(protocol::LP_TOKEN_FLOOR_DIVISOR));
+    if stamount_as_number(amount) * stamount_as_number(amount2) > floor_scaled * floor_scaled {
+        return protocol::Ter::TEC_AMM_FAILED;
+    }
+    protocol::Ter::TES_SUCCESS
+}
+
 pub fn solve_quadratic_eq_smallest(
     a: RuntimeNumber,
     b: RuntimeNumber,

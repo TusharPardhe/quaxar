@@ -26,6 +26,8 @@ struct SleAction {
 pub struct RawStateTable {
     items: BTreeMap<Uint256, SleAction>,
     drops_destroyed: XRPAmount,
+    /// rippled 7b22c26670 `erasedRuns_`.
+    erased_runs: super::erased_runs::ErasedRuns,
 }
 
 impl Default for RawStateTable {
@@ -43,6 +45,7 @@ impl RawStateTable {
         Self {
             items: BTreeMap::new(),
             drops_destroyed: XRPAmount::new(),
+            erased_runs: Default::default(),
         }
     }
 
@@ -62,20 +65,16 @@ impl RawStateTable {
         key: Uint256,
         last: Option<Uint256>,
     ) -> Result<Option<Uint256>, ViewError> {
-        let mut next = Some(key);
-
-        loop {
-            next = match next {
-                Some(current) => base.succ(current, last)?,
-                None => None,
-            };
-            let Some(candidate) = next else {
-                break;
-            };
-            if !matches!(self.items.get(&candidate), Some(entry) if entry.action == Action::Erase) {
-                break;
-            }
-        }
+        // Skip base keys erased here, using memoized runs of them (rippled
+        // 7b22c26670).
+        let mut next = self.erased_runs.skip_erased_base(
+            key,
+            last,
+            |current, last| base.succ(current, last),
+            |candidate| {
+                matches!(self.items.get(candidate), Some(entry) if entry.action == Action::Erase)
+            },
+        )?;
 
         for (overlay_key, entry) in self
             .items
@@ -156,6 +155,8 @@ impl RawStateTable {
                 );
             }
             Some(Action::Erase) => {
+                // Bringing an erased key back invalidates the memo.
+                self.erased_runs.clear();
                 self.items.insert(
                     *sle.key(),
                     SleAction {

@@ -56,6 +56,41 @@ fn protocol_sttx_rejects_too_short_serialized_payload() {
     assert_eq!(tx.get_txn_type(), TxType::PAYMENT);
 }
 
+/// rippled c1e6c265f6: kTxMaxSizeBytes is 918,744, the largest length the
+/// ledger VL encoder can write, instead of 1 MiB.
+#[test]
+fn protocol_sttx_max_size_is_tied_to_the_vl_encoder_limit() {
+    assert_eq!(protocol::TX_MAX_SIZE_BYTES, 918_744);
+    assert_eq!(
+        protocol::TX_MAX_SIZE_BYTES,
+        protocol::Serializer::MAX_VALUE_OF_LENGTH_FOR_3_BYTE_HEADER
+    );
+
+    // One byte over the limit is a length error, before any parsing.
+    let over = vec![0u8; protocol::TX_MAX_SIZE_BYTES + 1];
+    let error = STTx::try_from_serial_iter(&mut SerialIter::new(&over))
+        .expect_err("a payload over the limit must not parse");
+    assert_eq!(error, "Transaction length invalid");
+
+    // A payload between the new limit and the old 1 MiB limit was admitted
+    // before; it must now fail the length check too.
+    let old_limit = vec![0u8; 1024 * 1024];
+    let error = STTx::try_from_serial_iter(&mut SerialIter::new(&old_limit))
+        .expect_err("a 1 MiB payload must not parse");
+    assert_eq!(error, "Transaction length invalid");
+
+    // At the limit the length check passes and the parser runs.
+    let at = vec![0u8; protocol::TX_MAX_SIZE_BYTES];
+    let error = STTx::try_from_serial_iter(&mut SerialIter::new(&at))
+        .expect_err("zero bytes are not a transaction");
+    assert_ne!(error, "Transaction length invalid");
+
+    // Every transaction the parser admits can be VL-encoded (rawTxInsert).
+    let mut serializer = protocol::Serializer::default();
+    serializer.add_vl(&at);
+    assert_eq!(serializer.data().len(), protocol::TX_MAX_SIZE_BYTES + 3);
+}
+
 #[test]
 fn protocol_sttx_from_stobject_applies_transaction_template() {
     let source = account("1111111111111111111111111111111111111111");
@@ -328,5 +363,53 @@ fn mpt_issuance_set_round_trips_pinned_immutable_and_encryption_fields() {
     assert_eq!(
         parsed.get_field_vl(get_field_by_symbol("sfAuditorEncryptionKey")),
         auditor_key
+    );
+}
+
+fn payment_with_memo_bytes() -> Vec<u8> {
+    let mut tx = payment_tx(9);
+    let mut memo = STObject::make_inner_object(get_field_by_symbol("sfMemo"));
+    memo.set_field_vl(get_field_by_symbol("sfMemoData"), &[0x41, 0x42]);
+    let mut memos = protocol::STArray::new(get_field_by_symbol("sfMemos"));
+    memos.push_back(memo);
+    tx.set_field_array(get_field_by_symbol("sfMemos"), memos);
+    tx.get_serializer().data().to_vec()
+}
+
+/// rippled 3.5.0 de786eadd5: the transaction parser rejects a nested array
+/// or object that runs out of data before its end marker, and a top-level
+/// end-of-object marker now fails with STObject::set's message.
+#[test]
+fn protocol_sttx_rejects_missing_nested_end_markers() {
+    let bytes = payment_with_memo_bytes();
+    // sfMemos is the last field, so the blob ends with the Memo object's
+    // end-of-object (0xe1) and the array's end-of-array (0xf1) markers.
+    assert_eq!(&bytes[bytes.len() - 2..], &[0xe1, 0xf1]);
+    let parsed = STTx::try_from_serial_iter(&mut SerialIter::new(&bytes)).expect("well formed");
+    assert_eq!(parsed.get_txn_type(), TxType::PAYMENT);
+
+    let no_array_end = &bytes[..bytes.len() - 1];
+    assert_eq!(
+        STTx::try_from_serial_iter(&mut SerialIter::new(no_array_end))
+            .err()
+            .as_deref(),
+        Some("Missing end-of-array marker")
+    );
+
+    let no_object_end = &bytes[..bytes.len() - 2];
+    assert_eq!(
+        STTx::try_from_serial_iter(&mut SerialIter::new(no_object_end))
+            .err()
+            .as_deref(),
+        Some("Missing end-of-object marker")
+    );
+
+    let mut terminated = bytes.clone();
+    terminated.push(0xe1);
+    assert_eq!(
+        STTx::try_from_serial_iter(&mut SerialIter::new(&terminated))
+            .err()
+            .as_deref(),
+        Some("Illegal end-of-object marker in top-level object")
     );
 }

@@ -232,6 +232,20 @@ impl SField {
             && (with_signing_field || matches!(self.signing_field, IsSigning::Yes))
     }
 
+    /// rippled `SField::getElementField` (d7560e2c23): for an array field
+    /// declared with `ARRAY_SFIELD` in sfields.macro, the object field every
+    /// element must carry; `None` for an array declared with `UNTYPED_SFIELD`
+    /// (and for non-array fields).
+    pub fn element_field(self) -> Option<&'static SField> {
+        if self.field_type != SerializedTypeId::Array {
+            return None;
+        }
+        array_element_fields()
+            .iter()
+            .find(|(code, _)| *code == self.field_code)
+            .map(|(_, element)| *element)
+    }
+
     pub fn compare(f1: Self, f2: Self) -> i32 {
         if f1.field_code <= 0 || f2.field_code <= 0 {
             return 0;
@@ -397,6 +411,54 @@ impl RuntimeSFieldRegistry {
             .get(symbol_name)
             .map(|index| self.fields[*index])
     }
+}
+
+/// rippled 3.5.0 sfields.macro `ARRAY_SFIELD(sfName, code, sfElement, ...)`
+/// declarations (d7560e2c23), as (array symbol, element symbol). rippled also
+/// declares `sfXChainClaimAttestations` -> `sfXChainClaimProofSig` and
+/// `sfXChainCreateAccountAttestations` -> `sfXChainCreateAccountProofSig`;
+/// quaxar removed the XChainBridge fields, so a transaction carrying them
+/// cannot be parsed and those two entries have no field to attach to.
+const ARRAY_ELEMENT_FIELD_SPECS: &[(&str, &str)] = &[
+    ("sfSigners", "sfSigner"),
+    ("sfSignerEntries", "sfSignerEntry"),
+    ("sfTemplate", "sfTemplateEntry"),
+    ("sfMemos", "sfMemo"),
+    ("sfNFTokens", "sfNFToken"),
+    ("sfVoteSlots", "sfVoteEntry"),
+    ("sfAdditionalBooks", "sfBook"),
+    ("sfMajorities", "sfMajority"),
+    ("sfDisabledValidators", "sfDisabledValidator"),
+    ("sfPriceDataSeries", "sfPriceData"),
+    ("sfAuthAccounts", "sfAuthAccount"),
+    ("sfAuthorizeCredentials", "sfCredential"),
+    ("sfUnauthorizeCredentials", "sfCredential"),
+    ("sfAcceptedCredentials", "sfCredential"),
+    ("sfPermissions", "sfPermission"),
+    ("sfRawTransactions", "sfRawTransaction"),
+    ("sfBatchSigners", "sfBatchSigner"),
+];
+
+/// rippled `SField::kArrayElementField`, keyed by the array's field code.
+fn array_element_fields() -> &'static [(i32, &'static SField)] {
+    static TABLE: OnceLock<Vec<(i32, &'static SField)>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        ARRAY_ELEMENT_FIELD_SPECS
+            .iter()
+            .map(|(array, element)| {
+                let array = registry()
+                    .by_symbol(array)
+                    .unwrap_or_else(|| panic!("ARRAY_SFIELD {array} is not a known field"));
+                let element = registry().by_symbol(element).unwrap_or_else(|| {
+                    panic!("ARRAY_SFIELD element {element} is not a known field")
+                });
+                assert_eq!(array.field_type(), SerializedTypeId::Array);
+                // rippled XRPL_ASSERT: every declared element is an object field.
+                assert_eq!(element.field_type(), SerializedTypeId::Object);
+                (array.code(), element)
+            })
+            .collect()
+    })
 }
 
 static SFIELD_REGISTRY: OnceLock<SFieldRegistry> = OnceLock::new();

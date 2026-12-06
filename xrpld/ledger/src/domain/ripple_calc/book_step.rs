@@ -99,14 +99,17 @@ fn insert_sorted_amount(amounts: &mut Vec<STAmount>, amount: STAmount) {
     amounts.insert(index, amount);
 }
 
-/// rippled BookStep `sum` with `checkedStepAdd` (578224f2e6): `None` when an
-/// integral aggregate overflows. rippled throws FlowException(tecPATH_DRY).
-fn sum_sorted_amounts(amounts: &[STAmount], zero: &STAmount) -> Option<STAmount> {
+/// rippled BookStep `sum` with `checkedStepAdd` (578224f2e6, 5bdfe63291):
+/// `None` when an integral aggregate overflows, or an issued aggregate
+/// overflows and `check_iou` (fixCleanup3_5_0) is set. rippled throws
+/// FlowException(tecPATH_DRY).
+fn sum_sorted_amounts(amounts: &[STAmount], zero: &STAmount, check_iou: bool) -> Option<STAmount> {
     let Some((first, rest)) = amounts.split_first() else {
         return Some(zero.zeroed());
     };
-    rest.iter()
-        .try_fold(first.clone(), |sum, amount| protocol::checked_step_add(&sum, amount))
+    rest.iter().try_fold(first.clone(), |sum, amount| {
+        protocol::checked_step_add(&sum, amount, check_iou)
+    })
 }
 
 /// rippled `BookStep` `qualityThreshold(lobQuality)`. Only
@@ -187,6 +190,49 @@ fn offer_owner_authorized<V: ApplyView>(
             crate::mptoken_helpers::MPTAuthType::Weak,
         )
         .map(|ter| ter == Ter::TES_SUCCESS),
+    }
+}
+
+/// rippled OfferStream `lpTokenPoolAssets` (9660c6069a): the pool assets of
+/// a book side that is an AMM's LPToken, resolved once per step. `Ok(None)`
+/// for any other asset or without fixCleanup3_5_0; `Err` (tecINTERNAL) if the
+/// LPToken issuer's AMM is missing.
+type LpTokenPoolAssets = Result<Option<(Asset, Asset)>, Ter>;
+
+fn lp_token_pool_assets<V: ApplyView>(
+    view: &V,
+    asset: Asset,
+) -> Result<LpTokenPoolAssets, ViewError> {
+    if !view.rules().enabled(&protocol::fix_cleanup_3_5_0()) {
+        return Ok(Ok(None));
+    }
+    match asset {
+        Asset::Issue(issue) if !issue.native() => {
+            crate::mptoken_helpers::get_lp_token_pool_assets(view, &issue)
+        }
+        _ => Ok(Ok(None)),
+    }
+}
+
+/// rippled OfferStream `lpTokenAuthorized` (9660c6069a, 0641a6607a): the
+/// owner of an offer on an LPToken book side must be authorized for both
+/// pool assets, judged in the strand's base view (`cancelView_`).
+fn lp_token_offer_owner_authorized<V: ApplyView>(
+    view: &V,
+    owner: &AccountID,
+    pool_assets: &LpTokenPoolAssets,
+) -> Result<bool, ViewError> {
+    match pool_assets {
+        Err(_) => Ok(false),
+        Ok(None) => Ok(true),
+        Ok(Some(pool_assets)) => {
+            let cancel_view = crate::StrandBaseView::new(view);
+            Ok(crate::mptoken_helpers::check_lp_token_pool_authorization(
+                &cancel_view,
+                owner,
+                pool_assets,
+            )? == Ter::TES_SUCCESS)
+        }
     }
 }
 
@@ -424,6 +470,12 @@ pub struct BookStepOptions<'a> {
     pub strand_deliver: Option<Asset>,
     /// BookOfferCrossingStep checks its local threshold only on default path.
     pub enforce_quality_threshold: bool,
+    /// The reverse pass runs with an unbounded input (a flow strand's
+    /// `revImp`). rippled's `revImp` limits an IOU offer by output only, so
+    /// the input sum can exceed the representable range (rippled 5bdfe63291:
+    /// `checkedStepAdd` then fails the strand). Without it the input is
+    /// capped at the caller's `max_in`.
+    pub reverse_input_unbounded: bool,
 }
 
 /// Execute a book step using the historical call signature. New flow code
@@ -461,6 +513,7 @@ pub fn execute_book_step<V: ApplyView>(
             strand_dst: taker,
             strand_deliver: Some(max_out.asset()),
             enforce_quality_threshold: true,
+            reverse_input_unbounded: false,
         },
     )
 }
@@ -475,6 +528,15 @@ pub fn execute_book_step_with_options<V: ApplyView>(
     options: BookStepOptions<'_>,
 ) -> BookStepResult {
     let reverse_input = options.reverse_input.as_ref().unwrap_or(max_in);
+    // An IOU input is never limited by a flow strand's reverse pass.
+    let consumption_pass = match (options.pass, book.r#in) {
+        (BookStepPass::Reverse, Asset::Issue(issue))
+            if options.reverse_input_unbounded && !issue.native() =>
+        {
+            BookStepPass::OutputOnly
+        }
+        (pass, _) => pass,
+    };
     let owner_pays_transfer_fee = options.owner_pays_transfer_fee;
     let taker = options.taker;
     let quality_threshold = options.quality_threshold;
@@ -509,6 +571,52 @@ pub fn execute_book_step_with_options<V: ApplyView>(
             }
         }};
     }
+    // rippled 7307ec8041: with more than one strand active the strands were
+    // ranked by the raw book tip, and a ranked strand fills only at that
+    // quality. `perm_removed` mirrors `!offers.permToRemove().empty()`.
+    let strands_ranked =
+        amm_context.multi_path() && view.rules().enabled(&protocol::fix_cleanup_3_5_0());
+    let mut perm_removed = false;
+    let mut raw_tip_quality: Option<Quality> = None;
+    let mut ranked_quality: Option<Quality> = None;
+    // `offers.permRmOffer(key)`.
+    macro_rules! record_perm {
+        ($offer_sle:expr) => {{
+            perm_removed = true;
+            if let Some(removable) = &self_cross_cancellation {
+                removable.record(*$offer_sle.key());
+            }
+        }};
+    }
+    // OfferStream removes an unfunded or tiny reduced offer permanently only
+    // when the owner's funds equal those in the strand's base view
+    // (`ownerFundsUnchanged`). The permanent set itself is resolved when the
+    // strand ends; a ranked strand needs to know now whether it grew.
+    macro_rules! record_if_funding_unchanged {
+        ($offer_sle:expr, $owner:expr, $taker_gets:expr, $funds:expr) => {{
+            if strands_ranked && !perm_removed {
+                let mut base = crate::StrandBaseView::new(&*view);
+                match get_owner_funds(&mut base, $owner, $taker_gets) {
+                    Ok(base_funds) => {
+                        if base_funds == *$funds {
+                            perm_removed = true;
+                        }
+                    }
+                    Err(_) => {
+                        return BookStepResult {
+                            amount_in: total_in,
+                            amount_out: total_out,
+                            offers_consumed,
+                            ter: Ter::TEF_BAD_LEDGER,
+                        };
+                    }
+                }
+            }
+            if let Some(removable) = &self_cross_cancellation {
+                removable.record_if_funding_unchanged(*$offer_sle.key(), $funds.clone());
+            }
+        }};
+    }
     // rippled #8468 `tryConsumeOffer`: under MPTokensV2 an overflow while
     // consuming an offer fails the strand with FlowException(tecINTERNAL);
     // without it the exception propagates as before.
@@ -535,9 +643,11 @@ pub fn execute_book_step_with_options<V: ApplyView>(
         }};
     }
     // rippled FlowException(tecPATH_DRY) from checkedStepAdd on overflow.
+    // 5bdfe63291: issued-currency sums are checked only under fixCleanup3_5_0.
+    let check_iou = view.rules().enabled(&protocol::fix_cleanup_3_5_0());
     macro_rules! sum_or_dry {
         ($amounts:expr, $zero:expr) => {{
-            match sum_sorted_amounts($amounts, $zero) {
+            match sum_sorted_amounts($amounts, $zero, check_iou) {
                 Some(sum) => sum,
                 None => {
                     return BookStepResult {
@@ -582,6 +692,46 @@ pub fn execute_book_step_with_options<V: ApplyView>(
                 ter,
             };
         }
+    }
+
+    // rippled 9660c6069a: TOfferStreamBase resolves each LPToken book side
+    // when the stream is constructed.
+    let (lp_token_in, lp_token_out) = match (
+        lp_token_pool_assets(view, book.r#in),
+        lp_token_pool_assets(view, book.out),
+    ) {
+        (Ok(lp_in), Ok(lp_out)) => (lp_in, lp_out),
+        _ => {
+            return BookStepResult {
+                amount_in: total_in,
+                amount_out: total_out,
+                offers_consumed,
+                ter: Ter::TEF_BAD_LEDGER,
+            };
+        }
+    };
+    let lp_token_check = view.rules().enabled(&protocol::fix_cleanup_3_5_0());
+    macro_rules! lp_token_owner_authorized_or_return {
+        ($owner:expr) => {{
+            if !lp_token_check {
+                true
+            } else {
+                match (
+                    lp_token_offer_owner_authorized(view, $owner, &lp_token_in),
+                    lp_token_offer_owner_authorized(view, $owner, &lp_token_out),
+                ) {
+                    (Ok(authorized_in), Ok(authorized_out)) => authorized_in && authorized_out,
+                    _ => {
+                        return BookStepResult {
+                            amount_in: total_in,
+                            amount_out: total_out,
+                            offers_consumed,
+                            ter: Ter::TEF_BAD_LEDGER,
+                        };
+                    }
+                }
+            }
+        }};
     }
 
     let strand_dst = effective_strand_dst(options.strand_dst, taker);
@@ -643,6 +793,11 @@ pub fn execute_book_step_with_options<V: ApplyView>(
                 };
             }
         };
+        // rippled 7307ec8041 `rawTipQuality_`: the quality of the first
+        // directory entry stepped over, usable offer or not.
+        if raw_tip_quality.is_none() {
+            raw_tip_quality = Some(entry.quality());
+        }
         let traversed = match entry {
             TraversedBookEntry::Offer(offer) => offer,
             TraversedBookEntry::Missing {
@@ -669,17 +824,13 @@ pub fn execute_book_step_with_options<V: ApplyView>(
         if offer_sle.is_field_present(sf("sfExpiration"))
             && offer_sle.get_field_u32(sf("sfExpiration")) <= view.parent_close_time().as_seconds()
         {
-            if let Some(removable) = &self_cross_cancellation {
-                removable.record(*offer_sle.key());
-            }
+            record_perm!(offer_sle);
             remove_offer_or_return!(&offer_sle);
             offers_consumed += 1;
             continue;
         }
         if taker_pays.signum() <= 0 || taker_gets.signum() <= 0 {
-            if let Some(removable) = &self_cross_cancellation {
-                removable.record(*offer_sle.key());
-            }
+            record_perm!(offer_sle);
             remove_offer_or_return!(&offer_sle);
             offers_consumed += 1;
             continue;
@@ -697,9 +848,15 @@ pub fn execute_book_step_with_options<V: ApplyView>(
             }
         };
         if input_deep_frozen {
-            if let Some(removable) = &self_cross_cancellation {
-                removable.record(*offer_sle.key());
-            }
+            record_perm!(offer_sle);
+            remove_offer_or_return!(&offer_sle);
+            offers_consumed += 1;
+            continue;
+        }
+        // rippled 9660c6069a/0641a6607a: an owner not authorized for an
+        // LPToken's pool assets may neither receive nor give the LPToken.
+        if !lp_token_owner_authorized_or_return!(&offer_owner) {
+            record_perm!(offer_sle);
             remove_offer_or_return!(&offer_sle);
             offers_consumed += 1;
             continue;
@@ -739,9 +896,7 @@ pub fn execute_book_step_with_options<V: ApplyView>(
                 }
             };
             if !offer_in_domain {
-                if let Some(removable) = &self_cross_cancellation {
-                    removable.record(*offer_sle.key());
-                }
+                record_perm!(offer_sle);
                 remove_offer_or_return!(&offer_sle);
                 offers_consumed += 1;
                 continue;
@@ -759,9 +914,7 @@ pub fn execute_book_step_with_options<V: ApplyView>(
             }
         };
         if owner_funds.signum() <= 0 {
-            if let Some(removable) = &self_cross_cancellation {
-                removable.record_if_funding_unchanged(*offer_sle.key(), owner_funds.clone());
-            }
+            record_if_funding_unchanged!(offer_sle, &offer_owner, &taker_gets, &owner_funds);
             remove_offer_or_return!(&offer_sle);
             offers_consumed += 1;
             continue;
@@ -776,17 +929,13 @@ pub fn execute_book_step_with_options<V: ApplyView>(
         ) {
             SmallOfferDisposition::Keep => {}
             SmallOfferDisposition::RemoveIfFundingUnchanged => {
-                if let Some(removable) = &self_cross_cancellation {
-                    removable.record_if_funding_unchanged(*offer_sle.key(), owner_funds.clone());
-                }
+                record_if_funding_unchanged!(offer_sle, &offer_owner, &taker_gets, &owner_funds);
                 remove_offer_or_return!(&offer_sle);
                 offers_consumed += 1;
                 continue;
             }
             SmallOfferDisposition::RemovePermanently => {
-                if let Some(removable) = &self_cross_cancellation {
-                    removable.record(*offer_sle.key());
-                }
+                record_perm!(offer_sle);
                 remove_offer_or_return!(&offer_sle);
                 offers_consumed += 1;
                 continue;
@@ -811,13 +960,30 @@ pub fn execute_book_step_with_options<V: ApplyView>(
         TraversedBookEntry::Offer(offer) => Some(offer.quality),
         TraversedBookEntry::Missing { .. } => None,
     });
+    // rippled 7307ec8041: the stream removed the tip offers it stepped over
+    // and the first usable offer is in a worse directory than the raw tip the
+    // strand was ranked by (`staleTip`), or it removed every offer it stepped
+    // over. The AMM alone fills at the ranked quality; the order book offers
+    // wait for the next pass, once the removals are applied and the strands
+    // are ranked again.
+    let stale_tip = strands_ranked
+        && perm_removed
+        && clob_tip.is_some()
+        && raw_tip_quality.is_some()
+        && raw_tip_quality != clob_tip;
+    let ranked_tip_removed = strands_ranked && perm_removed && clob_tip.is_none();
+    let amm_lob_quality = if stale_tip || ranked_tip_removed {
+        raw_tip_quality
+    } else {
+        clob_tip
+    };
     let amm_generation_quality = amm_target_quality(
-        clob_tip,
+        amm_lob_quality,
         quality_threshold,
         amm_context.multi_path(),
         options.owner_pays_transfer_fee,
     );
-    let mut stop_before_clob = false;
+    let mut stop_before_clob = stale_tip;
     let amm_offer = if book.domain.is_none() && remaining_in.signum() > 0 && total_out < *max_out {
         match get_amm_offer(view, book, amm_generation_quality, &amm_context) {
             Ok(offer) => offer,
@@ -834,6 +1000,8 @@ pub fn execute_book_step_with_options<V: ApplyView>(
         None
     };
     if let Some(amm_offer) = amm_offer {
+        // execOffer records the first offer's quality as the ranked quality.
+        ranked_quality.get_or_insert(amm_offer.quality());
         // `BookStep::execOffer` applies the same owner-authorization gate to
         // real offers and synthetic AMM offers.  An AMM trust line can exist
         // without the issuer having authorized it after `lsfRequireAuth` is
@@ -867,7 +1035,7 @@ pub fn execute_book_step_with_options<V: ApplyView>(
             // tryAMM -> execOffer). Mirror that exactly, including fwdImp's
             // reverse-cache reconciliation and the strict input-cap pin.
             let mut consumption = compute_amm_consumption(
-                options.pass,
+                consumption_pass,
                 &remaining_in,
                 &remaining_out,
                 &amm_offer,
@@ -962,14 +1130,21 @@ pub fn execute_book_step_with_options<V: ApplyView>(
     // rippled BookStep::forEachOffer wraps the per-offer crossing arithmetic
     // in `try { ... } catch (std::overflow_error&) { if (MPTokensV2) {
     // removeOffer(); return true; } throw; }`.
+    // rippled 2e915e0476: the catch also removes the offer under
+    // fixCleanup3_5_0 when the overflow happens before the revImp/fwdImp
+    // callback runs (an IOU offer priced at the limit of the representable
+    // range on a book whose input issuer charges a transfer fee). Once the
+    // callback was entered the exception propagates as before.
     let crossing_overflow_removes_offer =
         view.rules().enabled(&protocol::feature_id("MPTokensV2"));
+    let pre_callback_overflow_removes_offer =
+        crossing_overflow_removes_offer || view.rules().enabled(&protocol::fix_cleanup_3_5_0());
     macro_rules! catch_crossing_overflow {
-        ($offer_sle:expr, $attempted_before:expr, $body:expr) => {
+        ($offer_sle:expr, $attempted_before:expr, $removes:expr, $body:expr) => {
             match basics::contract::try_catch(|| $body) {
                 Ok(value) => value,
                 Err(payload) => {
-                    if crossing_overflow_removes_offer
+                    if $removes
                         && basics::contract::exception_kind(payload.as_ref()).is_overflow()
                     {
                         tracing::trace!(
@@ -977,9 +1152,7 @@ pub fn execute_book_step_with_options<V: ApplyView>(
                             offer = %$offer_sle.key(),
                             "Removing offer with overflowing amount calculation"
                         );
-                        if let Some(removable) = &self_cross_cancellation {
-                            removable.record(*$offer_sle.key());
-                        }
+                        record_perm!($offer_sle);
                         remove_offer_or_return!(&$offer_sle);
                         if !$attempted_before {
                             first_quality = None;
@@ -1052,17 +1225,13 @@ pub fn execute_book_step_with_options<V: ApplyView>(
                 && offer_sle.get_field_u32(sf("sfExpiration"))
                     <= view.parent_close_time().as_seconds()
             {
-                if let Some(removable) = &self_cross_cancellation {
-                    removable.record(*offer_sle.key());
-                }
+                record_perm!(offer_sle);
                 remove_offer_or_return!(&offer_sle);
                 offers_consumed += 1;
                 continue;
             }
             if taker_pays.signum() <= 0 || taker_gets.signum() <= 0 {
-                if let Some(removable) = &self_cross_cancellation {
-                    removable.record(*offer_sle.key());
-                }
+                record_perm!(offer_sle);
                 remove_offer_or_return!(&offer_sle);
                 offers_consumed += 1;
                 continue;
@@ -1080,9 +1249,18 @@ pub fn execute_book_step_with_options<V: ApplyView>(
                 }
             };
             if input_deep_frozen {
-                if let Some(removable) = &self_cross_cancellation {
-                    removable.record(*offer_sle.key());
+                record_perm!(offer_sle);
+                remove_offer_or_return!(&offer_sle);
+                if !offer_attempted {
+                    first_quality = None;
                 }
+                offers_consumed += 1;
+                continue;
+            }
+            // rippled 9660c6069a/0641a6607a: OfferStream removes the offer of
+            // an owner not authorized for an LPToken's pool assets.
+            if !lp_token_owner_authorized_or_return!(&offer_owner) {
+                record_perm!(offer_sle);
                 remove_offer_or_return!(&offer_sle);
                 if !offer_attempted {
                     first_quality = None;
@@ -1125,9 +1303,7 @@ pub fn execute_book_step_with_options<V: ApplyView>(
                     }
                 };
                 if !offer_in_domain {
-                    if let Some(removable) = &self_cross_cancellation {
-                        removable.record(*offer_sle.key());
-                    }
+                    record_perm!(offer_sle);
                     remove_offer_or_return!(&offer_sle);
                     offers_consumed += 1;
                     continue;
@@ -1148,9 +1324,7 @@ pub fn execute_book_step_with_options<V: ApplyView>(
                 }
             };
             if owner_funds.signum() <= 0 {
-                if let Some(removable) = &self_cross_cancellation {
-                    removable.record_if_funding_unchanged(*offer_sle.key(), owner_funds.clone());
-                }
+                record_if_funding_unchanged!(offer_sle, &offer_owner, &taker_gets, &owner_funds);
                 remove_offer_or_return!(&offer_sle);
                 if !offer_attempted {
                     first_quality = None;
@@ -1173,9 +1347,7 @@ pub fn execute_book_step_with_options<V: ApplyView>(
             ) {
                 SmallOfferDisposition::Keep => {}
                 SmallOfferDisposition::RemoveIfFundingUnchanged => {
-                    if let Some(removable) = &self_cross_cancellation {
-                        removable.record_if_funding_unchanged(*offer_sle.key(), owner_funds.clone());
-                    }
+                    record_if_funding_unchanged!(offer_sle, &offer_owner, &taker_gets, &owner_funds);
                     remove_offer_or_return!(&offer_sle);
                     if !offer_attempted {
                         first_quality = None;
@@ -1184,9 +1356,7 @@ pub fn execute_book_step_with_options<V: ApplyView>(
                     continue;
                 }
                 SmallOfferDisposition::RemovePermanently => {
-                    if let Some(removable) = &self_cross_cancellation {
-                        removable.record(*offer_sle.key());
-                    }
+                    record_perm!(offer_sle);
                     remove_offer_or_return!(&offer_sle);
                     if !offer_attempted {
                         first_quality = None;
@@ -1205,6 +1375,9 @@ pub fn execute_book_step_with_options<V: ApplyView>(
             // the stream advances to a second quality after an offer attempt.
             if !accepts_step_quality(&mut first_quality, offer_quality) {
                 break;
+            }
+            if ranked_quality.is_none() {
+                ranked_quality = first_quality;
             }
 
             // BookOfferCrossingStep::limitSelfCrossQuality runs after stream
@@ -1230,9 +1403,7 @@ pub fn execute_book_step_with_options<V: ApplyView>(
                 // next tip, and a later self offer that rippled never reaches
                 // gets removed (testnet fork 21351203). `apply_to` skips keys
                 // already erased by the applied flow.
-                if let Some(cancellations) = &self_cross_cancellation {
-                    cancellations.record(*offer_sle.key());
-                }
+                record_perm!(offer_sle);
                 if !offer_attempted {
                     first_quality = None;
                 }
@@ -1256,9 +1427,7 @@ pub fn execute_book_step_with_options<V: ApplyView>(
                 }
             };
             if !owner_authorized {
-                if let Some(removable) = &self_cross_cancellation {
-                    removable.record(*offer_sle.key());
-                }
+                record_perm!(offer_sle);
                 remove_offer_or_return!(&offer_sle);
                 if !offer_attempted {
                     first_quality = None;
@@ -1286,9 +1455,7 @@ pub fn execute_book_step_with_options<V: ApplyView>(
                 }
             };
             if !owner_mpt_dex_allowed {
-                if let Some(removable) = &self_cross_cancellation {
-                    removable.record(*offer_sle.key());
-                }
+                record_perm!(offer_sle);
                 remove_offer_or_return!(&offer_sle);
                 if !offer_attempted {
                     first_quality = None;
@@ -1342,11 +1509,20 @@ pub fn execute_book_step_with_options<V: ApplyView>(
             };
             // Transfer-rate, owner-funds and limit arithmetic: the start of
             // rippled's forEachOffer try block, before `offerAttempted = true`.
+            // `callback_entered` is set once the arithmetic rippled runs
+            // before the callback (transfer rates and the owner-funds limit)
+            // has succeeded.
+            let callback_entered = std::cell::Cell::new(false);
             let mut consumption = catch_crossing_overflow!(
                 offer_sle,
                 attempted_before_offer,
-                compute_offer_consumption(
-                    options.pass,
+                if callback_entered.get() {
+                    crossing_overflow_removes_offer
+                } else {
+                    pre_callback_overflow_removes_offer
+                },
+                compute_offer_consumption_tracked(
+                    consumption_pass,
                     &remaining_in,
                     &remaining_out,
                     &taker_pays,
@@ -1357,8 +1533,15 @@ pub fn execute_book_step_with_options<V: ApplyView>(
                     ofr_in_rate,
                     ofr_out_rate,
                     fix_reduced_offers_v2,
+                    &callback_entered,
                 )
             );
+            // rippled 7307ec8041: a ranked strand fills only at the quality it
+            // was ranked by. This usable offer is in a worse directory than
+            // offers removed ahead of it, so it waits for the next pass.
+            if strands_ranked && first_quality != ranked_quality && perm_removed {
+                break;
+            }
 
             // rippled's revImp/fwdImp callbacks have no zero-amount exit. In
             // the forward pass the last sliver of input can buy 0 of the
@@ -1408,6 +1591,7 @@ pub fn execute_book_step_with_options<V: ApplyView>(
                     let reverse_limited = catch_crossing_overflow!(
                         offer_sle,
                         true,
+                        crossing_overflow_removes_offer,
                         compute_offer_consumption(
                             BookStepPass::OutputOnly,
                             &remaining_in,
@@ -2388,7 +2572,7 @@ pub(crate) fn book_quality_upper_bound<V: ApplyView>(
         (None, None) => return Ok(None),
     };
 
-    Ok(Some(adjust_quality_with_fees(
+    adjusted_tip_quality(
         view,
         book,
         quality,
@@ -2398,7 +2582,51 @@ pub(crate) fn book_quality_upper_bound<V: ApplyView>(
         previous_redeems,
         strand_dst,
         strand_deliver,
-    )?))
+    )
+}
+
+/// rippled `BookStep::adjustedTipQuality` (2e915e0476): the tip quality
+/// composed with the transfer rates, or `None` under fixCleanup3_5_0 when
+/// the composition leaves the representable range (an offer priced at the
+/// limit of the range on a book whose input issuer charges a transfer fee),
+/// so the strand is not ranked on it. Nothing can be delivered through such
+/// an offer; it is removed when a step walks into it. Without the amendment
+/// the overflow propagates as before.
+#[allow(clippy::too_many_arguments)]
+fn adjusted_tip_quality<V: ApplyView>(
+    view: &mut V,
+    book: &Book,
+    offer_quality: Quality,
+    is_amm: bool,
+    amm_multi_path: bool,
+    owner_pays_transfer_fee: bool,
+    previous_redeems: bool,
+    strand_dst: &AccountID,
+    strand_deliver: Asset,
+) -> Result<Option<Quality>, ViewError> {
+    let fix_cleanup_3_5_0 = view.rules().enabled(&protocol::fix_cleanup_3_5_0());
+    match basics::contract::try_catch(|| {
+        adjust_quality_with_fees(
+            view,
+            book,
+            offer_quality,
+            is_amm,
+            amm_multi_path,
+            owner_pays_transfer_fee,
+            previous_redeems,
+            strand_dst,
+            strand_deliver,
+        )
+    }) {
+        Ok(quality) => quality.map(Some),
+        Err(payload)
+            if fix_cleanup_3_5_0
+                && basics::contract::exception_kind(payload.as_ref()).is_overflow() =>
+        {
+            Ok(None)
+        }
+        Err(payload) => basics::contract::rethrow(payload),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2438,18 +2666,22 @@ pub(crate) fn book_quality_function<V: ApplyView>(
             return Ok(None);
         };
         if offer.multi_path {
+            let Some(quality) = adjusted_tip_quality(
+                view,
+                book,
+                offer.quality(),
+                true,
+                true,
+                owner_pays_transfer_fee,
+                previous_redeems,
+                strand_dst,
+                strand_deliver,
+            )?
+            else {
+                return Ok(None);
+            };
             return Ok(Some(QualityFunction::from_quality(
-                adjust_quality_with_fees(
-                    view,
-                    book,
-                    offer.quality(),
-                    true,
-                    true,
-                    owner_pays_transfer_fee,
-                    previous_redeems,
-                    strand_dst,
-                    strand_deliver,
-                )?,
+                quality,
                 QualityFunctionClobLikeTag,
             )));
         }
@@ -2479,20 +2711,18 @@ pub(crate) fn book_quality_function<V: ApplyView>(
         Ok(Some(qf))
     } else {
         match clob {
-            Some(quality) => Ok(Some(QualityFunction::from_quality(
-                adjust_quality_with_fees(
-                    view,
-                    book,
-                    quality,
-                    false,
-                    false,
-                    owner_pays_transfer_fee,
-                    previous_redeems,
-                    strand_dst,
-                    strand_deliver,
-                )?,
-                QualityFunctionClobLikeTag,
-            ))),
+            Some(quality) => Ok(adjusted_tip_quality(
+                view,
+                book,
+                quality,
+                false,
+                false,
+                owner_pays_transfer_fee,
+                previous_redeems,
+                strand_dst,
+                strand_deliver,
+            )?
+            .map(|quality| QualityFunction::from_quality(quality, QualityFunctionClobLikeTag))),
             None => Ok(None),
         }
     }
@@ -3003,6 +3233,7 @@ fn offer_is_funded(owner: &AccountID, taker_gets: &STAmount) -> bool {
 ///   If funds < ownerGives: recompute from available funds
 ///   If remaining_out < stpAmt.out: recompute from requested output
 ///   If remaining_in < stpAmt.in: recompute from remaining input
+#[allow(clippy::too_many_arguments)]
 fn compute_offer_consumption(
     pass: BookStepPass,
     remaining_in: &STAmount,
@@ -3015,6 +3246,40 @@ fn compute_offer_consumption(
     transfer_rate_in: u32,
     transfer_rate_out: u32,
     fix_reduced_offers_v2: bool,
+) -> OfferConsumption {
+    compute_offer_consumption_tracked(
+        pass,
+        remaining_in,
+        remaining_out,
+        taker_pays,
+        taker_gets,
+        owner_funds,
+        offer_is_funded,
+        offer_quality,
+        transfer_rate_in,
+        transfer_rate_out,
+        fix_reduced_offers_v2,
+        &std::cell::Cell::new(false),
+    )
+}
+
+/// [`compute_offer_consumption`], setting `callback_entered` once the part
+/// rippled's `forEachOffer` computes before invoking the revImp/fwdImp
+/// callback (transfer rates and the owner-funds limit) has succeeded.
+#[allow(clippy::too_many_arguments)]
+fn compute_offer_consumption_tracked(
+    pass: BookStepPass,
+    remaining_in: &STAmount,
+    remaining_out: &STAmount,
+    taker_pays: &STAmount,
+    taker_gets: &STAmount,
+    owner_funds: &STAmount,
+    offer_is_funded: bool,
+    offer_quality: Quality,
+    transfer_rate_in: u32,
+    transfer_rate_out: u32,
+    fix_reduced_offers_v2: bool,
+    callback_entered: &std::cell::Cell<bool>,
 ) -> OfferConsumption {
     let ofr_in = taker_pays.clone();
     let ofr_out = taker_gets.clone();
@@ -3050,6 +3315,8 @@ fn compute_offer_consumption(
         actual_ofr_out = limited.out;
         stp_in = mul_ratio_amount(&actual_ofr_in, transfer_rate_in, QUALITY_ONE, true);
     }
+
+    callback_entered.set(true);
 
     // rippled revImp limits output then input. fwdImp limits input only;
     // reconciliation invokes only limitStepOut before comparing required input.
@@ -3899,11 +4166,11 @@ mod tests {
         insert_sorted_amount(&mut saved, dust);
 
         assert_ne!(
-            sum_sorted_amounts(&saved, &large.zeroed()).expect("no overflow"),
+            sum_sorted_amounts(&saved, &large.zeroed(), true).expect("no overflow"),
             processing_order
         );
         assert_eq!(
-            sum_sorted_amounts(&saved, &large.zeroed()).expect("no overflow"),
+            sum_sorted_amounts(&saved, &large.zeroed(), true).expect("no overflow"),
             amount(1_000_000_000_000_001, -15)
         );
     }

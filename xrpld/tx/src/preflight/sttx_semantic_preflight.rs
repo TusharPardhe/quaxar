@@ -133,7 +133,7 @@ fn validate_sttx_transaction_preflight_with_rules_inner(
         return flags;
     }
 
-    let common = validate_sttx_common_transactor_preflight(tx);
+    let common = validate_sttx_common_transactor_preflight(tx, rules);
     if !is_tes_success(common) {
         return common;
     }
@@ -153,6 +153,15 @@ fn validate_sttx_transaction_preflight_with_rules_inner(
     let sponsor = validate_sttx_sponsor_preflight(tx, rules);
     if !is_tes_success(sponsor) {
         return sponsor;
+    }
+
+    // rippled d7560e2c23: the last check of Transactor::preflight1. Every
+    // array element must be wrapped in the element field its array declares.
+    if rules.enabled(&protocol::fix_cleanup_3_5_0())
+        && let Err(reason) = protocol::is_array_element_okay(tx)
+    {
+        tracing::debug!(target: "tx", %reason, "preflight1");
+        return Ter::TEM_MALFORMED;
     }
 
     // Transactor::invokePreflight runs the universal amount walk after
@@ -667,6 +676,18 @@ fn validate_sttx_sponsor_preflight(tx: &STTx, rules: &Rules) -> NotTec {
     {
         return Ter::TEM_MALFORMED;
     }
+    // rippled ae2c8c62c4 / c2b95e777c: the SponsorSignature keys, checked as
+    // an inner signature object unless this is a Batch inner transaction.
+    if has_sponsor_signature {
+        let result = crate::preflight_check_signing_keys(
+            &tx.get_field_object(sponsor_signature),
+            rules,
+            !tx.is_flag(INNER_BATCH_TRANSACTION_FLAG),
+        );
+        if !is_tes_success(result) {
+            return result;
+        }
+    }
     Ter::TES_SUCCESS
 }
 
@@ -730,7 +751,7 @@ fn validate_sttx_change_preflight(tx: &STTx, rules: &Rules, node_network_id: u32
     result.unwrap_or(Ter::TEM_UNKNOWN)
 }
 
-fn validate_sttx_common_transactor_preflight(tx: &STTx) -> NotTec {
+fn validate_sttx_common_transactor_preflight(tx: &STTx, rules: &Rules) -> NotTec {
     let account = get_field_by_symbol("sfAccount");
     if tx.get_account_id(account).is_zero() {
         return Ter::TEM_BAD_SRC_ACCOUNT;
@@ -745,12 +766,9 @@ fn validate_sttx_common_transactor_preflight(tx: &STTx) -> NotTec {
         return Ter::TEM_BAD_FEE;
     }
 
-    let signing_pub_key = tx.get_field_vl(get_field_by_symbol("sfSigningPubKey"));
-    let signing_key =
-        crate::run_preflight_check_signing_key(crate::TransactorPreflightSigningKeyFacts {
-            signing_pub_key_is_empty: signing_pub_key.is_empty(),
-            signing_pub_key_type_known: protocol::PublicKey::from_slice(&signing_pub_key).is_ok(),
-        });
+    // rippled ae2c8c62c4 preflightCheckSigningKeys: SigningPubKey and every
+    // Signers[].SigningPubKey.
+    let signing_key = crate::preflight_check_signing_keys(tx, rules, false);
     if !is_tes_success(signing_key) {
         return signing_key;
     }
@@ -917,7 +935,7 @@ fn validate_sttx_typed_semantic_preflight(
                 tx.get_field_u32(get_field_by_symbol("sfOfferSequence")),
             )
         }),
-        TxType::PAYCHAN_CREATE => validate_payment_channel_create_preflight(tx),
+        TxType::PAYCHAN_CREATE => validate_payment_channel_create_preflight(tx, rules),
         TxType::PAYCHAN_FUND => validate_payment_channel_fund_preflight(tx, rules),
         TxType::PAYCHAN_CLAIM => validate_payment_channel_claim_preflight(tx, rules),
         TxType::CHECK_CREATE => validate_check_create_preflight(tx),
@@ -934,7 +952,7 @@ fn validate_sttx_typed_semantic_preflight(
         }
         TxType::ESCROW_CREATE => validate_escrow_create_preflight(tx, rules),
         TxType::ESCROW_FINISH => validate_escrow_finish_preflight(tx, rules),
-        TxType::ACCOUNT_SET => validate_account_set_preflight(tx),
+        TxType::ACCOUNT_SET => validate_account_set_preflight(tx, rules),
         TxType::TRUST_SET => validate_trust_set_preflight(tx, rules),
         TxType::SIGNER_LIST_SET => validate_signer_list_set_preflight(tx, rules),
         TxType::NFTOKEN_MINT => validate_nftoken_mint_preflight(tx, rules),
@@ -1425,14 +1443,29 @@ fn validate_delegate_set_preflight(tx: &STTx, rules: &Rules) -> NotTec {
 }
 
 fn validate_ledger_state_fix_preflight(tx: &STTx, rules: &Rules) -> NotTec {
-    crate::run_ledger_state_fix_preflight_facts(crate::LedgerStateFixPreflightFacts {
-        fix_type: crate::LedgerStateFixType::from(
-            tx.get_field_u16(get_field_by_symbol("sfLedgerFixType")),
-        ),
+    let fix_type =
+        crate::LedgerStateFixType::from(tx.get_field_u16(get_field_by_symbol("sfLedgerFixType")));
+    let result = crate::run_ledger_state_fix_preflight_facts(crate::LedgerStateFixPreflightFacts {
+        fix_type,
         owner_present: tx.is_field_present(get_field_by_symbol("sfOwner")),
         book_directory_present: tx.is_field_present(get_field_by_symbol("sfBookDirectory")),
         fix_cleanup_3_2_0_enabled: rules.enabled(&protocol::feature_id("fixCleanup3_2_0")),
-    })
+    });
+    if !is_tes_success(result) {
+        return result;
+    }
+    // rippled b397cccaf2: under fixCleanup3_5_0 a zero BookDirectory, which
+    // can never identify a ledger entry, is temINVALID. This is the last
+    // check in LedgerStateFix::preflight.
+    if fix_type == crate::LedgerStateFixType::BookExchangeRate
+        && rules.enabled(&protocol::fix_cleanup_3_5_0())
+        && tx
+            .get_field_h256(get_field_by_symbol("sfBookDirectory"))
+            .is_zero()
+    {
+        return Ter::TEM_INVALID;
+    }
+    Ter::TES_SUCCESS
 }
 
 fn validate_mpt_issuance_create_preflight(tx: &STTx, rules: &Rules) -> NotTec {
@@ -1863,11 +1896,12 @@ fn validate_loan_set_preflight(tx: &STTx, rules: &Rules) -> NotTec {
         &adapted,
         rules.enabled(&protocol::feature_batch_v1_1()),
         |signature| {
-            let key = signature.get_field_vl(field("sfSigningPubKey"));
-            crate::run_preflight_check_signing_key(crate::TransactorPreflightSigningKeyFacts {
-                signing_pub_key_is_empty: key.is_empty(),
-                signing_pub_key_type_known: protocol::PublicKey::from_slice(&key).is_ok(),
-            })
+            // rippled ae2c8c62c4 / c2b95e777c preflightCheckSigningKeys.
+            crate::preflight_check_signing_keys(
+                signature,
+                rules,
+                !tx.is_flag(INNER_BATCH_TRANSACTION_FLAG),
+            )
         },
         || optional_data_len(tx, "sfData").is_none_or(|len| len == 0 || len <= 256),
         || number("sfLoanServiceFee").is_none_or(|value| value.signum() >= 0),
@@ -1882,7 +1916,24 @@ fn validate_loan_set_preflight(tx: &STTx, rules: &Rules) -> NotTec {
         || rate_valid("sfOverpaymentFee"),
         || rate_valid("sfLateInterestRate"),
         || rate_valid("sfCloseInterestRate"),
-        || rate_valid("sfOverpaymentInterestRate"),
+        || {
+            // rippled cea79d0174: right after the OverpaymentInterestRate range
+            // check, and with the same temINVALID, fixCleanup3_5_0 rejects a
+            // tfLoanOverpayment loan whose overpayment interest and fee
+            // together take 100% or more of every overpayment. Both rates are
+            // range-checked, so the sum cannot overflow.
+            let rate = |name: &'static str| {
+                if present(name) {
+                    u64::from(tx.get_field_u32(field(name)))
+                } else {
+                    0
+                }
+            };
+            rate_valid("sfOverpaymentInterestRate")
+                && !(rules.enabled(&protocol::fix_cleanup_3_5_0())
+                    && tx.get_flags() & protocol::LOAN_OVERPAYMENT_FLAG != 0
+                    && rate("sfOverpaymentInterestRate") + rate("sfOverpaymentFee") >= 100_000)
+        },
         || !present("sfPaymentTotal") || tx.get_field_u32(field("sfPaymentTotal")) > 0,
         || interval.is_none_or(|value| value >= 60),
         || {
@@ -2276,19 +2327,29 @@ fn validate_escrow_finish_preflight(tx: &STTx, _rules: &Rules) -> NotTec {
 }
 
 /// `EscrowFinish::preflightSigValidated`: after signature validation, a
-/// condition that failed the fulfillment comparison is DER-parsed under
-/// fixCleanup3_5_0. Pre-amendment keeps the cached-invalid behavior.
+/// condition and fulfillment that failed the comparison are DER-parsed
+/// under fixCleanup3_5_0. Pre-amendment keeps the cached-invalid behavior.
 pub fn validate_escrow_finish_condition_after_signature(tx: &STTx, rules: &Rules) -> NotTec {
-    // rippled checks only when both Condition and Fulfillment are present; a
-    // malformed condition always fails the fulfillment check, so it always
-    // carries the cached invalid flag.
+    // rippled checks only when both Condition and Fulfillment are present. A
+    // malformed condition or fulfillment always fails checkCondition, so it
+    // always carries the cached invalid flag.
     let condition = get_field_by_symbol("sfCondition");
+    let fulfillment = get_field_by_symbol("sfFulfillment");
     if rules.enabled(&protocol::fix_cleanup_3_5_0())
         && tx.is_field_present(condition)
-        && tx.is_field_present(get_field_by_symbol("sfFulfillment"))
-        && protocol::crypto::conditions::deserialize_condition(&tx.get_field_vl(condition)).is_err()
+        && tx.is_field_present(fulfillment)
     {
-        return Ter::TEM_MALFORMED;
+        if protocol::crypto::conditions::deserialize_condition(&tx.get_field_vl(condition)).is_err()
+        {
+            return Ter::TEM_MALFORMED;
+        }
+        // rippled 89ebe442cf: a fulfillment that does not deserialize
+        // (including an oversized one) is temMALFORMED too.
+        if protocol::crypto::conditions::deserialize_fulfillment(&tx.get_field_vl(fulfillment))
+            .is_err()
+        {
+            return Ter::TEM_MALFORMED;
+        }
     }
     Ter::TES_SUCCESS
 }
@@ -2633,7 +2694,17 @@ fn validate_payment_preflight_with_rules(tx: &STTx, rules: &Rules) -> NotTec {
                 .is_none_or(|value| value <= &amount),
         },
         || Ter::TES_SUCCESS,
-        || ledger::credential_helpers::check_fields(tx, rules),
+        || {
+            // rippled 17d7dd302c: after the DeliverMin checks and before
+            // credentials::checkFields.
+            if rules.enabled(&protocol::fix_cleanup_3_5_0())
+                && has_paths
+                && !tx.get_field_path_set(paths_field).is_canonical()
+            {
+                return Ter::TEM_BAD_PATH;
+            }
+            ledger::credential_helpers::check_fields(tx, rules)
+        },
         || Ter::TES_SUCCESS,
     )
 }
@@ -2709,7 +2780,7 @@ fn validate_account_delete_preflight(tx: &STTx, rules: &Rules) -> NotTec {
     )
 }
 
-fn validate_payment_channel_create_preflight(tx: &STTx) -> NotTec {
+fn validate_payment_channel_create_preflight(tx: &STTx, rules: &Rules) -> NotTec {
     let account = get_field_by_symbol("sfAccount");
     let amount_field = get_field_by_symbol("sfAmount");
     let destination = get_field_by_symbol("sfDestination");
@@ -2726,7 +2797,11 @@ fn validate_payment_channel_create_preflight(tx: &STTx) -> NotTec {
         amount_is_xrp: amount.native(),
         amount_positive: amount.signum() > 0,
         tx_account_is_destination: tx.get_account_id(account) == tx.get_account_id(destination),
-        public_key_valid: protocol::PublicKey::from_slice(&tx.get_field_vl(public_key)).is_ok(),
+        // rippled ae2c8c62c4: a weak Ed25519 key is temMALFORMED under
+        // fixCleanup3_5_0, at the same point as an unknown key type.
+        public_key_valid: protocol::PublicKey::from_slice(&tx.get_field_vl(public_key)).is_ok()
+            && !(rules.enabled(&protocol::fix_cleanup_3_5_0())
+                && protocol::is_weak_ed25519_key(&tx.get_field_vl(public_key))),
     })
 }
 
@@ -2806,8 +2881,19 @@ fn validate_payment_channel_claim_preflight(tx: &STTx, rules: &Rules) -> NotTec 
                     channel_key: tx.get_field_h256(channel_field),
                     authorized_amount_drops: authorized_amount,
                 },
-                public_key_type_valid: public_key.is_some(),
+                // rippled ae2c8c62c4: a weak Ed25519 key is temMALFORMED
+                // under fixCleanup3_5_0, right after the key-type check.
+                public_key_type_valid: public_key.is_some_and(|key| {
+                    !(rules.enabled(&protocol::fix_cleanup_3_5_0())
+                        && protocol::is_weak_ed25519_key(key.as_bytes()))
+                }),
             });
+    // rippled 1ab0d42203: under fixCleanup3_5_0 a PublicKey without a
+    // Signature is temMALFORMED. It follows the tfClose/tfRenew check and,
+    // with no Signature, the next check is the credential fields.
+    let public_key_without_signature = rules.enabled(&protocol::fix_cleanup_3_5_0())
+        && tx.is_field_present(public_key_field)
+        && signature.is_none();
 
     crate::run_payment_channel_claim_preflight(
         crate::PaymentChannelClaimPreflightFacts {
@@ -2832,7 +2918,13 @@ fn validate_payment_channel_claim_preflight(tx: &STTx, rules: &Rules) -> NotTec 
                     protocol::sign::verify(public_key, message, signature)
                 })
         },
-        || ledger::credential_helpers::check_fields(tx, rules),
+        || {
+            if public_key_without_signature {
+                Ter::TEM_MALFORMED
+            } else {
+                ledger::credential_helpers::check_fields(tx, rules)
+            }
+        },
     )
 }
 
@@ -2984,7 +3076,7 @@ fn validate_escrow_create_preflight(tx: &STTx, rules: &Rules) -> NotTec {
     crate::run_escrow_create_sttx_preflight(tx, rules)
 }
 
-fn validate_account_set_preflight(tx: &STTx) -> NotTec {
+fn validate_account_set_preflight(tx: &STTx, rules: &Rules) -> NotTec {
     crate::run_account_set_preflight(crate::AccountSetPreflightFacts {
         tx_flags: tx.get_flags(),
         set_flag: tx.get_field_u32(get_field_by_symbol("sfSetFlag")),
@@ -3004,6 +3096,10 @@ fn validate_account_set_preflight(tx: &STTx) -> NotTec {
                 &tx.get_field_vl(get_field_by_symbol("sfMessageKey")),
             )
             .is_ok(),
+        // rippled ae2c8c62c4: a weak Ed25519 MessageKey is temMALFORMED
+        // under fixCleanup3_5_0.
+        message_key_is_weak: rules.enabled(&protocol::fix_cleanup_3_5_0())
+            && protocol::is_weak_ed25519_key(&tx.get_field_vl(get_field_by_symbol("sfMessageKey"))),
         domain_len: tx
             .is_field_present(get_field_by_symbol("sfDomain"))
             .then(|| tx.get_field_vl(get_field_by_symbol("sfDomain")).len()),
@@ -4408,6 +4504,151 @@ mod escrow_finish_cleanup_3_5_tests {
             ),
             Ter::TES_SUCCESS,
             "rippled checks the condition only alongside a fulfillment"
+        );
+    }
+}
+
+/// rippled 3.5.0 17d7dd302c (Payment temBAD_PATH) and d7560e2c23
+/// (preflight1 temMALFORMED), both gated on fixCleanup3_5_0.
+#[cfg(test)]
+mod cleanup_3_5_0_array_and_path_tests {
+    use super::validate_sttx_transaction_preflight_with_rules;
+    use protocol::{
+        AccountID, Currency, IOUAmount, Issue, Rules, STAmount, STArray, STObject, STPath,
+        STPathElement, STPathSet, STTx, Ter, TxType, XRPAmount, get_field_by_symbol,
+    };
+
+    fn sf(name: &str) -> &'static protocol::SField {
+        get_field_by_symbol(name)
+    }
+
+    fn rules(fix: bool) -> Rules {
+        if fix {
+            Rules::new([protocol::fix_cleanup_3_5_0()])
+        } else {
+            Rules::new(std::iter::empty())
+        }
+    }
+
+    fn payment(init: impl FnOnce(&mut STObject)) -> STTx {
+        STTx::new(TxType::PAYMENT, |tx| {
+            tx.set_account_id(sf("sfAccount"), AccountID::from_array([0xA1; 20]));
+            tx.set_account_id(sf("sfDestination"), AccountID::from_array([0xA2; 20]));
+            tx.set_field_amount(
+                sf("sfFee"),
+                STAmount::from_xrp_amount(XRPAmount::from_drops(10)),
+            );
+            tx.set_field_u32(sf("sfSequence"), 1);
+            init(tx);
+        })
+    }
+
+    fn usd(field: &'static protocol::SField) -> STAmount {
+        STAmount::from_iou_amount(
+            field,
+            IOUAmount::from_parts(1, 0).expect("IOU"),
+            Issue::new(
+                Currency::from_array([0x55; 20]),
+                AccountID::from_array([0xB3; 20]),
+            ),
+        )
+    }
+
+    fn iou_payment_with_paths(paths: STPathSet) -> STTx {
+        payment(|tx| {
+            tx.set_field_amount(sf("sfAmount"), usd(sf("sfAmount")));
+            tx.set_field_amount(
+                sf("sfSendMax"),
+                STAmount::from_xrp_amount(XRPAmount::from_drops(100)),
+            );
+            tx.set_field_path_set(sf("sfPaths"), paths);
+        })
+    }
+
+    #[test]
+    fn payment_non_canonical_path_is_tem_bad_path_only_with_fix_cleanup_3_5_0() {
+        let hop = STPathElement::from_optionals(
+            None,
+            Some(Currency::from_array([0x55; 20]).into()),
+            Some(AccountID::from_array([0xB3; 20])),
+        );
+        let mut canonical = STPathSet::new(sf("sfPaths"));
+        canonical.push_back(STPath::from_vec(vec![hop.clone()]));
+        let mut non_canonical = STPathSet::new(sf("sfPaths"));
+        non_canonical.push_back(STPath::from_vec(vec![hop, STPathElement::new()]));
+
+        for fix in [false, true] {
+            assert_eq!(
+                validate_sttx_transaction_preflight_with_rules(
+                    &iou_payment_with_paths(canonical.clone()),
+                    &rules(fix)
+                ),
+                Ter::TES_SUCCESS
+            );
+        }
+        assert_eq!(
+            validate_sttx_transaction_preflight_with_rules(
+                &iou_payment_with_paths(non_canonical.clone()),
+                &rules(false)
+            ),
+            Ter::TES_SUCCESS,
+            "pre-amendment preflight admits a TypeNone path element"
+        );
+        assert_eq!(
+            validate_sttx_transaction_preflight_with_rules(
+                &iou_payment_with_paths(non_canonical),
+                &rules(true)
+            ),
+            Ter::TEM_BAD_PATH
+        );
+    }
+
+    #[test]
+    fn preflight1_wrong_array_element_is_tem_malformed_only_with_fix_cleanup_3_5_0() {
+        let xrp_payment = |memos: Option<STArray>| {
+            payment(|tx| {
+                tx.set_field_amount(
+                    sf("sfAmount"),
+                    STAmount::from_xrp_amount(XRPAmount::from_drops(1)),
+                );
+                if let Some(memos) = memos {
+                    tx.set_field_array(sf("sfMemos"), memos);
+                }
+            })
+        };
+        let mut good = STArray::new(sf("sfMemos"));
+        let mut memo = STObject::make_inner_object(sf("sfMemo"));
+        memo.set_field_vl(sf("sfMemoData"), &[0x01]);
+        good.push_back(memo);
+        let mut bad = STArray::new(sf("sfMemos"));
+        let mut signer = STObject::make_inner_object(sf("sfSigner"));
+        signer.set_account_id(sf("sfAccount"), AccountID::from_array([0xC1; 20]));
+        bad.push_back(signer);
+
+        for fix in [false, true] {
+            assert_eq!(
+                validate_sttx_transaction_preflight_with_rules(&xrp_payment(None), &rules(fix)),
+                Ter::TES_SUCCESS
+            );
+            assert_eq!(
+                validate_sttx_transaction_preflight_with_rules(
+                    &xrp_payment(Some(good.clone())),
+                    &rules(fix)
+                ),
+                Ter::TES_SUCCESS
+            );
+        }
+        assert_eq!(
+            validate_sttx_transaction_preflight_with_rules(
+                &xrp_payment(Some(bad.clone())),
+                &rules(false)
+            ),
+            Ter::TES_SUCCESS,
+            "pre-amendment preflight does not look at array elements"
+        );
+        assert_eq!(
+            validate_sttx_transaction_preflight_with_rules(&xrp_payment(Some(bad)), &rules(true)),
+            Ter::TEM_MALFORMED
         );
     }
 }

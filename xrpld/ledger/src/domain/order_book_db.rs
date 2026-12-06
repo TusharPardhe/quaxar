@@ -77,10 +77,24 @@ pub enum OrderBookSetupResult {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OrderBookUpdateResult {
     PathfindingDisabled,
-    ElidedPendingLater { pending_seq: u32 },
+    ElidedPendingLater {
+        pending_seq: u32,
+    },
     HaltedStopping,
-    MissingNode { hash: SHAMapHash },
-    Updated { seq: u32, book_count: usize },
+    MissingNode {
+        hash: SHAMapHash,
+    },
+    /// rippled 463779a158: reading an entry failed in the middle of the scan
+    /// (the outer `catch (std::exception)`); the update is abandoned and the
+    /// next `setup()` rebuilds.
+    UnreadableEntry,
+    /// `skipped` counts state items that could not be parsed. rippled skips
+    /// them and resets `seq_` to 0 so the next `setup()` rebuilds.
+    Updated {
+        seq: u32,
+        book_count: usize,
+        skipped: usize,
+    },
 }
 
 type DomainKey = (Asset, Domain);
@@ -207,7 +221,12 @@ impl OrderBookDB {
 
         let mut book_count = 0usize;
         let mut halted = false;
-        let visit_result = ledger.visit_state_sles_while(&mut |sle| {
+        // rippled 463779a158: an entry that can't be parsed is skipped rather
+        // than failing the update; a failure while reading a parsed entry
+        // abandons the update.
+        let mut skipped = 0usize;
+        let mut unreadable = false;
+        let visit_result = ledger.visit_state_entries_while(&mut |entry| {
             if runtime.is_stopping() {
                 journal.info("Update halted because the process is stopping");
                 self.seq.store(0, Ordering::SeqCst);
@@ -215,12 +234,40 @@ impl OrderBookDB {
                 return false;
             }
 
-            book_count += add_order_books_from_sle(sle, &mut next_state);
-            true
+            let sle = match entry {
+                Ok(sle) => sle,
+                Err(key) => {
+                    journal.warn(&format!(
+                        "Skipping an unreadable entry in {}: {}",
+                        ledger_seq, key
+                    ));
+                    skipped += 1;
+                    return true;
+                }
+            };
+            match basics::contract::try_catch(|| add_order_books_from_sle(sle, &mut next_state)) {
+                Ok(count) => {
+                    book_count += count;
+                    true
+                }
+                Err(payload) => {
+                    journal.warn(&format!(
+                        "Unreadable entry in {} during update: {}",
+                        ledger_seq,
+                        basics::contract::exception_message(payload.as_ref())
+                    ));
+                    unreadable = true;
+                    false
+                }
+            }
         });
 
         if halted {
             return OrderBookUpdateResult::HaltedStopping;
+        }
+        if unreadable {
+            self.seq.store(0, Ordering::SeqCst);
+            return OrderBookUpdateResult::UnreadableEntry;
         }
 
         if let Err(err) = visit_result {
@@ -257,10 +304,16 @@ impl OrderBookDB {
             *state = next_state;
         }
 
+        // A skipped entry may have been a book, so let the next setup() rebuild.
+        if skipped != 0 {
+            self.seq.store(0, Ordering::SeqCst);
+        }
+
         runtime.notify_new_order_book_db();
         OrderBookUpdateResult::Updated {
             seq: ledger_seq,
             book_count,
+            skipped,
         }
     }
 

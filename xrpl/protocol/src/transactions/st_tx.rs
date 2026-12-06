@@ -26,8 +26,10 @@ use crate::{
     get_field_by_symbol, to_base58, verify, xrp_account,
 };
 
-const TX_MIN_SIZE_BYTES: i32 = 32;
-const TX_MAX_SIZE_BYTES: i32 = 1024 * 1024;
+const TX_MIN_SIZE_BYTES: i32 = crate::base::protocol::TX_MIN_SIZE_BYTES as i32;
+// rippled c1e6c265f6: a transaction the parser admits must be one the
+// ledger's rawTxInsert can VL-encode.
+const TX_MAX_SIZE_BYTES: i32 = crate::base::protocol::TX_MAX_SIZE_BYTES as i32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SignatureRole {
@@ -227,8 +229,8 @@ impl STTx {
     }
 
     /// rippled `STTx(SerialIter&)`: returns the exception text rippled throws
-    /// ("Transaction length invalid", STObject/STArray parse errors,
-    /// "Transaction contains an object terminator", or applyTemplate's
+    /// ("Transaction length invalid", STObject/STArray parse errors such as
+    /// "Illegal end-of-object marker in top-level object", or applyTemplate's
     /// FieldErr) instead of a transaction.
     pub fn try_from_serial_iter(sit: &mut SerialIter<'_>) -> Result<Self, String> {
         let length = sit.get_bytes_left();
@@ -237,15 +239,14 @@ impl STTx {
         }
 
         let mut object = STObject::new(get_field_by_symbol("sfTransaction"));
-        let (has_object_terminator, parse_error) =
-            crate::serialization::st_object::with_parse_errors(|| {
-                object.set_from_serial_iter(sit, 0)
-            });
+        // rippled 3.5.0 (de786eadd5) moved the top-level terminator check
+        // into STObject::set: "Illegal end-of-object marker in top-level
+        // object" replaces "Transaction contains an object terminator".
+        let ((), parse_error) = crate::serialization::st_object::with_parse_errors(|| {
+            object.set_from_serial_iter(sit, 0);
+        });
         if let Some(error) = parse_error {
             return Err(error);
-        }
-        if has_object_terminator {
-            return Err("Transaction contains an object terminator".to_owned());
         }
         let tx_type_field = get_field_by_symbol("sfTransactionType");
         if !object.is_field_present(tx_type_field) {
@@ -832,6 +833,9 @@ pub fn sterilize(stx: &STTx) -> std::sync::Arc<STTx> {
 pub fn passes_local_checks(st: &STObject) -> Result<(), String> {
     is_memo_okay(st)?;
 
+    // rippled d7560e2c23: ungated, right after the memo check.
+    is_array_element_okay(st)?;
+
     if !is_account_field_okay(st) {
         return Err("An account field is invalid.".to_owned());
     }
@@ -844,7 +848,50 @@ pub fn passes_local_checks(st: &STObject) -> Result<(), String> {
         return Err("Amount can not be MPT.".to_owned());
     }
 
-    is_raw_transaction_okay(st)
+    is_raw_transaction_okay(st)?;
+
+    // rippled 17d7dd302c: ungated, after the Batch raw-transaction check.
+    is_path_set_okay(st)
+}
+
+/// rippled `isPathSetOkay` (17d7dd302c).
+fn is_path_set_okay(st: &STObject) -> Result<(), String> {
+    let paths = get_field_by_symbol("sfPaths");
+    if st.is_field_present(paths) && !st.get_field_path_set(paths).is_canonical() {
+        return Err("A path element is not canonical.".to_owned());
+    }
+    Ok(())
+}
+
+/// rippled `isArrayElementOkay` (d7560e2c23): every element of each array in
+/// `st`, at any depth, is wrapped in the element field its array declares
+/// (`SField::element_field`). Arrays declared without an element field accept
+/// any element but are still searched. On failure the error is
+/// `"<Array> element is <Field>."`.
+pub fn is_array_element_okay(st: &STObject) -> Result<(), String> {
+    for field in st.iter() {
+        if let Some(object) = field.as_any().downcast_ref::<STObject>() {
+            is_array_element_okay(object)?;
+            continue;
+        }
+        let Some(array) = field.as_any().downcast_ref::<crate::STArray>() else {
+            continue;
+        };
+        let element = array.fname().element_field();
+        for entry in array.iter() {
+            if let Some(element) = element
+                && entry.fname() != element
+            {
+                return Err(format!(
+                    "{} element is {}.",
+                    array.fname().name(),
+                    entry.fname().name()
+                ));
+            }
+            is_array_element_okay(entry)?;
+        }
+    }
+    Ok(())
 }
 
 fn is_memo_okay(st: &STObject) -> Result<(), String> {

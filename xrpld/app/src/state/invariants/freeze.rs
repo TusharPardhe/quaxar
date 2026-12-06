@@ -64,6 +64,10 @@ struct BalanceChange {
 struct IssuerChanges {
     senders: Vec<BalanceChange>,
     receivers: Vec<BalanceChange>,
+    /// rippled f9714cc747 `hasIssuerLeg`: the group's account owed the
+    /// counterparty (was the issuer) on at least one of these lines before
+    /// or after the change.
+    has_issuer_leg: bool,
 }
 
 #[derive(Default)]
@@ -112,6 +116,11 @@ pub(super) fn record_freeze_state(
     } else {
         template.clone()
     };
+    // rippled f9714cc747: the balance is stored from the Low account's
+    // perspective, so Low was ever an issuer iff a balance was negative and
+    // High iff a balance was positive.
+    let low_is_issuer = before_balance.signum() < 0 || after_balance.signum() < 0;
+    let high_is_issuer = before_balance.signum() > 0 || after_balance.signum() > 0;
     let sign = after_balance - before_balance;
     let sign = sign.signum();
     if sign == 0 {
@@ -119,15 +128,24 @@ pub(super) fn record_freeze_state(
     }
     let sign = sign as i8;
     let currency = template.issue().currency;
-    for (issue, direction) in [
-        (line_issue(after, "sfHighLimit", currency), sign),
-        (line_issue(after, "sfLowLimit", currency), -sign),
+    for (issue, direction, is_issuer_leg) in [
+        (
+            line_issue(after, "sfHighLimit", currency),
+            sign,
+            high_is_issuer,
+        ),
+        (
+            line_issue(after, "sfLowLimit", currency),
+            -sign,
+            low_is_issuer,
+        ),
     ] {
         let change = BalanceChange {
             line: after.clone(),
             sign: direction,
         };
         let changes = state.changes.entry(issue).or_default();
+        changes.has_issuer_leg |= is_issuer_leg;
         if direction < 0 {
             changes.senders.push(change);
         } else {
@@ -150,6 +168,7 @@ pub(super) fn validates_transfers_not_frozen<V: ApplyView + ?Sized>(
     let fix_override = view
         .rules()
         .enabled(&protocol::feature_id("fixCleanup3_4_0"));
+    let fix_issuer_grouping = view.rules().enabled(&protocol::fix_cleanup_3_5_0());
 
     for (issue, changes) in &state.changes {
         let issuer = if let Some(issuer) = state.issuers.get(&issue.account) {
@@ -161,6 +180,12 @@ pub(super) fn validates_transfers_not_frozen<V: ApplyView + ?Sized>(
         let Some(issuer) = issuer else {
             return Ok(false);
         };
+        // rippled f9714cc747 (fixCleanup3_5_0): an account that is only a
+        // holder on every line in its group issues nothing here, so its own
+        // freeze flags do not restrict these movements.
+        if fix_issuer_grouping && !changes.has_issuer_leg {
+            continue;
+        }
         if changes.senders.is_empty() || changes.receivers.is_empty() {
             continue;
         }
@@ -221,4 +246,102 @@ pub(super) fn validates_transfers_not_frozen<V: ApplyView + ?Sized>(
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use ledger::{FlowSandbox, Ledger, LedgerHeader, Sandbox};
+    use protocol::{
+        AccountID, ApplyFlags, IOUAmount, Issue, LedgerEntryType, Rules, STAmount, STLedgerEntry,
+        currency_from_string,
+    };
+
+    use super::{FreezeState, record_freeze_state, validates_transfers_not_frozen};
+    use crate::state::invariants::common::sf;
+
+    fn usd(issuer: AccountID, value: i64) -> STAmount {
+        STAmount::from_iou_amount(
+            sf("sfBalance"),
+            IOUAmount::from_parts(value, 0).expect("amount"),
+            Issue::new(currency_from_string("USD"), issuer),
+        )
+    }
+
+    fn account_root(account: AccountID) -> STLedgerEntry {
+        let mut sle = STLedgerEntry::new(protocol::account_keylet(super::raw_account_id(account)));
+        sle.set_account_id(sf("sfAccount"), account);
+        sle
+    }
+
+    /// low < high; `balance` is from the low account's perspective.
+    fn line(low: AccountID, high: AccountID, balance: i64, flags: u32) -> STLedgerEntry {
+        let mut sle = STLedgerEntry::from_type_and_key(
+            LedgerEntryType::RippleState,
+            basics::base_uint::Uint256::from_array([low.data()[0] ^ high.data()[0]; 32]),
+        );
+        sle.set_field_amount(
+            sf("sfBalance"),
+            usd(AccountID::from_array([0; 20]), balance),
+        );
+        sle.set_field_amount(sf("sfLowLimit"), usd(low, 1_000));
+        sle.set_field_amount(sf("sfHighLimit"), usd(high, 1_000));
+        sle.set_field_u32(sf("sfFlags"), flags);
+        sle
+    }
+
+    /// rippled f9714cc747 / d04440b932 (fixCleanup3_5_0): a group whose
+    /// account is only a holder on every line is skipped. X ripples USD from
+    /// G2 to G1 while X's own freeze bit is set on the G2 line. Before the
+    /// fix X is treated as an issuer with a frozen sender, and the invariant
+    /// fails.
+    #[test]
+    fn holder_only_group_is_skipped_with_issuer_grouping() {
+        let g1 = AccountID::from_array([0x10; 20]);
+        let g2 = AccountID::from_array([0x20; 20]);
+        let x = AccountID::from_array([0x50; 20]);
+
+        let run = |rules: Rules, x_also_issues: bool| {
+            let mut ledger = Ledger::new(LedgerHeader::default(), false);
+            ledger.set_rules(rules);
+            let mut parent = Sandbox::new(Arc::new(ledger), ApplyFlags::NONE);
+            let view = FlowSandbox::new(&mut parent);
+            let mut state = FreezeState::default();
+            for account in [g1, g2, x] {
+                record_freeze_state(&mut state, false, None, &account_root(account));
+            }
+            // G1 owes X (X holds G1's USD); X sends 50 back to G1.
+            let (before, after) = if x_also_issues {
+                // X owes G1 (X issues to G1) and owes 50 more after.
+                (line(g1, x, 20, 0), line(g1, x, 70, 0))
+            } else {
+                (line(g1, x, -100, 0), line(g1, x, -50, 0))
+            };
+            record_freeze_state(&mut state, false, Some(&before), &after);
+            // X receives 50 more of G2's USD, with X's own (high) freeze bit
+            // set on the line.
+            let before = line(g2, x, 0, protocol::lsfHighFreeze);
+            let after = line(g2, x, -50, protocol::lsfHighFreeze);
+            record_freeze_state(&mut state, false, Some(&before), &after);
+            validates_transfers_not_frozen(&view, protocol::TxType::PAYMENT, None, &state)
+                .expect("view reads")
+        };
+        let deep_freeze = protocol::feature_id("DeepFreeze");
+        let with_fix = Rules::new([deep_freeze, protocol::fix_cleanup_3_5_0()]);
+        let without_fix = Rules::new([deep_freeze]);
+
+        assert!(
+            run(with_fix.clone(), false),
+            "a holder-only group is skipped"
+        );
+        assert!(
+            !run(without_fix.clone(), false),
+            "pre-fix the group is checked"
+        );
+        // With an issuer leg the group, including its holder lines, is still
+        // checked.
+        assert!(!run(with_fix, true));
+        assert!(!run(without_fix, true));
+    }
 }

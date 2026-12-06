@@ -20,8 +20,8 @@ mod coordinator_handoff;
 mod coordinator_ports;
 mod read_broker;
 mod registry;
-mod scheduler;
 pub(crate) mod reply_presence;
+mod scheduler;
 pub(crate) mod trusted_baseline;
 pub(crate) mod wire_ledger_node;
 mod worker_pool;
@@ -29,7 +29,7 @@ mod worker_pool;
 pub(crate) use self::acquisition::ProvisionalLedgerIdentity;
 pub use self::acquisition::{
     ACQ_MAILBOX_BYTE_CAPACITY, ACQ_MAILBOX_PACKET_CAPACITY, AcquisitionState,
-    InboundPacketAdmissionLease, stash_stale_packet,
+    InboundPacketAdmissionLease,
 };
 pub(crate) use self::coordinator_adapter::LedgerDataIngressDisposition as CoordinatorLedgerDataDisposition;
 pub use self::read_broker::{

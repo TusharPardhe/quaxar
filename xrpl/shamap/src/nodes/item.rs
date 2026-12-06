@@ -2,7 +2,6 @@
 
 use basics::base_uint::Uint256;
 use basics::blob::Blob;
-use basics::byte_utilities::megabytes;
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
 use std::fmt;
 use std::ptr::NonNull;
@@ -48,11 +47,45 @@ const _: () = assert!(std::mem::align_of::<SHAMapItem>() == std::mem::align_of::
 unsafe impl Send for SHAMapItem {}
 unsafe impl Sync for SHAMapItem {}
 
+/// Upper bound on the serialized size of an item (rippled 3.5.0
+/// `kMaxSHAMapItemBytes`). Every ledger entry and every transaction with its
+/// metadata stays far below it.
+pub const MAX_SHAMAP_ITEM_BYTES: usize = 16 * 1024 * 1024;
+
+/// An item's data was above `MAX_SHAMAP_ITEM_BYTES`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SHAMapItemTooLarge(pub usize);
+
+impl fmt::Display for SHAMapItemTooLarge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "SHAMap item of {} bytes is above {MAX_SHAMAP_ITEM_BYTES}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for SHAMapItemTooLarge {}
+
 impl SHAMapItem {
+    /// Builds an item, refusing data above `MAX_SHAMAP_ITEM_BYTES`. The data
+    /// can come off the wire, so the bound is checked at run time (rippled
+    /// 3.5.0 e91e17413d `makeShamapitem`).
+    pub fn try_new(key: Uint256, data: impl Into<Blob>) -> Result<Self, SHAMapItemTooLarge> {
+        let data = data.into();
+        if data.len() > MAX_SHAMAP_ITEM_BYTES {
+            return Err(SHAMapItemTooLarge(data.len()));
+        }
+        Ok(Self::new(key, data))
+    }
+
+    /// Builds an item from local data. Data that can come from a peer goes
+    /// through `try_new`.
     pub fn new(key: Uint256, data: impl Into<Blob>) -> Self {
         let data = data.into();
         assert!(
-            data.len() <= megabytes::<usize>(16),
+            data.len() <= MAX_SHAMAP_ITEM_BYTES,
             "SHAMapItem data must not exceed 16 MB"
         );
         let size = u32::try_from(data.len()).expect("SHAMapItem length is bounded to 16 MiB");
@@ -158,8 +191,21 @@ impl fmt::Debug for SHAMapItem {
 
 #[cfg(test)]
 mod tests {
-    use super::{SHAMapItem, SHAMapItemHeader};
+    use super::{MAX_SHAMAP_ITEM_BYTES, SHAMapItem, SHAMapItemHeader, SHAMapItemTooLarge};
     use basics::base_uint::Uint256;
+
+    #[test]
+    fn item_at_the_size_bound_is_built_and_above_it_is_refused() {
+        // rippled 3.5.0 e91e17413d SHAMapItem tests.
+        let key = Uint256::from_array([0xb9; 32]);
+        let item = SHAMapItem::try_new(key, vec![1u8; MAX_SHAMAP_ITEM_BYTES]).expect("at bound");
+        assert_eq!(item.size(), MAX_SHAMAP_ITEM_BYTES);
+        assert_eq!(item.key(), key);
+        assert_eq!(
+            SHAMapItem::try_new(key, vec![1u8; MAX_SHAMAP_ITEM_BYTES + 1]).err(),
+            Some(SHAMapItemTooLarge(MAX_SHAMAP_ITEM_BYTES + 1))
+        );
+    }
 
     #[test]
     fn layout_matches_rippled_inline_item_header() {

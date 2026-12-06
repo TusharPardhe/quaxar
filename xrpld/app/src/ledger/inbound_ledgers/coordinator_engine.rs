@@ -1148,6 +1148,8 @@ mod tests {
 
     const SEQ: u32 = 77;
 
+    // Test headers use a 30 s close time resolution: since rippled 3.5.0
+    // (0c90967606) a header whose resolution is not a protocol bin is refused.
     fn session_for(header: &LedgerHeader) -> SessionRef {
         SessionRef::new(
             RunEpoch::new(1),
@@ -1290,6 +1292,7 @@ mod tests {
         let header = LedgerHeader {
             seq: SEQ,
             account_hash: root.get_hash(),
+            close_time_resolution: 30,
             ..LedgerHeader::default()
         };
         let mut engine = seed
@@ -1305,6 +1308,7 @@ mod tests {
         let header = LedgerHeader {
             seq: SEQ,
             account_hash: root.get_hash(),
+            close_time_resolution: 30,
             ..LedgerHeader::default()
         };
         let mut engine = seed
@@ -1332,6 +1336,7 @@ mod tests {
         let mut seed = seed_with(SEQ).0;
         let header = LedgerHeader {
             seq: SEQ + 1,
+            close_time_resolution: 30,
             ..LedgerHeader::default()
         };
         assert!(
@@ -1348,6 +1353,7 @@ mod tests {
         let header = LedgerHeader {
             seq: SEQ,
             account_hash: root.get_hash(),
+            close_time_resolution: 30,
             ..LedgerHeader::default()
         };
         let mut engine = seed
@@ -1385,6 +1391,7 @@ mod tests {
         let header = LedgerHeader {
             seq: SEQ,
             account_hash: root.get_hash(),
+            close_time_resolution: 30,
             ..LedgerHeader::default()
         };
         let mut engine = seed
@@ -1428,6 +1435,7 @@ mod tests {
         let header = LedgerHeader {
             seq: SEQ,
             account_hash: root.get_hash(),
+            close_time_resolution: 30,
             ..LedgerHeader::default()
         };
         let mut engine = seed
@@ -1495,6 +1503,7 @@ mod tests {
         let header = LedgerHeader {
             seq: SEQ,
             account_hash: root_hash,
+            close_time_resolution: 30,
             ..LedgerHeader::default()
         };
         let session = session_for(&header);
@@ -1557,6 +1566,7 @@ mod tests {
         let header = LedgerHeader {
             seq: SEQ,
             account_hash: root_hash,
+            close_time_resolution: 30,
             ..LedgerHeader::default()
         };
         let mut engine = seed
@@ -1599,6 +1609,7 @@ mod tests {
         let header = LedgerHeader {
             seq: SEQ,
             account_hash: root_hash,
+            close_time_resolution: 30,
             ..LedgerHeader::default()
         };
         let session = session_for(&header);
@@ -1671,6 +1682,7 @@ mod tests {
         let header = LedgerHeader {
             seq: SEQ,
             account_hash: root.get_hash(),
+            close_time_resolution: 30,
             ..LedgerHeader::default()
         };
         let mut engine = seed
@@ -1716,6 +1728,7 @@ mod tests {
         let header = LedgerHeader {
             seq: SEQ,
             account_hash: root.get_hash(),
+            close_time_resolution: 30,
             ..LedgerHeader::default()
         };
         let mut engine = seed
@@ -1754,6 +1767,7 @@ mod tests {
             seq: SEQ,
             account_hash: state_root.get_hash(),
             tx_hash: tx_root.get_hash(),
+            close_time_resolution: 30,
             ..LedgerHeader::default()
         };
         let mut engine = seed
@@ -1793,6 +1807,7 @@ mod tests {
         let header = LedgerHeader {
             seq: SEQ,
             account_hash: root.get_hash(),
+            close_time_resolution: 30,
             ..LedgerHeader::default()
         };
         let mut engine = seed
@@ -2128,6 +2143,7 @@ mod tests {
         let header = LedgerHeader {
             seq: SEQ,
             account_hash: root.get_hash(),
+            close_time_resolution: 30,
             ..LedgerHeader::default()
         };
         let session = session_for(&header);
@@ -2151,6 +2167,7 @@ mod tests {
         let header = LedgerHeader {
             seq: SEQ,
             account_hash: root.get_hash(),
+            close_time_resolution: 30,
             ..LedgerHeader::default()
         };
         let session = session_for(&header);
@@ -2181,6 +2198,7 @@ mod tests {
         let header = LedgerHeader {
             seq: SEQ,
             account_hash: root.get_hash(),
+            close_time_resolution: 30,
             ..LedgerHeader::default()
         };
         let session = session_for(&header);
@@ -2201,12 +2219,14 @@ mod tests {
         let first = LedgerHeader {
             seq: SEQ,
             account_hash: state_root.get_hash(),
+            close_time_resolution: 30,
             ..LedgerHeader::default()
         };
         let second = LedgerHeader {
             seq: SEQ + 1,
             account_hash: tx_root.get_hash(),
             tx_hash: tx_root.get_hash(),
+            close_time_resolution: 30,
             ..LedgerHeader::default()
         };
         let first_session = session_for(&first);

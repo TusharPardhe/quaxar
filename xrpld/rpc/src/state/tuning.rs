@@ -24,6 +24,13 @@ impl Tuning {
         r_default: 200,
         rmax: 400,
     };
+    /// rippled 3.5.0 `kAccountCurrencies` (efb3a1eb82). The limit counts
+    /// owner directory entries, not currencies.
+    pub const ACCOUNT_CURRENCIES: LimitRange = LimitRange {
+        rmin: 10,
+        r_default: 10_000,
+        rmax: 10_000,
+    };
     pub const ACCOUNT_OBJECTS: LimitRange = LimitRange {
         rmin: 10,
         r_default: 200,
@@ -49,6 +56,10 @@ impl Tuning {
         r_default: 300,
         rmax: 400,
     };
+    /// rippled 3.5.0 `kNoRippleCheckMaxEntries` (efb3a1eb82): the most owner
+    /// directory entries one `noripple_check` request inspects, problems or
+    /// not. A response cut short carries a `marker`.
+    pub const NO_RIPPLE_CHECK_MAX_ENTRIES: usize = 10_000;
     pub const ACCOUNT_NFTOKENS: LimitRange = LimitRange {
         rmin: 20,
         r_default: 100,
@@ -109,6 +120,15 @@ mod tests {
             }
         );
         assert_eq!(Tuning::BOOK_OFFERS.r_default, 60);
+        assert_eq!(
+            Tuning::ACCOUNT_CURRENCIES,
+            LimitRange {
+                rmin: 10,
+                r_default: 10_000,
+                rmax: 10_000,
+            }
+        );
+        assert_eq!(Tuning::NO_RIPPLE_CHECK_MAX_ENTRIES, 10_000);
         assert_eq!(Tuning::ACCOUNT_NFTOKENS.rmin, 20);
         assert_eq!(Tuning::NFT_OFFERS.rmax, 500);
         assert_eq!(Tuning::DEFAULT_AUTO_FILL_FEE_MULTIPLIER, 10);

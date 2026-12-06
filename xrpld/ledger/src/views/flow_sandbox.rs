@@ -54,6 +54,20 @@ enum DeferredCreditEvent {
 
 /// A child view that captures writes locally and can be applied or discarded.
 /// Matches reference flow() internal sandbox: only applied on tesSUCCESS via finishFlow.
+/// Outcome of [`FlowSandbox::apply_with_tx_meta_bounded`] (rippled
+/// `ApplyOutcome`).
+pub enum BoundedTxMetaApply<'a, V: ApplyView + ?Sized> {
+    /// The state was written. `serialized` is the metadata serialized with
+    /// the result and index the caller passed.
+    Applied {
+        meta: protocol::TxMeta,
+        serialized: protocol::Serializer,
+    },
+    /// Nothing was written because the serialized metadata is larger than a
+    /// transaction entry can hold (`metaDataTooLarge`).
+    TooLarge(&'a mut V),
+}
+
 pub struct FlowSandbox<'a, V: ApplyView + ?Sized> {
     parent: &'a mut V,
     items: BTreeMap<Uint256, Entry>,
@@ -62,6 +76,12 @@ pub struct FlowSandbox<'a, V: ApplyView + ?Sized> {
     deferred_credits: super::payment_sandbox::DeferredCredits,
     deferred_credit_events: Vec<DeferredCreditEvent>,
     deferred_owner_count_events: Vec<(AccountID, crate::OwnerCounts, crate::OwnerCounts)>,
+    /// rippled 7b22c26670 `erasedRuns_`: this sandbox plays the per-transaction
+    /// ApplyStateTable.
+    erased_runs: super::erased_runs::ErasedRuns,
+    /// Set on the sandbox a payment-engine strand runs in: its parent is the
+    /// strand's base view, which `ReadView::strand_base_read` exposes.
+    strand_root: bool,
 }
 
 impl<'a, V: ApplyView + ?Sized> FlowSandbox<'a, V> {
@@ -74,6 +94,8 @@ impl<'a, V: ApplyView + ?Sized> FlowSandbox<'a, V> {
             deferred_credits: super::payment_sandbox::DeferredCredits::default(),
             deferred_credit_events: Vec::new(),
             deferred_owner_count_events: Vec::new(),
+            erased_runs: Default::default(),
+            strand_root: false,
         }
     }
 
@@ -89,7 +111,23 @@ impl<'a, V: ApplyView + ?Sized> FlowSandbox<'a, V> {
             deferred_credits: super::payment_sandbox::DeferredCredits::default(),
             deferred_credit_events: Vec::new(),
             deferred_owner_count_events: Vec::new(),
+            erased_runs: Default::default(),
+            strand_root: false,
         }
+    }
+
+    /// A sandbox for one payment-engine strand over `parent`, the strand's
+    /// base view. Views nested in it answer `strand_base_read` from
+    /// `parent` (rippled OfferStream `cancelView_`).
+    pub fn new_strand_root(parent: &'a mut V) -> Self {
+        let mut sandbox = Self::new(parent);
+        sandbox.strand_root = true;
+        sandbox
+    }
+
+    /// The view this sandbox was created over.
+    pub fn parent_mut(&mut self) -> &mut V {
+        self.parent
     }
 
     pub fn item_count(&self) -> usize {
@@ -425,6 +463,47 @@ impl<'a, V: ApplyView + ?Sized> FlowSandbox<'a, V> {
         self.apply_tx_meta_plan(plan)
     }
 
+    /// rippled dd67307e55 `ApplyStateTable::apply(OpenView&, ...)`: build the
+    /// metadata, serialize it with `result` and `tx_index`, and write nothing
+    /// when the serialized form is longer than a transaction entry can hold
+    /// (`Serializer::kMaxValueOfLengthFor3ByteHeader`). In that case the
+    /// sandbox is discarded, not even the owner threads built for the
+    /// metadata reach the parent, and the parent is handed back so the caller
+    /// can apply a fee claim instead.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_with_tx_meta_bounded(
+        self,
+        tx_id: Uint256,
+        ledger_seq: u32,
+        delivered_amount: Option<protocol::STAmount>,
+        parent_batch_id: Option<Uint256>,
+        rules: &Rules,
+        result: protocol::Ter,
+        tx_index: u32,
+    ) -> Result<BoundedTxMetaApply<'a, V>, ViewError> {
+        let mut plan = self.build_tx_meta_plan(tx_id, ledger_seq, delivered_amount, rules)?;
+        plan.meta.set_parent_batch_id(parent_batch_id);
+        let mut serialized = protocol::Serializer::default();
+        plan.meta.add_raw(&mut serialized, result, tx_index);
+        if serialized.data().len() > protocol::Serializer::MAX_VALUE_OF_LENGTH_FOR_3_BYTE_HEADER {
+            tracing::debug!(
+                target: "ledger",
+                tx = %tx_id,
+                bytes = serialized.data().len(),
+                "transaction metadata is too large to record"
+            );
+            return Ok(BoundedTxMetaApply::TooLarge(self.parent));
+        }
+        let meta = self.apply_tx_meta_plan(plan)?;
+        Ok(BoundedTxMetaApply::Applied { meta, serialized })
+    }
+
+    /// rippled `ApplyContext::discard`: drop every uncommitted change and
+    /// return the parent view untouched.
+    pub fn discard(self) -> &'a mut V {
+        self.parent
+    }
+
     fn apply_tx_meta_plan(mut self, plan: TxMetaPlan) -> Result<protocol::TxMeta, ViewError> {
         self.validate_parent_commit("FlowSandbox::apply_with_tx_thread")?;
         // `TapDryRun` must not burn the immutable ledger's XRP total.
@@ -715,6 +794,73 @@ impl<'a, V: ApplyView + ?Sized> ReadView for FlowSandbox<'a, V> {
     fn open(&self) -> bool {
         self.parent.open()
     }
+
+    fn strand_base_read(
+        &self,
+        keylet: Keylet,
+    ) -> Option<Result<Option<Arc<STLedgerEntry>>, ViewError>> {
+        if self.strand_root {
+            Some(self.parent.read(keylet))
+        } else {
+            self.parent.strand_base_read(keylet)
+        }
+    }
+
+    fn strand_base_balance_hook_iou(
+        &self,
+        account: AccountID,
+        issuer: AccountID,
+        amount: &STAmount,
+    ) -> Option<STAmount> {
+        if self.strand_root {
+            Some(
+                self.parent
+                    .balance_hook_iou(account, issuer, amount.clone()),
+            )
+        } else {
+            self.parent
+                .strand_base_balance_hook_iou(account, issuer, amount)
+        }
+    }
+
+    fn strand_base_balance_hook_mpt(
+        &self,
+        account: AccountID,
+        issue: MPTIssue,
+        amount: i64,
+    ) -> Option<STAmount> {
+        if self.strand_root {
+            Some(self.parent.balance_hook_mpt(account, issue, amount))
+        } else {
+            self.parent
+                .strand_base_balance_hook_mpt(account, issue, amount)
+        }
+    }
+
+    fn strand_base_balance_hook_self_issue_mpt(
+        &self,
+        issue: MPTIssue,
+        amount: i64,
+    ) -> Option<STAmount> {
+        if self.strand_root {
+            Some(self.parent.balance_hook_self_issue_mpt(issue, amount))
+        } else {
+            self.parent
+                .strand_base_balance_hook_self_issue_mpt(issue, amount)
+        }
+    }
+
+    fn strand_base_owner_count_hook(
+        &self,
+        account: AccountID,
+        count: crate::OwnerCounts,
+    ) -> Option<crate::OwnerCounts> {
+        if self.strand_root {
+            Some(self.parent.owner_count_hook(account, count))
+        } else {
+            self.parent.strand_base_owner_count_hook(account, count)
+        }
+    }
     fn header(&self) -> LedgerHeader {
         self.parent.header()
     }
@@ -733,17 +879,18 @@ impl<'a, V: ApplyView + ?Sized> ReadView for FlowSandbox<'a, V> {
     }
 
     fn succ(&self, key: Uint256, last: Option<Uint256>) -> Result<Option<Uint256>, ViewError> {
-        let mut next = Some(key);
-        loop {
-            next = self.parent.succ(next.unwrap(), last)?;
-            let Some(n) = next else { break };
-            if let Some(entry) = self.items.get(&n)
-                && entry.action == Action::Erase
-            {
-                continue;
-            }
-            break;
-        }
+        // Skip parent keys erased here, using memoized runs of them (rippled
+        // 7b22c26670).
+        let mut next = self.erased_runs.skip_erased_base(
+            key,
+            last,
+            |current, last| self.parent.succ(current, last),
+            |candidate| {
+                self.items
+                    .get(candidate)
+                    .is_some_and(|entry| entry.action == Action::Erase)
+            },
+        )?;
         for (item_key, entry) in self
             .items
             .range((std::ops::Bound::Excluded(key), std::ops::Bound::Unbounded))
@@ -857,6 +1004,8 @@ impl<'a, V: ApplyView + ?Sized> RawView for FlowSandbox<'a, V> {
             .get(&key)
             .is_some_and(|existing| existing.action == Action::Erase)
         {
+            // Bringing an erased key back invalidates the memo.
+            self.erased_runs.clear();
             Action::Modify
         } else {
             Action::Insert
@@ -866,6 +1015,13 @@ impl<'a, V: ApplyView + ?Sized> RawView for FlowSandbox<'a, V> {
     }
     fn raw_replace(&mut self, sle: Arc<STLedgerEntry>) -> Result<(), ViewError> {
         let key = *sle.key();
+        if self
+            .items
+            .get(&key)
+            .is_some_and(|existing| existing.action == Action::Erase)
+        {
+            self.erased_runs.clear();
+        }
         if let Some(existing) = self.items.get(&key)
             && existing.action == Action::Insert
         {
@@ -1006,6 +1162,144 @@ mod tests {
             protocol::IOUAmount::from_parts(mantissa, exponent).expect("valid amount"),
             protocol::Issue::new(protocol::currency_from_string("USD"), issuer),
         )
+    }
+
+    /// rippled 7b22c26670 SuccMemo_test: succ over a run of erased parent
+    /// keys returns the same key with the memo, and re-inserting an erased
+    /// key is seen (the memo is cleared; debug builds also self-check every
+    /// memo jump against the plain walk).
+    #[test]
+    fn succ_skips_erased_runs_and_sees_reinserted_keys() {
+        let mut parent = Sandbox::new(
+            Arc::new(Ledger::new(LedgerHeader::default(), false)),
+            ApplyFlags::NONE,
+        );
+        let entry = |index: u64| {
+            Arc::new(STLedgerEntry::from_type_and_key(
+                LedgerEntryType::DID,
+                Uint256::from_u64(index),
+            ))
+        };
+        let mut base = FlowSandbox::new(&mut parent);
+        for index in 1..=10 {
+            base.insert(entry(index)).expect("insert");
+        }
+        let mut view = FlowSandbox::new(&mut base);
+        for index in 1..=9 {
+            view.erase(entry(index)).expect("erase");
+        }
+        for _ in 0..3 {
+            assert_eq!(
+                view.succ(Uint256::zero(), None).expect("succ"),
+                Some(Uint256::from_u64(10))
+            );
+        }
+        assert_eq!(
+            view.succ(Uint256::zero(), Some(Uint256::from_u64(10)))
+                .expect("succ"),
+            None
+        );
+        view.insert(entry(5)).expect("re-insert");
+        assert_eq!(
+            view.succ(Uint256::zero(), None).expect("succ"),
+            Some(Uint256::from_u64(5))
+        );
+        assert_eq!(
+            view.succ(Uint256::from_u64(5), None).expect("succ"),
+            Some(Uint256::from_u64(10))
+        );
+    }
+
+    /// rippled dd67307e55: metadata longer than the VL encoder limit is
+    /// reported as too large and nothing reaches the parent; at or under the
+    /// limit the delta is committed and the serialized metadata returned.
+    #[test]
+    fn bounded_metadata_apply_writes_nothing_when_metadata_is_too_large() {
+        let mut parent = Sandbox::new(
+            Arc::new(Ledger::new(LedgerHeader::default(), false)),
+            ApplyFlags::NONE,
+        );
+        let rules = parent.rules();
+        let uri = get_field_by_symbol("sfURI");
+        let did = |index: u64| {
+            let mut sle = STLedgerEntry::from_type_and_key(
+                LedgerEntryType::DID,
+                Uint256::from_u64(index + 1),
+            );
+            sle.set_field_vl(uri, &[0xAB; 1000]);
+            Arc::new(sle)
+        };
+
+        // About 1 KB of metadata per created DID: 1,000 of them overflow.
+        let mut view = FlowSandbox::new(&mut parent);
+        for index in 0..1000 {
+            view.insert(did(index)).expect("insert DID");
+        }
+        let full = view
+            .to_tx_meta(Uint256::from_u64(7), 5, None, &rules)
+            .expect("metadata");
+        let mut serialized = protocol::Serializer::default();
+        full.clone()
+            .add_raw(&mut serialized, protocol::Ter::TES_SUCCESS, 0);
+        assert!(
+            serialized.data().len() > protocol::Serializer::MAX_VALUE_OF_LENGTH_FOR_3_BYTE_HEADER
+        );
+        let parent_back = match view
+            .apply_with_tx_meta_bounded(
+                Uint256::from_u64(7),
+                5,
+                None,
+                None,
+                &rules,
+                protocol::Ter::TES_SUCCESS,
+                0,
+            )
+            .expect("bounded apply")
+        {
+            BoundedTxMetaApply::TooLarge(parent) => parent,
+            BoundedTxMetaApply::Applied { .. } => panic!("oversized metadata must not apply"),
+        };
+        assert!(
+            parent_back
+                .peek(Keylet::new(LedgerEntryType::DID, Uint256::from_u64(1)))
+                .expect("peek")
+                .is_none(),
+            "nothing may be written when the metadata is too large"
+        );
+
+        // A small delta commits and returns the same bytes add_raw writes.
+        let mut view = FlowSandbox::new(&mut parent);
+        for index in 0..10 {
+            view.insert(did(index)).expect("insert DID");
+        }
+        let mut expected = view
+            .to_tx_meta(Uint256::from_u64(8), 5, None, &rules)
+            .expect("metadata");
+        let mut expected_bytes = protocol::Serializer::default();
+        expected.add_raw(&mut expected_bytes, protocol::Ter::TES_SUCCESS, 3);
+        match view
+            .apply_with_tx_meta_bounded(
+                Uint256::from_u64(8),
+                5,
+                None,
+                None,
+                &rules,
+                protocol::Ter::TES_SUCCESS,
+                3,
+            )
+            .expect("bounded apply")
+        {
+            BoundedTxMetaApply::Applied { serialized, .. } => {
+                assert_eq!(serialized.data(), expected_bytes.data());
+            }
+            BoundedTxMetaApply::TooLarge(_) => panic!("small metadata must apply"),
+        }
+        assert!(
+            parent
+                .peek(Keylet::new(LedgerEntryType::DID, Uint256::from_u64(1)))
+                .expect("peek")
+                .is_some()
+        );
     }
 
     /// rippled PaymentSandbox::balanceHookIOU sums the debits of every nested
@@ -2010,5 +2304,131 @@ mod tests {
         }
 
         assert!(!parent.exists(keylet).expect("parent stays unchanged"));
+    }
+}
+
+/// A read-only view of the base of the payment-engine strand that `view` is
+/// nested in (rippled OfferStream `cancelView_`). Reads and balance hooks
+/// fall back to `view` itself outside a strand. Its `ApplyView` side only
+/// serves reads (`peek`); every mutation fails.
+#[derive(Debug)]
+pub struct StrandBaseView<'a, V: ReadView + ?Sized> {
+    view: &'a V,
+}
+
+impl<'a, V: ReadView + ?Sized> StrandBaseView<'a, V> {
+    pub fn new(view: &'a V) -> Self {
+        Self { view }
+    }
+}
+
+impl<V: ReadView + ?Sized> ReadView for StrandBaseView<'_, V> {
+    fn open(&self) -> bool {
+        self.view.open()
+    }
+    fn header(&self) -> LedgerHeader {
+        self.view.header()
+    }
+    fn fees(&self) -> Fees {
+        self.view.fees()
+    }
+    fn rules(&self) -> Rules {
+        self.view.rules()
+    }
+    fn exists(&self, keylet: Keylet) -> Result<bool, ViewError> {
+        Ok(self.read(keylet)?.is_some())
+    }
+    fn succ(&self, key: Uint256, last: Option<Uint256>) -> Result<Option<Uint256>, ViewError> {
+        self.view.succ(key, last)
+    }
+    fn read(&self, keylet: Keylet) -> Result<Option<Arc<STLedgerEntry>>, ViewError> {
+        self.view
+            .strand_base_read(keylet)
+            .unwrap_or_else(|| self.view.read(keylet))
+    }
+    fn sles(&self) -> Result<Vec<Arc<STLedgerEntry>>, ViewError> {
+        self.view.sles()
+    }
+    fn tx_exists(&self, key: Uint256) -> Result<bool, ViewError> {
+        self.view.tx_exists(key)
+    }
+    fn tx_read(&self, key: Uint256) -> Result<Option<ReadViewTx>, ViewError> {
+        self.view.tx_read(key)
+    }
+    fn txs(&self) -> Result<Vec<ReadViewTx>, ViewError> {
+        self.view.txs()
+    }
+    fn balance_hook_iou(
+        &self,
+        account: AccountID,
+        issuer: AccountID,
+        amount: STAmount,
+    ) -> STAmount {
+        match self
+            .view
+            .strand_base_balance_hook_iou(account, issuer, &amount)
+        {
+            Some(balance) => balance,
+            None => self.view.balance_hook_iou(account, issuer, amount),
+        }
+    }
+    fn balance_hook_mpt(&self, account: AccountID, issue: MPTIssue, amount: i64) -> STAmount {
+        self.view
+            .strand_base_balance_hook_mpt(account, issue, amount)
+            .unwrap_or_else(|| self.view.balance_hook_mpt(account, issue, amount))
+    }
+    fn balance_hook_self_issue_mpt(&self, issue: MPTIssue, amount: i64) -> STAmount {
+        self.view
+            .strand_base_balance_hook_self_issue_mpt(issue, amount)
+            .unwrap_or_else(|| self.view.balance_hook_self_issue_mpt(issue, amount))
+    }
+    fn owner_count_hook(
+        &self,
+        account: AccountID,
+        count: crate::OwnerCounts,
+    ) -> crate::OwnerCounts {
+        self.view
+            .strand_base_owner_count_hook(account, count)
+            .unwrap_or_else(|| self.view.owner_count_hook(account, count))
+    }
+}
+
+fn strand_base_view_is_read_only() -> ViewError {
+    ViewError::Conversion("the strand base view is read-only".to_owned())
+}
+
+impl<V: ReadView + ?Sized> RawView for StrandBaseView<'_, V> {
+    fn raw_erase(&mut self, _sle: Arc<STLedgerEntry>) -> Result<(), ViewError> {
+        Err(strand_base_view_is_read_only())
+    }
+    fn raw_insert(&mut self, _sle: Arc<STLedgerEntry>) -> Result<(), ViewError> {
+        Err(strand_base_view_is_read_only())
+    }
+    fn raw_replace(&mut self, _sle: Arc<STLedgerEntry>) -> Result<(), ViewError> {
+        Err(strand_base_view_is_read_only())
+    }
+    fn raw_destroy_xrp(&mut self, _fee: XRPAmount) -> Result<(), ViewError> {
+        Err(strand_base_view_is_read_only())
+    }
+}
+
+impl<V: ReadView + ?Sized> ApplyView for StrandBaseView<'_, V> {
+    fn flags(&self) -> ApplyFlags {
+        ApplyFlags::NONE
+    }
+    fn peek(&mut self, k: Keylet) -> Result<Option<Arc<STLedgerEntry>>, ViewError> {
+        self.read(k)
+    }
+    fn insert(&mut self, _sle: Arc<STLedgerEntry>) -> Result<(), ViewError> {
+        Err(strand_base_view_is_read_only())
+    }
+    fn update(&mut self, _sle: Arc<STLedgerEntry>) -> Result<(), ViewError> {
+        Err(strand_base_view_is_read_only())
+    }
+    fn erase(&mut self, _sle: Arc<STLedgerEntry>) -> Result<(), ViewError> {
+        Err(strand_base_view_is_read_only())
+    }
+    fn destroy_xrp(&mut self, _fee: XRPAmount) -> Result<(), ViewError> {
+        Err(strand_base_view_is_read_only())
     }
 }

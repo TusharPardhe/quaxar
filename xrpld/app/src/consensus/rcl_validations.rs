@@ -376,12 +376,30 @@ impl<Clock: crate::state::time_keeper::TimeKeeperClock + 'static> SharedAppValid
     }
 }
 
+/// rippled 3.5.0 `signerNodeID` (16b144b423): a trusted signer's NodeID is
+/// derived from its trusted master key without a second lookup; an untrusted
+/// signer's from the master key `master_key_of` returns for it.
+pub fn signer_node_id(
+    signer: &PublicKey,
+    trusted_master: Option<PublicKey>,
+    master_key_of: impl FnOnce(&PublicKey) -> PublicKey,
+) -> protocol::NodeId {
+    calc_node_id(&trusted_master.unwrap_or_else(|| master_key_of(signer)))
+}
+
 /// Process a newly-received validation against the tracker, mirroring the
 /// reference's `handleNewValidation` free function: resolve the signer's
 /// trust status via `trust_source`, add it to `validations`, notify
 /// `accept_sink` if it became the current validation for its round, and
 /// persist it via `store` regardless of trust (matching the reference's
 /// unconditional store-on-accept behavior).
+///
+/// rippled 3.5.0: a validation whose signer is neither trusted nor listed is
+/// not added, and the status is `None` (19000f18d4). The validation's NodeID
+/// is set from the master key its signer maps to now, since a manifest
+/// applied after deserialization can change it, and a validation this node
+/// signed is marked untrusted once a manifest has revoked or replaced its
+/// signing key (252bf7bccc).
 ///
 /// Every current trusted validation returns acceptance work. The caller must
 /// run that work after releasing the validations mutex so each arrival can
@@ -393,28 +411,34 @@ pub fn handle_new_validation_with_store(
     bypass_accept: bool,
     persistence: Option<&dyn RclValidationPersistence>,
     journal: Option<&dyn RclValidationJournal>,
-) -> (consensus::ValidationStatus, Option<(Uint256, u32)>) {
+) -> (Option<consensus::ValidationStatus>, Option<(Uint256, u32)>) {
     let signing_key = *validation.get_signer_public();
 
-    // Matches the reference's `handleNewValidation`: a validation is
-    // trusted only if its signing key currently maps to a trusted master
-    // key in the active UNL. Being merely "listed" (known but not
-    // currently trusted) or unrecognized entirely both result in an
-    // untrusted validation -- listing only affects whether it is worth
-    // tracking at all, which this port always does regardless.
+    // A validation arrives trusted only when this node signed it; a manifest
+    // applied during the round can revoke or replace that signing key.
     let trusted_master_key = trust_source.get_trusted_key(&signing_key);
     if trusted_master_key.is_some() {
-        validation.set_trusted();
-    } else {
+        if !validation.is_trusted() {
+            validation.set_trusted();
+        }
+    } else if validation.is_trusted() {
         validation.set_untrusted();
+        if let Some(journal) = journal {
+            journal.warn(&format!(
+                "This node's validation is signed with {}, a key no longer trusted",
+                signing_key.to_node_public_base58()
+            ));
+        }
     }
 
-    // Rippled tracks a validator under its master key for either trusted or
-    // listed signing keys. Falling back to the signing key only when neither
-    // mapping exists preserves identity across signing-key rotations while
-    // still retaining unknown validations for diagnostics.
-    let master_key = trusted_master_key.or_else(|| trust_source.get_listed_key(&signing_key));
-    let node_id = calc_node_id(&master_key.unwrap_or(signing_key));
+    // Validators are tracked under the master key of a trusted or listed
+    // signer. A signer on no list is not tracked at all.
+    let Some(master_key) = trusted_master_key.or_else(|| trust_source.get_listed_key(&signing_key))
+    else {
+        return (None, None);
+    };
+    let node_id = calc_node_id(&master_key);
+    validation.set_node_id(node_id);
     let wrapped = RclValidation::new(Arc::new(validation.clone()));
     let status = validations.add(node_id, wrapped);
 
@@ -428,20 +452,13 @@ pub fn handle_new_validation_with_store(
     let mut check_accept_args = None;
     if status == consensus::ValidationStatus::Current {
         if validation.is_trusted() && !bypass_accept {
-            // Matches the reference (RCLValidations.cpp:193):
+            // Matches the reference (RCLValidations.cpp):
             // `if (outcome == ValStatus::current && isTrusted)`
             //     `app.getLedgerMaster().checkAccept(...)`.
-            // Only trusted current validations trigger checkAccept;
-            // untrusted validations are tracked but must not drive
-            // ledger acquisition or acceptance decisions.
-            //
-            // `validations.add()` fully returns (releasing its internal
-            // lock) BEFORE `checkAccept` runs -- they are sequential,
-            // not nested. Returning the args here instead of invoking
-            // the sink directly lets the caller run it AFTER releasing
-            // the validations lock it's holding, avoiding a
-            // self-deadlock (num_trusted_for_ledger inside check_accept
-            // needs to re-lock the same mutex).
+            // Returning the args here instead of invoking the sink directly
+            // lets the caller run it AFTER releasing the validations lock it
+            // is holding, avoiding a self-deadlock (num_trusted_for_ledger
+            // inside check_accept re-locks the same mutex).
             check_accept_args = Some((
                 validation.get_ledger_hash(),
                 validation.get_field_u32(protocol::get_field_by_symbol("sfLedgerSequence")),
@@ -452,7 +469,7 @@ pub fn handle_new_validation_with_store(
         }
     }
 
-    (status, check_accept_args)
+    (Some(status), check_accept_args)
 }
 
 /// Marker type distinguishing the ledger type used by
@@ -559,7 +576,7 @@ mod tests {
         )
         .0;
 
-        assert_eq!(status, consensus::ValidationStatus::Current);
+        assert_eq!(status, Some(consensus::ValidationStatus::Current));
         assert!(validation.is_trusted());
     }
 
@@ -618,7 +635,7 @@ mod tests {
                 None,
             )
             .0,
-            consensus::ValidationStatus::Current
+            Some(consensus::ValidationStatus::Current)
         );
         assert_eq!(
             handle_new_validation_with_store(
@@ -630,7 +647,7 @@ mod tests {
                 None,
             )
             .0,
-            consensus::ValidationStatus::Conflicting
+            Some(consensus::ValidationStatus::Conflicting)
         );
     }
 
@@ -655,5 +672,117 @@ mod tests {
         }
 
         assert_eq!(shared.num_trusted_for_ledger(ledger_hash), 1);
+    }
+
+    struct ListedOnly {
+        master_key: PublicKey,
+    }
+
+    impl RclValidationTrustSource for ListedOnly {
+        fn get_trusted_key(&self, _identity: &PublicKey) -> Option<PublicKey> {
+            None
+        }
+        fn get_listed_key(&self, _identity: &PublicKey) -> Option<PublicKey> {
+            Some(self.master_key)
+        }
+    }
+
+    // rippled 3.5.0 19000f18d4: a validation whose signer is on no list is
+    // not tracked, and the outcome is unset.
+    #[test]
+    fn handle_new_validation_does_not_track_a_signer_on_no_list() {
+        let (shared, now) = shared_validations();
+        let ledger = ledger::Ledger::from_ledger_seq_and_close_time(1, 100, false);
+        shared.register_ledger(&ledger);
+        let ledger_hash = *ledger.header().hash.as_uint256();
+
+        let mut validation = signed_validation(ledger_hash, 1, now);
+        validation.set_untrusted();
+        let mut inner = shared.validations().lock().unwrap();
+        let (status, accept) = handle_new_validation_with_store(
+            &NoneTrusted,
+            &mut inner,
+            &mut validation,
+            false,
+            None,
+            None,
+        );
+        assert_eq!(status, None);
+        assert_eq!(accept, None);
+        assert_eq!(inner.size_of_current_cache(), 0);
+        assert_eq!(inner.size_of_seq_enforcers_cache(), 0);
+    }
+
+    // rippled 3.5.0 252bf7bccc: the validation is stored under, and carries,
+    // the NodeID of the master key its signer maps to now.
+    #[test]
+    fn handle_new_validation_sets_the_node_id_from_the_master_key() {
+        let (shared, now) = shared_validations();
+        let ledger = ledger::Ledger::from_ledger_seq_and_close_time(1, 100, false);
+        shared.register_ledger(&ledger);
+        let ledger_hash = *ledger.header().hash.as_uint256();
+
+        let master_secret = generate_secret_key(KeyType::Secp256k1, &random_seed())
+            .expect("master secret key generation should succeed");
+        let master_key = derive_public_key(KeyType::Secp256k1, &master_secret)
+            .expect("master public key derivation should succeed");
+        let mut validation = signed_validation(ledger_hash, 1, now);
+        validation.set_untrusted();
+        assert_ne!(validation.get_node_id(), calc_node_id(&master_key));
+        let mut inner = shared.validations().lock().unwrap();
+        let (status, _) = handle_new_validation_with_store(
+            &ListedOnly { master_key },
+            &mut inner,
+            &mut validation,
+            false,
+            None,
+            None,
+        );
+        assert_eq!(status, Some(consensus::ValidationStatus::Current));
+        assert!(!validation.is_trusted());
+        assert_eq!(validation.get_node_id(), calc_node_id(&master_key));
+    }
+
+    // rippled 3.5.0 252bf7bccc: this node's own validation, which arrives
+    // trusted, is marked untrusted once its signing key is no longer trusted.
+    #[test]
+    fn handle_new_validation_untrusts_a_local_validation_with_a_replaced_key() {
+        let (shared, now) = shared_validations();
+        let ledger = ledger::Ledger::from_ledger_seq_and_close_time(1, 100, false);
+        shared.register_ledger(&ledger);
+        let ledger_hash = *ledger.header().hash.as_uint256();
+
+        let mut validation = signed_validation(ledger_hash, 1, now);
+        validation.set_trusted();
+        let mut inner = shared.validations().lock().unwrap();
+        let _ = handle_new_validation_with_store(
+            &NoneTrusted,
+            &mut inner,
+            &mut validation,
+            false,
+            None,
+            None,
+        );
+        assert!(!validation.is_trusted());
+    }
+
+    #[test]
+    fn signer_node_id_uses_the_trusted_master_without_a_lookup() {
+        let seed = random_seed();
+        let secret = generate_secret_key(KeyType::Secp256k1, &seed).expect("secret");
+        let signer = derive_public_key(KeyType::Secp256k1, &secret).expect("public");
+        let master_secret =
+            generate_secret_key(KeyType::Secp256k1, &random_seed()).expect("secret");
+        let master = derive_public_key(KeyType::Secp256k1, &master_secret).expect("public");
+        assert_eq!(
+            signer_node_id(&signer, Some(master), |_| panic!(
+                "no lookup for a trusted signer"
+            )),
+            calc_node_id(&master)
+        );
+        assert_eq!(
+            signer_node_id(&signer, None, |_| master),
+            calc_node_id(&master)
+        );
     }
 }

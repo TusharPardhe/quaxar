@@ -118,7 +118,11 @@ pub fn mul_ratio(amt: IOUAmount, num: u32, den: u32, round_up: bool) -> IOUAmoun
     // 108127746). Underflow still becomes zero, as in rippled.
     let result = match IOUAmount::from_parts(mantissa, exponent) {
         Ok(result) => result,
-        Err(basics::math::number::NumberArithmeticError::Overflow) => panic!("value overflow"),
+        // A typed std::overflow_error: BookStep's crossing catch tells it
+        // apart from a runtime_error (rippled 2e915e0476).
+        Err(basics::math::number::NumberArithmeticError::Overflow) => {
+            basics::contract::throw_overflow("value overflow")
+        }
         Err(_) => IOUAmount::new(),
     };
 
@@ -167,13 +171,20 @@ pub fn mul_ratio_xrp(drops: i64, num: u32, den: u32, round_up: bool) -> i64 {
 #[cfg(test)]
 mod tests {
 
-    /// rippled `mulRatio` throws when the result exceeds the IOU range; it
-    /// never rounds an overflow up to the smallest positive amount.
+    /// rippled `mulRatio` throws std::overflow_error when the result
+    /// exceeds the IOU range; it never rounds an overflow up to the smallest
+    /// positive amount.
     #[test]
-    #[should_panic(expected = "value overflow")]
     fn mul_ratio_overflow_panics_like_rippled() {
         let max = IOUAmount::from_parts(9_999_999_999_999_999, 80).expect("max IOU");
-        let _ = mul_ratio(max, 1_003_000_000, QUALITY_ONE, true);
+        let payload =
+            basics::contract::try_catch(|| mul_ratio(max, 1_003_000_000, QUALITY_ONE, true))
+                .expect_err("overflow must throw");
+        assert!(basics::contract::exception_kind(payload.as_ref()).is_overflow());
+        assert_eq!(
+            basics::contract::exception_message(payload.as_ref()),
+            "value overflow"
+        );
     }
     use super::*;
 

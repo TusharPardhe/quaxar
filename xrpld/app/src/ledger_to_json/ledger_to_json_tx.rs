@@ -299,13 +299,15 @@ pub(crate) fn transaction_subscription_event(
         )],
     );
     let mut meta_json = meta.get_json(JsonOptions::NONE);
-    insert_all_synthetic_in_json(
-        &mut meta_json,
-        ledger.header().seq,
-        Some(ledger.header().close_time),
-        txn,
-        meta,
-    );
+    insert_synthetic_or_keep_plain(&mut meta_json, txn, |synthetic| {
+        insert_all_synthetic_in_json(
+            synthetic,
+            ledger.header().seq,
+            Some(ledger.header().close_time),
+            txn,
+            meta,
+        );
+    });
     JsonValue::Object(BTreeMap::from([
         (
             "type".to_owned(),
@@ -346,6 +348,28 @@ pub(crate) fn transaction_subscription_event(
             JsonValue::String(protocol::trans_human(result).to_owned()),
         ),
     ]))
+}
+
+/// rippled `NetworkOPsImp::transJson` (3.5.0, 8a00eee8f3): the synthetic
+/// metadata fields are added to a copy, and the copy replaces the metadata only
+/// if that succeeded. If adding them fails (a panic here, an exception in
+/// rippled) the error is logged and the message keeps the plain metadata, with
+/// no half-added fields; the ledger's other subscribers and the publish loop
+/// are not affected.
+fn insert_synthetic_or_keep_plain(
+    meta_json: &mut JsonValue,
+    txn: &STTx,
+    insert: impl FnOnce(&mut JsonValue),
+) {
+    let mut synthetic = meta_json.clone();
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| insert(&mut synthetic))) {
+        Ok(()) => *meta_json = synthetic,
+        Err(_) => tracing::error!(
+            target: "network_ops",
+            tx = %txn.get_transaction_id(),
+            "transJson: synthetic fields failed"
+        ),
+    }
 }
 
 fn insert_mp_token_issuance_id(meta_json: &mut JsonValue, txn: &STTx, meta: &TxMeta) {
@@ -471,6 +495,42 @@ mod tests {
             String::from_utf8(raw).unwrap(),
             String::from_utf8(tree).unwrap()
         );
+    }
+
+    /// rippled 8a00eee8f3: a failure while adding the synthetic fields keeps
+    /// the plain metadata (no partial fields) instead of failing the publish.
+    #[test]
+    fn failed_synthetic_fields_keep_the_plain_metadata() {
+        let tx = STTx::new(TxType::PAYMENT, |_| {});
+        let plain = JsonValue::Object(std::collections::BTreeMap::from([(
+            "TransactionResult".to_owned(),
+            JsonValue::String("tesSUCCESS".to_owned()),
+        )]));
+        let mut meta_json = plain.clone();
+        super::insert_synthetic_or_keep_plain(&mut meta_json, &tx, |synthetic| {
+            if let JsonValue::Object(object) = synthetic {
+                object.insert(
+                    "delivered_amount".to_owned(),
+                    JsonValue::String("1".to_owned()),
+                );
+            }
+            panic!("synthetic field failure");
+        });
+        assert_eq!(meta_json, plain);
+
+        let mut meta_json = plain.clone();
+        super::insert_synthetic_or_keep_plain(&mut meta_json, &tx, |synthetic| {
+            if let JsonValue::Object(object) = synthetic {
+                object.insert(
+                    "delivered_amount".to_owned(),
+                    JsonValue::String("1".to_owned()),
+                );
+            }
+        });
+        let JsonValue::Object(object) = &meta_json else {
+            panic!("object");
+        };
+        assert!(object.contains_key("delivered_amount"));
     }
 }
 

@@ -1874,6 +1874,19 @@ impl InboundLedgerLocal {
             return true;
         }
 
+        // rippled 3.5.0 `failOnUnusableHeader` (0c90967606): nor can a header
+        // whose close time resolution is not a protocol bin name a ledger.
+        if !crate::is_valid_time_resolution(header.close_time_resolution) {
+            journal.warn(&format!(
+                "We are acquiring a ledger with an invalid close time resolution: {}, hash: {}",
+                header.close_time_resolution, self.hash
+            ));
+            self.failed = true;
+            self.complete = false;
+            self.ledger = None;
+            return true;
+        }
+
         if self.seq == 0 {
             self.seq = header.seq;
         }
@@ -2438,6 +2451,18 @@ impl InboundLedgerLocal {
 
         if header.account_hash.is_zero() {
             journal.warn("We are acquiring a ledger with a zero account hash");
+            self.ledger = None;
+            self.failed = true;
+            self.complete = false;
+            return;
+        }
+
+        // rippled 3.5.0 `failOnUnusableHeader` (0c90967606).
+        if !crate::is_valid_time_resolution(header.close_time_resolution) {
+            journal.warn(&format!(
+                "We are acquiring a ledger with an invalid close time resolution: {}, hash: {}",
+                header.close_time_resolution, self.hash
+            ));
             self.ledger = None;
             self.failed = true;
             self.complete = false;
@@ -3516,24 +3541,46 @@ fn sample_peer_ids(scores: &[InboundLedgerPeerScore], max: usize) -> Vec<u64> {
 
 /// Apply the same useful-peer pruning and bounded sampling used by
 /// `InboundLedger::runData`: retain scores at least half the batch maximum,
-/// then choose no more than the reference useful-peer limit. The mailbox
-/// acquisition path calls this only after it has observed its FIFO batch
-/// empty, rather than once per bounded packet step.
+/// then choose no more than the reference useful-peer limit, the most useful
+/// first. The mailbox acquisition path calls this only after it has observed
+/// its FIFO batch empty, rather than once per bounded packet step.
 pub fn select_inbound_ledger_reply_peers(scores: &[InboundLedgerPeerScore]) -> Vec<u64> {
+    select_inbound_ledger_useful_peers(scores, i32::MAX)
+}
+
+/// The number of nodes `InboundLedger::trigger` asks for blindly
+/// (`kReqNodes`).
+pub const INBOUND_LEDGER_REQ_NODES: i32 = REQ_NODES as i32;
+
+/// rippled 3.5.0 `PeerDataCounts::prune(maxThreshold)` then `askSample`
+/// (e6137b4f8d): keep the peers that sent at least half as many useful nodes
+/// as the best, or `max_threshold` if that is lower, then sample at most
+/// `INBOUND_LEDGER_MAX_USEFUL_PEERS`, the most useful first. The timer asks
+/// with `max_threshold` = `INBOUND_LEDGER_REQ_NODES / 2`, so a peer whose
+/// answer to a blind request carried half its nodes is kept however many
+/// another peer sent.
+pub fn select_inbound_ledger_useful_peers(
+    scores: &[InboundLedgerPeerScore],
+    max_threshold: i32,
+) -> Vec<u64> {
     let max_useful_count = scores
         .iter()
         .map(|score| score.useful_count)
+        .filter(|count| *count > 0)
         .max()
         .unwrap_or_default();
-    let threshold = max_useful_count / 2;
+    let threshold = (max_useful_count / 2).min(max_threshold);
     let pruned: Vec<_> = scores
         .iter()
         .copied()
-        .filter(|score| score.useful_count >= threshold)
+        .filter(|score| score.useful_count > 0 && score.useful_count >= threshold)
         .collect();
     sample_peer_ids(&pruned, INBOUND_LEDGER_MAX_USEFUL_PEERS)
 }
 
+/// A random sample of at most `max` peers, the most useful first; peers
+/// equally useful keep their sampled order (`std::ranges::stable_sort` with
+/// `greater`, rippled 3.5.0 `askSample`).
 fn sample_peer_ids_with<PICK>(
     scores: &[InboundLedgerPeerScore],
     max: usize,
@@ -3542,17 +3589,19 @@ fn sample_peer_ids_with<PICK>(
 where
     PICK: FnMut(usize) -> usize,
 {
-    if scores.len() <= max {
-        return scores.iter().map(|score| score.peer_id).collect();
-    }
-
-    let mut remaining: Vec<u64> = scores.iter().map(|score| score.peer_id).collect();
-    let mut sampled = Vec::with_capacity(max);
-    while sampled.len() < max && !remaining.is_empty() {
-        let index = pick_index(remaining.len());
-        sampled.push(remaining.swap_remove(index));
-    }
-    sampled
+    let mut sampled = if scores.len() <= max {
+        scores.to_vec()
+    } else {
+        let mut remaining = scores.to_vec();
+        let mut sampled = Vec::with_capacity(max);
+        while sampled.len() < max && !remaining.is_empty() {
+            let index = pick_index(remaining.len());
+            sampled.push(remaining.swap_remove(index));
+        }
+        sampled
+    };
+    sampled.sort_by(|a, b| b.useful_count.cmp(&a.useful_count));
+    sampled.into_iter().map(|score| score.peer_id).collect()
 }
 
 fn build_loaded_ledger(

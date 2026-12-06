@@ -16,6 +16,7 @@ pub use transport::handoff;
 pub use transport::json;
 pub use transport::router;
 pub use transport::session;
+pub use transport::subscribe;
 pub use transport::subscriptions;
 
 pub use auth::{
@@ -55,6 +56,9 @@ pub struct BuiltinDispatcher<S> {
     pub subscriptions: SubscriptionManager,
     pub path_requests: Option<Arc<rpc::PathRequestManager>>,
     pub path_source: Option<Arc<dyn rpc::PathFinderSource + Send + Sync>>,
+    /// rippled `LedgerMaster::newPathRequest`, run after `path_find create`
+    /// registers a request so an update job sends its full replies.
+    pub new_path_request: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// The `public_url` admin RPC; `None` answers notReady.
     pub public_url: Option<tunnel::PublicUrlHandle>,
 }
@@ -66,6 +70,7 @@ impl<S> BuiltinDispatcher<S> {
             subscriptions,
             path_requests: None,
             path_source: None,
+            new_path_request: None,
             public_url: None,
         }
     }
@@ -77,6 +82,11 @@ impl<S> BuiltinDispatcher<S> {
     ) -> Self {
         self.path_requests = Some(path_requests);
         self.path_source = Some(path_source);
+        self
+    }
+
+    pub fn with_new_path_request(mut self, hook: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
+        self.new_path_request = Some(hook);
         self
     }
 }
@@ -241,7 +251,10 @@ where
         .map(|ledger| ledger.seq)
         .unwrap_or_default();
 
-    RpcReply::result(rpc::do_path_find(
+    let previous_request = request
+        .session
+        .and_then(|session| session.path_request_id());
+    let reply = rpc::do_path_find(
         request.params,
         request.metadata.api_version,
         &dispatcher.source,
@@ -249,7 +262,20 @@ where
         path_requests.as_ref(),
         path_source.as_ref(),
         closed_ledger_index,
-    ))
+    );
+    // rippled makePathRequest: a registered request is followed by
+    // `LedgerMaster::newPathRequest`.
+    let registered = request
+        .session
+        .and_then(|session| session.path_request_id())
+        .is_some_and(|current| Some(current) != previous_request);
+    if subcommand == "create"
+        && registered
+        && let Some(new_path_request) = dispatcher.new_path_request.as_ref()
+    {
+        let _ = new_path_request();
+    }
+    RpcReply::result(reply)
 }
 
 fn handle_ripple_path_find<S>(
@@ -619,11 +645,15 @@ where
                     },
                     &self.source,
                 )),
-                "subscribe" => handle_subscribe(RpcRequest {
-                    params: &params,
-                    ..request
-                }),
-                "unsubscribe" => handle_unsubscribe(RpcRequest {
+                "subscribe" => subscribe::do_subscribe(
+                    &self.source,
+                    RpcRequest {
+                        params: &params,
+                        ..request
+                    },
+                    self.subscriptions.max_subscriptions_per_connection(),
+                ),
+                "unsubscribe" => subscribe::do_unsubscribe(RpcRequest {
                     params: &params,
                     ..request
                 }),
@@ -1073,144 +1103,6 @@ where
             }
         }
     }
-}
-
-fn handle_subscribe(request: RpcRequest<'_>) -> RpcReply {
-    tracing::debug!(target: "server", method = "subscribe", "Subscribe request");
-    let Some(session) = request.session else {
-        return RpcReply::result(status_json(rpc::RpcStatus::with_message(
-            rpc::RpcErrorCode::InvalidParams,
-            "subscribe requires a websocket session.",
-        )));
-    };
-
-    let JsonValue::Object(object) = request.params else {
-        return RpcReply::result(status_json(rpc::RpcStatus::with_message(
-            rpc::RpcErrorCode::InvalidParams,
-            "subscribe parameters must be an object.",
-        )));
-    };
-
-    let mut subscribed = Vec::new();
-    if let Some(JsonValue::Array(streams)) = object.get("streams") {
-        for stream in streams {
-            let JsonValue::String(name) = stream else {
-                return RpcReply::result(status_json(rpc::RpcStatus::with_message(
-                    rpc::RpcErrorCode::InvalidParams,
-                    "stream names must be strings.",
-                )));
-            };
-
-            if let Some(kind) = StreamKind::from_name(name) {
-                if matches!(kind, StreamKind::Server | StreamKind::PeerStatus)
-                    && request.metadata.role != RpcRole::Admin
-                {
-                    return RpcReply::result(status_json(rpc::RpcStatus::new(
-                        rpc::RpcErrorCode::NoPermission,
-                    )));
-                }
-                session.subscribe_stream(kind);
-                subscribed.push(JsonValue::String(name.clone()));
-            } else {
-                return RpcReply::result(status_json(rpc::RpcStatus::with_message(
-                    rpc::RpcErrorCode::InvalidParams,
-                    format!("Unknown stream '{}'.", name),
-                )));
-            }
-        }
-    }
-
-    if let Some(value) = object.get("mpt_issuances") {
-        let Some(ids) = parse_mpt_issuance_ids(value) else {
-            return RpcReply::result(status_json(rpc::RpcStatus::new(
-                rpc::RpcErrorCode::InvalidParams,
-            )));
-        };
-        // Counted per connection and capped like rippled's account branches:
-        // an atomic check-and-reserve of the net-new issuances.
-        if !session.try_subscribe_mpts(&ids, crate::subscriptions::MAX_SUBSCRIPTIONS_PER_CONNECTION)
-        {
-            return RpcReply::result(status_json(rpc::RpcStatus::with_message(
-                rpc::RpcErrorCode::InvalidParams,
-                "Too many subscriptions for this connection.",
-            )));
-        }
-        tracing::debug!(target: "server", mpts = ids.len(), "doSubscribe: mpts");
-    }
-
-    RpcReply::result(JsonValue::Object(BTreeMap::from([(
-        "status".to_owned(),
-        JsonValue::String("subscribed".to_owned()),
-    )])))
-    .with_meta("streams", JsonValue::Array(subscribed))
-}
-
-/// rippled `doSubscribe`/`doUnsubscribe` validation of `mpt_issuances` plus
-/// `RPC::parseMPTIssuanceIDs`: the value must be an array of hex MPT issuance
-/// ids; any non-string or unparsable entry, or an empty result, is rejected.
-fn parse_mpt_issuance_ids(value: &JsonValue) -> Option<std::collections::HashSet<protocol::MPTID>> {
-    let JsonValue::Array(entries) = value else {
-        return None;
-    };
-    let mut ids = std::collections::HashSet::new();
-    for entry in entries {
-        let JsonValue::String(text) = entry else {
-            return None;
-        };
-        ids.insert(protocol::MPTID::from_hex(text).ok()?);
-    }
-    (!ids.is_empty()).then_some(ids)
-}
-
-fn handle_unsubscribe(request: RpcRequest<'_>) -> RpcReply {
-    tracing::debug!(target: "server", method = "unsubscribe", "Unsubscribe request");
-    let Some(session) = request.session else {
-        return RpcReply::result(status_json(rpc::RpcStatus::with_message(
-            rpc::RpcErrorCode::InvalidParams,
-            "unsubscribe requires a websocket session.",
-        )));
-    };
-
-    let JsonValue::Object(object) = request.params else {
-        return RpcReply::result(status_json(rpc::RpcStatus::with_message(
-            rpc::RpcErrorCode::InvalidParams,
-            "unsubscribe parameters must be an object.",
-        )));
-    };
-
-    if let Some(JsonValue::Array(streams)) = object.get("streams") {
-        for stream in streams {
-            let JsonValue::String(name) = stream else {
-                return RpcReply::result(status_json(rpc::RpcStatus::with_message(
-                    rpc::RpcErrorCode::InvalidParams,
-                    "stream names must be strings.",
-                )));
-            };
-
-            let Some(kind) = StreamKind::from_name(name) else {
-                return RpcReply::result(status_json(rpc::RpcStatus::with_message(
-                    rpc::RpcErrorCode::InvalidParams,
-                    format!("Unknown stream '{}'.", name),
-                )));
-            };
-            session.unsubscribe_stream(kind);
-        }
-    }
-
-    if let Some(value) = object.get("mpt_issuances") {
-        let Some(ids) = parse_mpt_issuance_ids(value) else {
-            return RpcReply::result(status_json(rpc::RpcStatus::new(
-                rpc::RpcErrorCode::InvalidParams,
-            )));
-        };
-        session.unsubscribe_mpts(&ids);
-        tracing::debug!(target: "server", mpts = ids.len(), "doUnsubscribe: mpts");
-    }
-
-    RpcReply::result(JsonValue::Object(BTreeMap::from([(
-        "status".to_owned(),
-        JsonValue::String("unsubscribed".to_owned()),
-    )])))
 }
 
 #[cfg(test)]

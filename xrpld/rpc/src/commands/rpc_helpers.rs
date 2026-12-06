@@ -320,6 +320,18 @@ fn check_fee<Runtime: RpcRuntime, Source>(
     Ok(())
 }
 
+/// rippled `validAsset`: an Issue must be consistent (XRP has no issuer, an
+/// IOU has one) and not `badCurrency()`; an MPT's issuer must not be the XRP
+/// account.
+fn valid_asset(asset: protocol::Asset) -> bool {
+    match asset {
+        protocol::Asset::Issue(issue) => {
+            protocol::is_consistent(issue) && issue.currency != protocol::bad_currency()
+        }
+        protocol::Asset::MPTIssue(issue) => issue.issuer() != protocol::xrp_account(),
+    }
+}
+
 /// rippled `checkPayment`, except the `build_path` search itself: the
 /// request checks and errors match, but no paths are added (path finding is
 /// not wired into signing yet).
@@ -395,8 +407,14 @@ fn check_payment<Runtime: RpcRuntime, Source>(
         }
     }
     if build_path && !tx_json.contains_key(jss::Paths) {
+        // rippled 3.5.0 (e591f13864): the assets path finding would search
+        // must be valid, as for path_find.
+        if !valid_asset(amount.asset()) {
+            return Err(Status::invalid_field_error("tx_json.Amount"));
+        }
         let send_max_native = match tx_json.get(jss::SendMax) {
             Some(send_max) => parse_amount(send_max)
+                .filter(|send_max| valid_asset(send_max.asset()))
                 .ok_or_else(|| Status::invalid_field_error("tx_json.SendMax"))?
                 .native(),
             None => amount.native(),
@@ -472,7 +490,15 @@ fn transaction_pre_process<Runtime: RpcRuntime, Source>(
     check_fee(ctx, params, &mut tx_json, verify)?;
     check_payment(ctx, params, &mut tx_json, verify)?;
 
-    if tx_json.contains_key(jss::Signers) {
+    // rippled c2b95e777c: the alreadyMultisig check looks at the signature
+    // target object, where the signature goes, not the top-level object.
+    let sig_json_has_signers = match target_json_name(signature_target) {
+        Some(name) => tx_json.get(name).is_some_and(
+            |value| matches!(value, JsonValue::Object(object) if object.contains_key(jss::Signers)),
+        ),
+        None => tx_json.contains_key(jss::Signers),
+    };
+    if sig_json_has_signers {
         return Err(Status::new(RpcErrorCode::AlreadyMultisig));
     }
     // With a signature target the account and secret need not belong together.
@@ -628,10 +654,37 @@ pub fn transaction_sign_for<Runtime: RpcRuntime, Source>(
         ));
     }
 
-    let mut st_tx = parse_sttx_from_json_value(&tx_json)?;
     let (public_key, secret_key) = keypair_for_signature(params, ctx.api_version)?;
     let signing_rules = signing_rules(ctx);
-    let signature_role = parse_signature_target(params)?.unwrap_or(SignatureRole::Transaction);
+    let signature_target = parse_signature_target(params)?;
+    let signature_role = signature_target.unwrap_or(SignatureRole::Transaction);
+
+    // rippled c2b95e777c: when multisigning, a TxnSignature in the signature
+    // target object (or the transaction without a target) is
+    // alreadySingleSig.
+    let sig_json_has_txn_signature = match target_json_name(signature_target) {
+        Some(name) => tx_object
+            .get(name)
+            .is_some_and(|value| {
+                matches!(value, JsonValue::Object(object) if object.contains_key(jss::TxnSignature))
+            }),
+        None => tx_object.contains_key(jss::TxnSignature),
+    };
+    if sig_json_has_txn_signature {
+        return Err(Status::new(RpcErrorCode::AlreadySingleSig));
+    }
+
+    let mut st_tx = parse_sttx_from_json_value(&tx_json)?;
+    // rippled c2b95e777c: a multisigned signature target object carries no
+    // SigningPubKey at all (it used to be present and empty).
+    if let Some(field) = signature_field(signature_role) {
+        if !st_tx.is_field_present(field) {
+            st_tx.set_field_object(field, STObject::make_inner_object(field));
+        }
+        st_tx
+            .peek_field_object(field)
+            .make_field_absent(get_field_by_symbol("sfSigningPubKey"));
+    }
 
     let signing_data = build_multi_signing_data_with_prefix(
         &st_tx.clone_as_object(),
@@ -872,9 +925,15 @@ fn autofill_signature(
     sig_object: &mut BTreeMap<String, JsonValue>,
     field_prefix: &str,
 ) -> Result<(), Status> {
-    sig_object
-        .entry(jss::SigningPubKey.to_owned())
-        .or_insert_with(|| JsonValue::String(String::new()));
+    // rippled c2b95e777c: a multisigned inner signature object (for example
+    // SponsorSignature with Signers) gets no empty SigningPubKey, which
+    // fixCleanup3_5_0 would reject.
+    let is_inner_multisig = field_prefix != "tx" && sig_object.contains_key(jss::Signers);
+    if !is_inner_multisig {
+        sig_object
+            .entry(jss::SigningPubKey.to_owned())
+            .or_insert_with(|| JsonValue::String(String::new()));
+    }
 
     if let Some(signers) = sig_object.get_mut(jss::Signers) {
         let JsonValue::Array(signers) = signers else {
@@ -1504,6 +1563,12 @@ fn parse_signature_target(
     })
 }
 
+/// The tx_json member that holds the signature for `signature_target`.
+fn target_json_name(signature_target: Option<SignatureRole>) -> Option<&'static str> {
+    signature_field(signature_target.unwrap_or(SignatureRole::Transaction))
+        .map(|field| field.name())
+}
+
 fn signer_target_object<'a>(
     st_tx: &'a mut STTx,
     signature_target: Option<&'static protocol::SField>,
@@ -1536,4 +1601,52 @@ fn transaction_format_result(st_tx: &STTx, api_version: u32) -> BTreeMap<String,
         JsonValue::String(hex::encode(st_tx.get_serializer().data())),
     );
     result
+}
+
+#[cfg(test)]
+mod sync_350_autofill_tests {
+    use std::collections::BTreeMap;
+
+    use protocol::JsonValue;
+
+    use super::autofill_signature;
+
+    fn signers() -> JsonValue {
+        let signer = BTreeMap::from([(
+            "Account".to_owned(),
+            JsonValue::String("rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh".to_owned()),
+        )]);
+        JsonValue::Array(vec![JsonValue::Object(BTreeMap::from([(
+            "Signer".to_owned(),
+            JsonValue::Object(signer),
+        )]))])
+    }
+
+    /// rippled c2b95e777c Simulate.cpp autofillSignature: an inner signature
+    /// object with Signers gets no empty SigningPubKey; the transaction
+    /// itself and single-signed inner objects still do.
+    #[test]
+    fn simulate_does_not_fill_signing_pub_key_into_inner_multisig() {
+        let mut inner = BTreeMap::from([("Signers".to_owned(), signers())]);
+        autofill_signature(&mut inner, "tx.SponsorSignature").expect("autofill");
+        assert!(!inner.contains_key("SigningPubKey"));
+        assert_eq!(
+            inner.get("TxnSignature"),
+            Some(&JsonValue::String(String::new()))
+        );
+
+        let mut outer = BTreeMap::from([("Signers".to_owned(), signers())]);
+        autofill_signature(&mut outer, "tx").expect("autofill");
+        assert_eq!(
+            outer.get("SigningPubKey"),
+            Some(&JsonValue::String(String::new()))
+        );
+
+        let mut single = BTreeMap::new();
+        autofill_signature(&mut single, "tx.SponsorSignature").expect("autofill");
+        assert_eq!(
+            single.get("SigningPubKey"),
+            Some(&JsonValue::String(String::new()))
+        );
+    }
 }

@@ -1,4 +1,8 @@
 //! Read-only `account_currencies` RPC slice.
+//!
+//! Since rippled 3.5.0 (efb3a1eb82) the owner directory walk is paged with
+//! `limit` (default and maximum 10,000 entries) and `marker`, as
+//! `account_lines` is, and charged by `owner_dir_walk_charge`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -8,10 +12,17 @@ use protocol::{
     currency_to_string, get_field_by_symbol, parse_base58_account_id,
 };
 
-use crate::commands::rpc_helpers::{invalid_field_error, missing_field_error, rpc_error};
+use crate::commands::rpc_helpers::{
+    invalid_field_error, missing_field_error, read_limit_field, rpc_error,
+};
 use crate::handlers::ledger_lookup::{
     LedgerLookupContext, LedgerLookupLedger, LedgerLookupSource, RpcRole, lookup_ledger_with_result,
 };
+use crate::handlers::owner_dir_marker::{
+    for_each_owner_dir_item_after, format_account_marker, get_owner_dir_page, is_on_owner_dir_page,
+    owner_dir_walk_charge, parse_account_marker_param,
+};
+use crate::state::tuning::Tuning;
 use crate::status::{RpcErrorCode, Status};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,52 +126,94 @@ fn parse_account_text(params: &JsonValue) -> Result<String, JsonValue> {
     Err(missing_field_error("account"))
 }
 
+/// What one page of the `account_currencies` walk found.
+struct CurrencyPage {
+    send: BTreeSet<Currency>,
+    receive: BTreeSet<Currency>,
+    /// Entries whose currencies were added (at most `limit`).
+    entries: usize,
+    /// The `limit`-th entry and its owner directory page, if more remain.
+    next: Option<(Uint256, u64)>,
+}
+
+/// rippled 3.5.0 `AccountCurrenciesHandler::process` walk (efb3a1eb82): add
+/// the currencies of the first `limit` owner directory entries after
+/// `start_after`; one more entry is read only to show that more remain.
 fn collect_trustline_currencies<S: AccountCurrenciesSource>(
     source: &S,
     ledger: &LedgerLookupLedger,
     account_id: AccountID,
-) -> (BTreeSet<Currency>, BTreeSet<Currency>) {
+    start_after: Uint256,
+    start_hint: u64,
+    limit: u32,
+) -> Option<CurrencyPage> {
     let mut send = BTreeSet::new();
     let mut receive = BTreeSet::new();
-    let mut page_index = 0u64;
+    let read_page = |page| source.read_owner_dir_page(ledger, account_id, page);
+    // An unlimited role may pass u32::MAX; saturate so `limit + 1` cannot wrap.
+    let probe_limit = limit.saturating_add(1);
+    let mut count = 0u32;
+    let mut last: Option<STLedgerEntry> = None;
 
-    loop {
-        let Some(page) = source.read_owner_dir_page(ledger, account_id, page_index) else {
-            break;
-        };
-
-        for entry_index in page
-            .get_field_v256(get_field_by_symbol("sfIndexes"))
-            .value()
-        {
-            let Some(sle) = source.read_child_entry(ledger, *entry_index) else {
-                continue;
+    let walked = for_each_owner_dir_item_after(
+        start_after,
+        start_hint,
+        probe_limit,
+        read_page,
+        |key| source.read_child_entry(ledger, key),
+        |sle| {
+            // The entry past `limit` must return true: only entries for
+            // which this returns true count against `probe_limit`.
+            let Some(sle) = sle else {
+                return false;
             };
-            let Some(line) = RpcTrustLine::make_item(account_id, &sle) else {
-                continue;
-            };
-
-            let balance = line.get_balance();
-            if *balance < *line.get_limit() {
-                receive.insert(balance.issue().currency);
+            count += 1;
+            if count > limit {
+                return true;
             }
-
-            let mut neg_balance = balance.clone();
-            neg_balance.negate();
-            if neg_balance < *line.get_limit_peer() {
-                send.insert(balance.issue().currency);
+            if count == limit {
+                last = Some(sle.clone());
             }
-        }
-
-        page_index = page.get_field_u64(get_field_by_symbol("sfIndexNext"));
-        if page_index == 0 {
-            break;
-        }
+            if let Some(line) = RpcTrustLine::make_item(account_id, sle) {
+                let balance = line.get_balance();
+                if *balance < *line.get_limit() {
+                    receive.insert(balance.issue().currency);
+                }
+                let mut neg_balance = balance.clone();
+                neg_balance.negate();
+                if neg_balance < *line.get_limit_peer() {
+                    send.insert(balance.issue().currency);
+                }
+            }
+            true
+        },
+    );
+    if !walked {
+        return None;
     }
+
+    // A marker only if an entry exists past the limit-th; a saturated
+    // `probe_limit` means no paging.
+    let next = (probe_limit > limit && count == probe_limit)
+        .then(|| last.as_ref())
+        .flatten()
+        .map(|last| {
+            (
+                *last.key(),
+                get_owner_dir_page(last, account_id, |page| {
+                    source.read_owner_dir_page(ledger, account_id, page)
+                }),
+            )
+        });
 
     send.remove(&bad_currency());
     receive.remove(&bad_currency());
-    (send, receive)
+    Some(CurrencyPage {
+        send,
+        receive,
+        entries: count.min(limit) as usize,
+        next,
+    })
 }
 
 fn currency_array(values: &BTreeSet<Currency>) -> JsonValue {
@@ -184,6 +237,21 @@ pub fn do_account_currencies<S: AccountCurrenciesSource>(
     tracing::trace!(target: "rpc", method = "account_currencies", "account_currencies query");
     let account_text = match parse_account_text(request.params) {
         Ok(text) => text,
+        Err(error) => return error,
+    };
+
+    // rippled rpc-spec validates `limit` and `marker` with the request, before
+    // the ledger lookup (efb3a1eb82). Both were ignored before 3.5.0.
+    let limit = match read_limit_field(request.params, request.role, Tuning::ACCOUNT_CURRENCIES) {
+        Ok(limit) => limit,
+        Err(status) => {
+            let mut error = JsonValue::Object(BTreeMap::new());
+            status.inject(&mut error);
+            return error;
+        }
+    };
+    let parsed_marker = match parse_account_marker_param(request.params) {
+        Ok(marker) => marker,
         Err(error) => return error,
     };
 
@@ -211,11 +279,42 @@ pub fn do_account_currencies<S: AccountCurrenciesSource>(
         return rpc_error(RpcErrorCode::ActNotFound);
     }
 
-    let (send, receive) = collect_trustline_currencies(source, &ledger, account_id);
+    let (start_after, start_hint) = parsed_marker.unwrap_or((Uint256::zero(), 0));
+    if parsed_marker.is_some()
+        && !is_on_owner_dir_page(&start_after, start_hint, |page| {
+            source.read_owner_dir_page(&ledger, account_id, page)
+        })
+    {
+        return rpc_error(RpcErrorCode::InvalidParams);
+    }
+
+    let Some(page) = collect_trustline_currencies(
+        source,
+        &ledger,
+        account_id,
+        start_after,
+        start_hint,
+        limit.max(1),
+    ) else {
+        // The marker was checked above, so the walk always finds its start.
+        return rpc_error(RpcErrorCode::InvalidParams);
+    };
+    crate::state::request_load::set_load_type(owner_dir_walk_charge(page.entries));
+
     let JsonValue::Object(object) = &mut result else {
         return result;
     };
-    object.insert("send_currencies".to_owned(), currency_array(&send));
-    object.insert("receive_currencies".to_owned(), currency_array(&receive));
+    if let Some((key, hint)) = page.next {
+        object.insert("limit".to_owned(), JsonValue::Unsigned(u64::from(limit)));
+        object.insert(
+            "marker".to_owned(),
+            JsonValue::String(format_account_marker(key, hint)),
+        );
+    }
+    object.insert("send_currencies".to_owned(), currency_array(&page.send));
+    object.insert(
+        "receive_currencies".to_owned(),
+        currency_array(&page.receive),
+    );
     result
 }

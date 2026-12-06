@@ -428,3 +428,265 @@ fn account_currencies_multiple_currencies_sorted() {
     assert_eq!(send[1], JsonValue::String("GBP".to_owned()));
     assert_eq!(send[2], JsonValue::String("USD".to_owned()));
 }
+
+// rippled 3.5.0 efb3a1eb82: `account_currencies` pages the owner directory
+// with `limit` and `marker`, as `account_lines` does.
+
+fn paged_code(i: usize) -> String {
+    let a = (b'A' + (i / 26) as u8) as char;
+    let b = (b'A' + (i % 26) as u8) as char;
+    format!("Z{a}{b}")
+}
+
+/// An account whose owner directory holds `per_page[n]` receivable trust
+/// lines on page `n`, each with its own currency, linked through
+/// `sfIndexNext`. Each line's node fields name its page.
+fn paged_source(account: AccountID, per_page: &[usize]) -> (FakeSource, Vec<String>) {
+    let peer = sample_account(0xEE);
+    let mut source = FakeSource {
+        ledger: Some(closed_ledger()),
+        ..Default::default()
+    };
+    source
+        .account_roots
+        .insert(account, make_account_root(account));
+    let mut codes = Vec::new();
+    for (page, count) in per_page.iter().enumerate() {
+        let mut keys = Vec::new();
+        for _ in 0..*count {
+            let code = paged_code(codes.len());
+            let mut sle = make_trust_line(account, peer, &code, 0, false, 100, 100);
+            sle.set_field_u64(get_field_by_symbol("sfLowNode"), page as u64);
+            sle.set_field_u64(get_field_by_symbol("sfHighNode"), page as u64);
+            keys.push(*sle.key());
+            source.children.insert(*sle.key(), sle);
+            codes.push(code);
+        }
+        let mut dir = make_owner_page(account, &keys);
+        if page + 1 < per_page.len() {
+            dir.set_field_u64(get_field_by_symbol("sfIndexNext"), page as u64 + 1);
+        }
+        source.owner_pages.insert((account, page as u64), dir);
+    }
+    (source, codes)
+}
+
+fn currencies(object: &BTreeMap<String, JsonValue>, field: &str) -> Vec<String> {
+    let Some(JsonValue::Array(values)) = object.get(field) else {
+        panic!("{field} must be an array");
+    };
+    values
+        .iter()
+        .map(|value| match value {
+            JsonValue::String(text) => text.clone(),
+            other => panic!("expected currency string, got {other:?}"),
+        })
+        .collect()
+}
+
+fn paged_request(account: AccountID, extra: Vec<(&'static str, JsonValue)>) -> JsonValue {
+    let mut fields = vec![("account", JsonValue::String(to_base58(account)))];
+    fields.extend(extra);
+    object(fields)
+}
+
+#[test]
+fn account_currencies_pages_with_limit_and_marker() {
+    let account = sample_account(0x71);
+    let (source, codes) = paged_source(account, &[15, 10]);
+
+    let first = do_account_currencies(
+        &request(
+            paged_request(account, vec![("limit", JsonValue::Unsigned(10))]),
+            2,
+        ),
+        &source,
+    );
+    let first = json_object(&first);
+    assert_eq!(first.get("limit"), Some(&JsonValue::Unsigned(10)));
+    let Some(JsonValue::String(marker)) = first.get("marker") else {
+        panic!("first page must carry a marker: {first:?}");
+    };
+    assert!(marker.ends_with(",0"), "{marker}");
+    assert_eq!(
+        currencies(first, "receive_currencies"),
+        codes[..10].to_vec()
+    );
+
+    let second = do_account_currencies(
+        &request(
+            paged_request(
+                account,
+                vec![
+                    ("limit", JsonValue::Unsigned(10)),
+                    ("marker", JsonValue::String(marker.clone())),
+                ],
+            ),
+            2,
+        ),
+        &source,
+    );
+    let second = json_object(&second);
+    let Some(JsonValue::String(marker)) = second.get("marker") else {
+        panic!("second page must carry a marker: {second:?}");
+    };
+    // The 20th entry is on page 1, so the marker names page 1.
+    assert!(marker.ends_with(",1"), "{marker}");
+    assert_eq!(
+        currencies(second, "receive_currencies"),
+        codes[10..20].to_vec()
+    );
+
+    let third = do_account_currencies(
+        &request(
+            paged_request(
+                account,
+                vec![
+                    ("limit", JsonValue::Unsigned(10)),
+                    ("marker", JsonValue::String(marker.clone())),
+                ],
+            ),
+            2,
+        ),
+        &source,
+    );
+    let third = json_object(&third);
+    assert_eq!(third.get("marker"), None);
+    assert_eq!(third.get("limit"), None);
+    assert_eq!(
+        currencies(third, "receive_currencies"),
+        codes[20..].to_vec()
+    );
+}
+
+#[test]
+fn account_currencies_exactly_limit_entries_has_no_marker() {
+    let account = sample_account(0x72);
+    let (source, codes) = paged_source(account, &[10]);
+    let result = do_account_currencies(
+        &request(
+            paged_request(account, vec![("limit", JsonValue::Unsigned(10))]),
+            2,
+        ),
+        &source,
+    );
+    let result = json_object(&result);
+    assert_eq!(result.get("marker"), None);
+    assert_eq!(currencies(result, "receive_currencies"), codes);
+}
+
+#[test]
+fn account_currencies_limit_is_clamped_for_users_and_not_for_admins() {
+    let account = sample_account(0x73);
+    let (source, _) = paged_source(account, &[12]);
+
+    // A user's limit of 1 is raised to the minimum of 10.
+    let user = do_account_currencies(
+        &request(
+            paged_request(account, vec![("limit", JsonValue::Unsigned(1))]),
+            2,
+        ),
+        &source,
+    );
+    let user = json_object(&user);
+    assert_eq!(user.get("limit"), Some(&JsonValue::Unsigned(10)));
+    assert_eq!(currencies(user, "receive_currencies").len(), 10);
+
+    let params = paged_request(account, vec![("limit", JsonValue::Unsigned(1))]);
+    let admin = do_account_currencies(
+        &AccountCurrenciesRequest {
+            params: &params,
+            api_version: 2,
+            role: RpcRole::Admin,
+        },
+        &source,
+    );
+    let admin = json_object(&admin);
+    assert_eq!(admin.get("limit"), Some(&JsonValue::Unsigned(1)));
+    assert_eq!(currencies(admin, "receive_currencies").len(), 1);
+}
+
+#[test]
+fn account_currencies_rejects_invalid_limit_and_marker() {
+    let account = sample_account(0x74);
+    let (source, _) = paged_source(account, &[3]);
+    let error = |extra: Vec<(&'static str, JsonValue)>| {
+        let result = do_account_currencies(&request(paged_request(account, extra), 2), &source);
+        let object = json_object(&result).clone();
+        (
+            object.get("error").cloned(),
+            object.get("error_message").cloned(),
+        )
+    };
+
+    assert_eq!(
+        error(vec![("limit", JsonValue::String("ten".to_owned()))]),
+        (
+            Some(JsonValue::String("invalidParams".to_owned())),
+            Some(JsonValue::String(
+                "Invalid field 'limit', not unsigned integer.".to_owned()
+            ))
+        )
+    );
+    assert_eq!(
+        error(vec![("marker", JsonValue::Unsigned(1))]),
+        (
+            Some(JsonValue::String("invalidParams".to_owned())),
+            Some(JsonValue::String(
+                "Invalid field 'marker', not string.".to_owned()
+            ))
+        )
+    );
+    assert_eq!(
+        error(vec![("marker", JsonValue::String("nonsense".to_owned()))]).0,
+        Some(JsonValue::String("invalidParams".to_owned()))
+    );
+    // A well-formed marker whose page hint does not name the page holding
+    // the entry.
+    let entry = source.owner_pages[&(account, 0)]
+        .get_field_v256(get_field_by_symbol("sfIndexes"))
+        .value()[0];
+    assert_eq!(
+        error(vec![("marker", JsonValue::String(format!("{entry},1")))]).0,
+        Some(JsonValue::String("invalidParams".to_owned()))
+    );
+    // An entry that is not in the directory at all.
+    assert_eq!(
+        error(vec![(
+            "marker",
+            JsonValue::String(format!("{},0", sample_hash(0x99)))
+        )])
+        .0,
+        Some(JsonValue::String("invalidParams".to_owned()))
+    );
+    // The real page is accepted.
+    assert_eq!(
+        error(vec![("marker", JsonValue::String(format!("{entry},0")))]).0,
+        None
+    );
+}
+
+#[test]
+fn account_currencies_charges_by_owner_dir_walk() {
+    let account = sample_account(0x75);
+    let charge = |source: &FakeSource, extra: Vec<(&'static str, JsonValue)>| {
+        let params = paged_request(account, extra);
+        let request = AccountCurrenciesRequest {
+            params: &params,
+            api_version: 2,
+            role: RpcRole::User,
+        };
+        rpc::with_load_type_scope(|| do_account_currencies(&request, source)).1
+    };
+
+    let (small, _) = paged_source(account, &[400]);
+    assert_eq!(charge(&small, vec![]), rpc::RpcLoadType::MediumBurden);
+
+    let (large, _) = paged_source(account, &[401]);
+    assert_eq!(charge(&large, vec![]), rpc::RpcLoadType::HeavyBurden);
+    // A page of 400 entries is medium even though more remain.
+    assert_eq!(
+        charge(&large, vec![("limit", JsonValue::Unsigned(400))]),
+        rpc::RpcLoadType::MediumBurden
+    );
+}

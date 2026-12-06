@@ -211,4 +211,5 @@ pub(super) fn error_fields(value: &JsonValue) -> (&str, i64, &str) {
 }
 
 mod detection;
+mod paging;
 mod recommendations;

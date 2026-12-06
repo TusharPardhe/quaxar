@@ -18,20 +18,12 @@ use crate::protocol_version::ProtocolVersion;
 use crate::slot::{MAX_TX_QUEUE_SIZE, SystemClock};
 use crate::squelch::Squelch;
 use crate::tuning::{
-    CONVERGED_LEDGER_LIMIT, DIVERGED_LEDGER_LIMIT, MAX_DIVERGED_TIME, MAX_UNKNOWN_TIME,
-    PEER_TIMER_INTERVAL, SENDQ_INTERVALS, TARGET_SEND_QUEUE,
+    CONVERGED_LEDGER_LIMIT, DIVERGED_LEDGER_LIMIT, DROP_SEND_QUEUE, DROP_SEND_QUEUE_BYTES,
+    MAX_DIVERGED_TIME, MAX_SEND_QUEUE_BYTES, MAX_UNKNOWN_TIME, PEER_TIMER_INTERVAL,
+    SEND_QUEUE_LOG_FREQ, SENDQ_INTERVALS, TARGET_SEND_QUEUE,
 };
 
 const RECENT_PEER_KNOWLEDGE_CAPACITY: usize = 128;
-/// Matches rippled's `Tuning::kDropSendQueue` item admission boundary.
-pub(crate) const SEND_QUEUE_CAPACITY: usize = 192;
-/// Byte accounting is bounded by a Rust transport adaptation, not a rippled
-/// byte-parity claim: the source-backed item budget above multiplied by the
-/// decoder-owned maximum wire frame (payload/decompressed limit plus the
-/// 10-byte header retained by `SESSION_RAW_BUFFER_CAPACITY`).
-const MAXIMUM_OUTBOUND_WIRE_FRAME_SIZE: usize = crate::MAXIMUM_MESSAGE_SIZE + 10;
-pub(crate) const SEND_QUEUE_BYTE_CAPACITY: usize =
-    SEND_QUEUE_CAPACITY * MAXIMUM_OUTBOUND_WIRE_FRAME_SIZE;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tracking {
@@ -258,14 +250,17 @@ pub struct PeerImp {
     #[cfg(any(test, feature = "charge-capture"))]
     charges: Mutex<Vec<(Charge, String)>>,
     squelch: Mutex<Squelch>,
-    /// Set when a non-droppable message cannot enter the send queue (byte
-    /// memory guard or a closed session channel).
+    /// Set when a message cannot enter the send queue (byte memory guard or
+    /// a closed session channel).
     /// The session stop signal then tears down the non-reading peer.
     disconnect_requested: AtomicBool,
     /// Installed by OverlayImpl for outbound peers. Mirrors
     /// PeerImp::onTimer calling peerFinder().onFailure(slot_) before close.
     outbound_failure_notifier: Mutex<Option<Arc<dyn Fn(SocketAddr, bool) + Send + Sync>>>,
     created_at: Instant,
+    /// The requests made of this peer and relayed through it (rippled 3.5.0
+    /// `objectRequests_`, `ledgerDataRequests_`, `relayedRequests_`, ...).
+    requests: crate::peer::peer_requests::PeerRequestState,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -417,6 +412,7 @@ impl PeerImp {
             disconnect_requested: AtomicBool::new(false),
             outbound_failure_notifier: Mutex::new(None),
             created_at: Instant::now(),
+            requests: crate::peer::peer_requests::PeerRequestState::default(),
         })
     }
 
@@ -518,7 +514,8 @@ impl PeerImp {
     /// Start exactly one 60-second PeerImp lifecycle timer after activation.
     pub fn start_lifecycle_timer(self: &Arc<Self>, handle: &tokio::runtime::Handle) {
         let mut timer = self.lifecycle_timer.lock().expect("peer timer lock");
-        if timer.is_some() {
+        // rippled 6f5643057e: the timer is armed only on an open peer.
+        if timer.is_some() || self.disconnect_requested() {
             return;
         }
         let peer = Arc::downgrade(self);
@@ -616,11 +613,11 @@ impl PeerImp {
     /// Not Useful deadlines, reject a missed prior ping, then send a newly
     /// cookie-bound PING.
     fn on_timer(&self) {
-        // rippled resets largeSendq_ in send() when queue < target, NOT in
-        // onTimer. Here we only increment/check.
-        if self.send_queue_size() >= TARGET_SEND_QUEUE
-            && self.large_sendq.fetch_add(1, Ordering::AcqRel) >= SENDQ_INTERVALS
-        {
+        // rippled `largeSendq_++ >= kSendqIntervals`: every tick counts, and
+        // a send that finds the queue under the target count and under
+        // DROP_SEND_QUEUE_BYTES resets the count. The ping sent below is such
+        // a send for a peer that keeps reading.
+        if self.large_sendq.fetch_add(1, Ordering::AcqRel) >= SENDQ_INTERVALS {
             tracing::warn!(
                 target: "overlay",
                 peer_id = %self.id,
@@ -684,6 +681,15 @@ impl PeerImp {
     #[cfg(test)]
     fn on_timer_for_test(&self) {
         self.on_timer();
+    }
+
+    #[cfg(test)]
+    fn outstanding_ping_sequence(&self) -> Option<u32> {
+        self.outstanding_ping
+            .lock()
+            .expect("peer ping lock")
+            .as_ref()
+            .map(|ping| ping.sequence)
     }
 
     pub fn set_fixed(&self, fixed: bool) {
@@ -941,7 +947,11 @@ impl PeerImp {
         self.tx_queue.lock().expect("peer tx queue lock").clear();
     }
 
-    pub fn apply_squelch(&self, validator: PublicKey, duration: Duration) -> bool {
+    pub fn apply_squelch(
+        &self,
+        validator: PublicKey,
+        duration: Duration,
+    ) -> crate::squelch::AddSquelchResult {
         self.squelch
             .lock()
             .expect("peer squelch lock")
@@ -1084,14 +1094,6 @@ impl PeerImp {
 }
 
 impl PeerImp {
-    fn is_droppable_send(&self, message: &Message) -> bool {
-        match &message.protocol().payload {
-            ProtocolPayload::LedgerData(_) => true,
-            ProtocolPayload::GetObjects(reply) => !reply.query,
-            _ => false,
-        }
-    }
-
     /// Notify the bootcache/peerfinder that an outbound peer was not useful,
     /// lowering its valence for future selection (rippled: peerFinder().onFailure(slot_)).
     fn notify_outbound_failure(&self) {
@@ -1131,132 +1133,204 @@ impl PeerImp {
     }
 }
 
-/// Reserve one active-session queue slot.
+/// Which limit a send-queue reservation is refused at (rippled
+/// `reserveSendQueueBytes` and `reserveRelayedSendQueueBytes`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reservation {
+    /// Refused if the queue would then pass `MAX_SEND_QUEUE_BYTES`.
+    Send,
+    /// Refused if the queue is already at `DROP_SEND_QUEUE_BYTES`, so relayed
+    /// messages alone never take the queue to the limit the peer is failed at.
+    Relayed,
+}
+
+/// Reserve one message on the queue in one atomic step per counter, so
+/// concurrent senders cannot all pass the check. Returns the queue's message
+/// count and bytes before this message.
 ///
-/// rippled `PeerImp::send` pushes onto an unbounded `sendQueue_`; a peer that
-/// stops reading is disconnected only by `onTimer` after `kSendqIntervals`
-/// consecutive ticks with the queue at or above `kTargetSendQueue`. Only
-/// reply-like traffic is shed at `kDropSendQueue` (rippled skips serving
-/// TMGetLedger/TMGetObjectByHash when `sendQueue_.size() >= kDropSendQueue`).
-/// The byte envelope is a Rust memory guard, not a rippled boundary.
-fn reserve_active_send(
+/// rippled's `sendQueue_` has no message cap, and neither has this queue: a
+/// reply is held back by the busy checks made before a request is served
+/// (`Peer::is_send_queue_busy`, `is_send_queue_over_bytes`), not here.
+fn reserve_send(
     depth: &AtomicUsize,
     bytes: &AtomicUsize,
     message_bytes: usize,
-    droppable: bool,
-) -> Option<usize> {
-    let depth_before = loop {
-        let current = depth.load(Ordering::Acquire);
-        if droppable && current >= SEND_QUEUE_CAPACITY {
-            return None;
-        }
-        if depth
-            .compare_exchange(current, current + 1, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            break current;
-        }
-    };
+    reservation: Reservation,
+) -> Option<(usize, usize)> {
+    let mut reserved = bytes.load(Ordering::Acquire);
     loop {
-        let current = bytes.load(Ordering::Acquire);
-        if current.saturating_add(message_bytes) > SEND_QUEUE_BYTE_CAPACITY {
-            depth.fetch_sub(1, Ordering::AcqRel);
+        let refused = match reservation {
+            Reservation::Send => reserved.saturating_add(message_bytes) > MAX_SEND_QUEUE_BYTES,
+            Reservation::Relayed => reserved >= DROP_SEND_QUEUE_BYTES,
+        };
+        if refused {
             return None;
         }
-        if bytes
-            .compare_exchange(
-                current,
-                current + message_bytes,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-        {
-            return Some(depth_before);
+        match bytes.compare_exchange_weak(
+            reserved,
+            reserved + message_bytes,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break,
+            Err(current) => reserved = current,
+        }
+    }
+    let depth_before = depth.fetch_add(1, Ordering::AcqRel);
+    Some((depth_before, reserved))
+}
+
+/// rippled `isSendQueueBusy`: at `DROP_SEND_QUEUE` messages or
+/// `DROP_SEND_QUEUE_BYTES` bytes.
+fn send_queue_busy(depth: usize, bytes: usize) -> bool {
+    depth >= DROP_SEND_QUEUE || bytes >= DROP_SEND_QUEUE_BYTES
+}
+
+impl PeerImp {
+    /// The uncompressed bytes of the messages accepted for outbound delivery
+    /// and not yet written (rippled `sendQueueBytes_`).
+    pub fn send_queue_bytes(&self) -> usize {
+        let outbound = self.outbound_state.lock().expect("peer outbound lock");
+        outbound.session_queue_bytes.as_ref().map_or_else(
+            || outbound.queued_bytes,
+            |bytes| bytes.load(Ordering::Acquire),
+        )
+    }
+
+    /// rippled `PeerImp::droppedOversized`: a message whose payload is larger
+    /// than the header can describe (`Message::oversized`, which `Message::new`
+    /// leaves unserialized) is dropped, and the peer kept.
+    fn dropped_oversized(&self, message: &Message) -> bool {
+        if !message.oversized() {
+            return false;
+        }
+        tracing::debug!(
+            target: "overlay",
+            peer_id = %self.id,
+            category = message.category().as_str(),
+            "dropping oversized message"
+        );
+        true
+    }
+
+    /// Queue `message` under `reservation`. Returns whether it was queued, or
+    /// `None` if the reservation was refused.
+    fn enqueue(&self, message: Message, reservation: Reservation) -> Option<bool> {
+        let message_bytes = message.get_buffer_size();
+        let mut outbound_state = self.outbound_state.lock().expect("peer outbound lock");
+        let Some(session_tx) = outbound_state.session_tx.clone() else {
+            // Before the session starts, messages wait here under the same
+            // limits.
+            let depth_before = outbound_state.queued_messages.len();
+            let bytes_before = outbound_state.queued_bytes;
+            let refused = match reservation {
+                Reservation::Send => {
+                    bytes_before.saturating_add(message_bytes) > MAX_SEND_QUEUE_BYTES
+                }
+                Reservation::Relayed => bytes_before >= DROP_SEND_QUEUE_BYTES,
+            };
+            if refused {
+                return None;
+            }
+            outbound_state.queued_messages.push(message);
+            outbound_state.queued_bytes += message_bytes;
+            self.note_send_queue_before_push(depth_before, bytes_before);
+            return Some(true);
+        };
+        let depth = Arc::clone(
+            outbound_state
+                .session_queue_depth
+                .as_ref()
+                .expect("active session must have queue depth"),
+        );
+        let bytes = Arc::clone(
+            outbound_state
+                .session_queue_bytes
+                .as_ref()
+                .expect("active session must have queue bytes"),
+        );
+        drop(outbound_state);
+
+        let (depth_before, bytes_before) =
+            reserve_send(depth.as_ref(), bytes.as_ref(), message_bytes, reservation)?;
+        match session_tx.send(message) {
+            Ok(()) => {
+                self.note_send_queue_before_push(depth_before, bytes_before);
+                Some(true)
+            }
+            Err(_) => {
+                // A message that is not queued gives back what it reserved.
+                depth.fetch_sub(1, Ordering::AcqRel);
+                bytes.fetch_sub(message_bytes, Ordering::AcqRel);
+                Some(false)
+            }
+        }
+    }
+
+    /// rippled `enqueue`: a peer is expected to have a small queue
+    /// periodically, under the target count and under the byte limit for
+    /// serving, measured before the new message.
+    fn note_send_queue_before_push(&self, depth_before: usize, bytes_before: usize) {
+        if depth_before < TARGET_SEND_QUEUE && bytes_before < DROP_SEND_QUEUE_BYTES {
+            self.large_sendq.store(0, Ordering::Release);
+        } else if depth_before.is_multiple_of(SEND_QUEUE_LOG_FREQ) {
+            tracing::debug!(
+                target: "overlay",
+                peer_id = %self.id,
+                "{} sendq: {depth_before} messages, {bytes_before} bytes",
+                self.name()
+            );
         }
     }
 }
 
 impl Peer for PeerImp {
+    /// rippled `PeerImp::send`: a message too large to frame is dropped, and
+    /// a peer whose queue would pass `MAX_SEND_QUEUE_BYTES` is failed.
     fn send(&self, message: Message) {
-        if self.disconnect_requested.load(Ordering::Acquire) {
+        // rippled 3.5.0 b8dedb8aae, b44db94fed: a message too large to frame
+        // is not serialized, and is dropped rather than sent.
+        if self.disconnect_requested.load(Ordering::Acquire) || self.dropped_oversized(&message) {
             return;
         }
+        // Record what the message asks of this peer, so its reply is accepted.
+        self.requests
+            .note_outbound_at(&message.protocol().payload, Instant::now());
+        if self.enqueue(message, Reservation::Send).is_none() {
+            tracing::warn!(
+                target: "overlay",
+                peer_id = %self.id,
+                "Send queue over byte limit"
+            );
+            self.request_disconnect();
+        }
+    }
 
-        let droppable = self.is_droppable_send(&message);
-        let message_bytes = message.get_buffer_size();
-        if message_bytes > MAXIMUM_OUTBOUND_WIRE_FRAME_SIZE {
-            // The transport framing owner rejects any single item outside the
-            // decoder's existing wire-frame maximum before it can invalidate
-            // the derived queue byte envelope.
-            if !droppable {
-                self.request_disconnect();
-            }
-            return;
+    /// rippled `PeerImp::sendRelayed`: never fails the peer, since traffic
+    /// other peers make this node pass on must not disconnect this one.
+    fn send_relayed(&self, message: Message) -> bool {
+        if self.disconnect_requested.load(Ordering::Acquire) || self.dropped_oversized(&message) {
+            return false;
         }
-        let session = {
-            let mut outbound_state = self.outbound_state.lock().expect("peer outbound lock");
-            let Some(session_tx) = outbound_state.session_tx.clone() else {
-                let queue_depth_before_push = outbound_state.queued_messages.len();
-                if queue_depth_before_push < SEND_QUEUE_CAPACITY
-                    && outbound_state.queued_bytes.saturating_add(message_bytes)
-                        <= SEND_QUEUE_BYTE_CAPACITY
-                {
-                    outbound_state.queued_messages.push(message);
-                    outbound_state.queued_bytes += message_bytes;
-                    // rippled tests sendQueue_.size() before pushing the new
-                    // message when deciding whether to reset largeSendq_.
-                    if queue_depth_before_push < TARGET_SEND_QUEUE {
-                        self.large_sendq.store(0, Ordering::Release);
-                    }
-                    return;
-                }
-                if droppable {
-                    return;
-                }
-                drop(outbound_state);
-                self.request_disconnect();
-                return;
-            };
-            let queue_depth = outbound_state
-                .session_queue_depth
-                .as_ref()
-                .expect("active session must have queue depth")
-                .clone();
-            let queue_bytes = outbound_state
-                .session_queue_bytes
-                .as_ref()
-                .expect("active session must have queue bytes")
-                .clone();
-            (session_tx, queue_depth, queue_bytes)
-        };
+        match self.enqueue(message, Reservation::Relayed) {
+            Some(queued) => queued,
+            None => {
+                tracing::debug!(
+                    target: "overlay",
+                    peer_id = %self.id,
+                    "send queue busy, dropping relayed message"
+                );
+                false
+            }
+        }
+    }
 
-        let Some(queue_depth_before_push) =
-            reserve_active_send(session.1.as_ref(), session.2.as_ref(), message_bytes, droppable)
-        else {
-            // Reply-like traffic is shed at kDropSendQueue. Non-droppable
-            // traffic only reaches here when the byte memory guard is hit.
-            if !droppable {
-                self.request_disconnect();
-            }
-            return;
-        };
-        match session.0.send(message) {
-            Ok(()) => {
-                // The reset decision is based on the queue depth before this
-                // message was pushed, exactly as in rippled.
-                if queue_depth_before_push < TARGET_SEND_QUEUE {
-                    self.large_sendq.store(0, Ordering::Release);
-                }
-            }
-            Err(_) => {
-                session.1.fetch_sub(1, Ordering::AcqRel);
-                session.2.fetch_sub(message_bytes, Ordering::AcqRel);
-                if !droppable {
-                    self.request_disconnect();
-                }
-            }
-        }
+    fn is_send_queue_busy(&self) -> bool {
+        send_queue_busy(self.send_queue_size(), self.send_queue_bytes())
+    }
+
+    fn is_send_queue_over_bytes(&self) -> bool {
+        self.send_queue_bytes() >= DROP_SEND_QUEUE_BYTES
     }
 
     fn send_queue_size(&self) -> usize {
@@ -1325,6 +1399,10 @@ impl Peer for PeerImp {
 
     fn id(&self) -> PeerId {
         self.id
+    }
+
+    fn requests(&self) -> Option<&crate::peer::peer_requests::PeerRequestState> {
+        Some(&self.requests)
     }
 
     fn cluster(&self) -> bool {
@@ -1647,7 +1725,7 @@ mod tests {
     use basics::base_uint::Uint256;
     use protocol::{KeyType, SecretKey, derive_public_key};
 
-    use super::{PeerImp, SEND_QUEUE_CAPACITY, Tracking};
+    use super::{PeerImp, Tracking};
     use crate::message::ProtocolPayload;
     use crate::peer::{Peer, ProtocolFeature};
     use crate::protocol_version::ProtocolVersion;
@@ -1792,7 +1870,10 @@ mod tests {
         assert!(peer.reserved());
         assert!(peer.tx_reduce_relay_enabled());
 
-        assert!(peer.apply_squelch(public, Duration::from_secs(300)));
+        assert_eq!(
+            peer.apply_squelch(public, Duration::from_secs(300)),
+            crate::squelch::AddSquelchResult::Added
+        );
         assert!(peer.is_squelched(public));
         peer.remove_squelch(public);
         assert!(!peer.is_squelched(public));
@@ -2352,5 +2433,222 @@ mod json_tests {
             super::endpoint_string("[2001:db8::7]:0".parse().expect("v6 no port")),
             "2001:db8::7"
         );
+    }
+}
+
+/// rippled 3.5.0 send-queue byte accounting (d160d1f9cb, b44db94fed).
+#[cfg(test)]
+mod send_queue_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use protocol::{KeyType, SecretKey, derive_public_key};
+
+    use super::PeerImp;
+    use crate::message::{Message, ProtocolMessage, ProtocolPayload, TmLedgerData, TmPing};
+    use crate::peer::Peer;
+    use crate::tuning::{
+        DROP_SEND_QUEUE, DROP_SEND_QUEUE_BYTES, MAX_SEND_QUEUE_BYTES, SENDQ_INTERVALS,
+    };
+
+    fn attached_peer(seed: u8) -> (Arc<PeerImp>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let secret = SecretKey::from_bytes([seed; 32]);
+        let public = derive_public_key(KeyType::Secp256k1, &secret).expect("public key");
+        let peer = PeerImp::new(
+            u32::from(seed),
+            format!("127.0.0.1:{}", 40_000 + u16::from(seed))
+                .parse()
+                .expect("endpoint"),
+            public,
+            "send-queue",
+        );
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        // Keep the receiver alive so sends are accepted.
+        std::mem::forget(receiver);
+        let (stop, stop_rx) = tokio::sync::watch::channel(false);
+        std::mem::forget(stop_rx);
+        let (_pending, depth, bytes) = peer.attach_session(sender, stop);
+        (peer, depth, bytes)
+    }
+
+    fn ping(seq: u32) -> Message {
+        Message::new(
+            ProtocolMessage::new(ProtocolPayload::Ping(TmPing {
+                r#type: 0,
+                seq: Some(seq),
+                ping_time: None,
+                net_time: None,
+            })),
+            None,
+        )
+    }
+
+    fn ledger_data() -> Message {
+        Message::new(
+            ProtocolMessage::new(ProtocolPayload::LedgerData(TmLedgerData {
+                ledger_hash: vec![1; 32],
+                ledger_seq: 1,
+                r#type: 1,
+                ..TmLedgerData::default()
+            })),
+            None,
+        )
+    }
+
+    #[test]
+    fn constants_match_rippled_tuning() {
+        assert_eq!(DROP_SEND_QUEUE_BYTES, 32 * 1024 * 1024);
+        assert_eq!(MAX_SEND_QUEUE_BYTES, 128 * 1024 * 1024);
+    }
+
+    #[test]
+    fn send_fails_the_peer_only_past_the_max_send_queue_bytes() {
+        let (peer, _depth, bytes) = attached_peer(0x31);
+        let size = ping(1).get_buffer_size();
+
+        bytes.store(MAX_SEND_QUEUE_BYTES - size, Ordering::Release);
+        peer.send(ping(1));
+        assert!(
+            !peer.disconnect_requested(),
+            "exactly at the limit is allowed"
+        );
+        assert_eq!(peer.send_queue_bytes(), MAX_SEND_QUEUE_BYTES);
+
+        peer.send(ping(2));
+        assert!(peer.disconnect_requested(), "past the limit fails the peer");
+        assert_eq!(peer.send_queue_bytes(), MAX_SEND_QUEUE_BYTES);
+    }
+
+    #[test]
+    fn relayed_messages_are_dropped_at_the_drop_bytes_without_failing_the_peer() {
+        let (peer, depth, bytes) = attached_peer(0x32);
+
+        bytes.store(DROP_SEND_QUEUE_BYTES - 1, Ordering::Release);
+        assert!(peer.send_relayed(ping(1)));
+        assert_eq!(depth.load(Ordering::Acquire), 1);
+
+        let before = bytes.load(Ordering::Acquire);
+        assert!(before >= DROP_SEND_QUEUE_BYTES);
+        assert!(!peer.send_relayed(ping(2)));
+        assert!(!peer.disconnect_requested());
+        assert_eq!(bytes.load(Ordering::Acquire), before);
+        assert_eq!(depth.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn the_queue_is_busy_by_message_count_or_bytes() {
+        let (peer, depth, bytes) = attached_peer(0x33);
+        assert!(!peer.is_send_queue_busy());
+
+        bytes.store(DROP_SEND_QUEUE_BYTES, Ordering::Release);
+        assert!(peer.is_send_queue_busy());
+        assert!(peer.is_send_queue_over_bytes());
+        // As in rippled, `send` does not shed replies: the busy checks are
+        // made before a request is served, and a reply is queued.
+        peer.send(ledger_data());
+        assert_eq!(depth.load(Ordering::Acquire), 1);
+        assert!(!peer.disconnect_requested());
+
+        bytes.store(0, Ordering::Release);
+        depth.store(DROP_SEND_QUEUE, Ordering::Release);
+        assert!(peer.is_send_queue_busy());
+        assert!(!peer.is_send_queue_over_bytes());
+    }
+
+    #[test]
+    fn a_queue_over_the_drop_bytes_counts_as_large() {
+        let (peer, _depth, bytes) = attached_peer(0x34);
+        bytes.store(DROP_SEND_QUEUE_BYTES, Ordering::Release);
+
+        // Each timer tick pings; answering keeps the ping timeout away, but
+        // the queue stays over the byte limit, so the count is never reset.
+        for _ in 0..=SENDQ_INTERVALS {
+            assert!(!peer.disconnect_requested());
+            peer.on_timer_for_test();
+            let _ = peer.acknowledge_ping(peer.outstanding_ping_sequence());
+        }
+        assert!(peer.disconnect_requested(), "large send queue by bytes");
+    }
+
+    #[test]
+    fn a_small_queue_resets_the_large_count() {
+        let (peer, _depth, _bytes) = attached_peer(0x35);
+        for _ in 0..=SENDQ_INTERVALS + 2 {
+            peer.on_timer_for_test();
+            let _ = peer.acknowledge_ping(peer.outstanding_ping_sequence());
+        }
+        assert!(!peer.disconnect_requested());
+    }
+
+    #[test]
+    fn an_oversized_message_is_dropped_and_the_peer_kept() {
+        let (peer, depth, _bytes) = attached_peer(0x36);
+        // A payload one byte past what the header's size field can describe.
+        let oversized = Message::new(
+            ProtocolMessage::new(ProtocolPayload::Validation(crate::message::TmValidation {
+                validation: vec![0; crate::MAXIMUM_MESSAGE_SIZE - 4],
+                ..crate::message::TmValidation::default()
+            })),
+            None,
+        );
+        assert!(oversized.oversized());
+        assert!(peer.dropped_oversized(&oversized));
+        peer.send(oversized.clone());
+        assert_eq!(depth.load(Ordering::Acquire), 0);
+        assert!(!peer.disconnect_requested());
+        assert!(!peer.send_relayed(oversized));
+        assert_eq!(depth.load(Ordering::Acquire), 0);
+        peer.send(ping(1));
+        assert_eq!(depth.load(Ordering::Acquire), 1);
+        assert!(!peer.dropped_oversized(&ping(2)));
+    }
+
+    // After merging overlay-a and overlay-b, `send` records an outbound
+    // request once, and not for a message it drops as oversized.
+    #[test]
+    fn send_records_a_request_once_and_not_for_an_oversized_message() {
+        use crate::message::TmGetLedger;
+        let (peer, depth, _bytes) = attached_peer(0x39);
+        let hash = basics::base_uint::Uint256::from_slice(&[7; 32]).expect("hash");
+        let get_ledger = |node_id: Vec<u8>| {
+            Message::new(
+                ProtocolMessage::new(ProtocolPayload::GetLedger(TmGetLedger {
+                    itype: 2,
+                    ledger_hash: Some(hash.data().to_vec()),
+                    node_i_ds: vec![node_id],
+                    ..TmGetLedger::default()
+                })),
+                None,
+            )
+        };
+        let requests = peer.requests().expect("PeerImp keeps request state");
+
+        let oversized = get_ledger(vec![0; crate::MAXIMUM_MESSAGE_SIZE]);
+        assert!(oversized.oversized());
+        peer.send(oversized);
+        assert_eq!(depth.load(Ordering::Acquire), 0);
+        assert!(!requests.consume_ledger_data_request(hash));
+
+        peer.send(get_ledger(vec![0; 33]));
+        assert_eq!(depth.load(Ordering::Acquire), 1);
+        assert!(requests.consume_ledger_data_request(hash));
+        assert!(
+            !requests.consume_ledger_data_request(hash),
+            "one send records one request"
+        );
+    }
+
+    // rippled 6f5643057e: the peer timer is armed only on an open peer.
+    #[tokio::test]
+    async fn the_lifecycle_timer_is_not_armed_on_a_closed_peer() {
+        let (peer, _depth, _bytes) = attached_peer(0x37);
+        peer.request_disconnect();
+        peer.start_lifecycle_timer(&tokio::runtime::Handle::current());
+        assert!(!peer.lifecycle_timer_active());
+
+        let (open, _depth, _bytes) = attached_peer(0x38);
+        open.start_lifecycle_timer(&tokio::runtime::Handle::current());
+        assert!(open.lifecycle_timer_active());
+        open.stop_lifecycle_timer();
     }
 }

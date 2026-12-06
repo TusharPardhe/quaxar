@@ -52,7 +52,7 @@ pub use domain::timeout_counter;
 pub use domain::token_helpers;
 pub use domain::transaction_state_sf;
 pub use domain::trustline;
-pub use flow_sandbox::FlowSandbox;
+pub use flow_sandbox::{BoundedTxMetaApply, FlowSandbox, StrandBaseView};
 pub use history_runtime::history;
 pub use history_runtime::history::LedgerStoreLoader;
 pub use history_runtime::history_fetch;
@@ -64,6 +64,7 @@ pub use history_runtime::replayer;
 pub use views::apply_state_table;
 pub use views::apply_view;
 pub use views::cached_sles;
+pub use views::build_read_view;
 pub use views::cached_view;
 pub use views::directory as apply_directory;
 pub use views::flow_sandbox;
@@ -87,10 +88,10 @@ pub use amendment_table::{AmendmentTable, FeatureInfo, VoteBehavior};
 pub use amm_helpers::{
     IsDeposit, RelativeDistanceAmount, adjust_amounts_by_lp_tokens, adjust_asset_in_by_tokens,
     adjust_asset_out_by_tokens, adjust_frac_by_tokens, adjust_lp_tokens, amm_asset_in,
-    amm_asset_out, amm_lp_tokens, check_amm_precision_loss, get_rounded_asset,
-    get_rounded_asset_with_product, get_rounded_lp_tokens, get_rounded_lp_tokens_with_product,
-    lp_tokens_in, lp_tokens_out, multiply, solve_quadratic_eq_smallest,
-    within_relative_distance_amount, within_relative_distance_quality,
+    amm_asset_out, amm_lp_tokens, check_amm_precision_loss, check_lp_token_floor,
+    get_rounded_asset, get_rounded_asset_with_product, get_rounded_lp_tokens,
+    get_rounded_lp_tokens_with_product, lp_tokens_in, lp_tokens_out, multiply,
+    solve_quadratic_eq_smallest, within_relative_distance_amount, within_relative_distance_quality,
 };
 pub use amm_utils::{
     amm_account_holds, amm_holds, amm_lp_holds, amm_lp_holds_from_sle, amm_pool_holds,
@@ -107,6 +108,7 @@ pub use basics::sha_map_hash::SHAMapHash;
 use basics::tagged_cache::CacheClock;
 pub use book_listeners::{BookListenerSubscriber, BookListeners};
 pub use cached_sles::CachedSles;
+pub use build_read_view::BuildReadView;
 pub use cached_view::CachedView;
 /// rippled `CachedLedger`: a ledger read through the application's shared
 /// `CachedSLEs`, which the open ledger uses as its base
@@ -153,16 +155,17 @@ pub use holder::LedgerHolder;
 pub use ledger_fetcher::{
     INBOUND_LEDGER_MAX_NEEDED_STATE_HASHES, INBOUND_LEDGER_MAX_NEEDED_TX_HASHES,
     INBOUND_LEDGER_MAX_PACKET_NODES_PER_STEP, INBOUND_LEDGER_MAX_USEFUL_PEERS,
-    InboundLedgerCompletionDisposition, InboundLedgerDataType, InboundLedgerJournal,
-    InboundLedgerLocal, InboundLedgerNodeData, InboundLedgerObjectType, InboundLedgerPacket,
-    InboundLedgerPacketDebugStats, InboundLedgerPacketError, InboundLedgerPacketShape,
-    InboundLedgerPeerScore, InboundLedgerPlannerState, InboundLedgerReason,
-    InboundLedgerReceivedPacket, InboundLedgerRequest, InboundLedgerRequestTrigger,
-    InboundLedgerRunDataResult, InboundLedgerStore, InboundLedgerTimerResult,
-    NullInboundLedgerJournal, TreeAdvance, TreeKind, TreePlan, TreePlanId, TriggerSetup,
-    get_needed_hashes_with_family, make_get_ledger_with_node_ids, make_inbound_get_ledger_request,
-    make_inbound_needed_by_hash_request, needed_hashes_with_family,
-    needed_hashes_with_family_and_first_child, select_inbound_ledger_reply_peers,
+    INBOUND_LEDGER_REQ_NODES, InboundLedgerCompletionDisposition, InboundLedgerDataType,
+    InboundLedgerJournal, InboundLedgerLocal, InboundLedgerNodeData, InboundLedgerObjectType,
+    InboundLedgerPacket, InboundLedgerPacketDebugStats, InboundLedgerPacketError,
+    InboundLedgerPacketShape, InboundLedgerPeerScore, InboundLedgerPlannerState,
+    InboundLedgerReason, InboundLedgerReceivedPacket, InboundLedgerRequest,
+    InboundLedgerRequestTrigger, InboundLedgerRunDataResult, InboundLedgerStore,
+    InboundLedgerTimerResult, NullInboundLedgerJournal, TreeAdvance, TreeKind, TreePlan,
+    TreePlanId, TriggerSetup, get_needed_hashes_with_family, make_get_ledger_with_node_ids,
+    make_inbound_get_ledger_request, make_inbound_needed_by_hash_request,
+    needed_hashes_with_family, needed_hashes_with_family_and_first_child,
+    select_inbound_ledger_reply_peers, select_inbound_ledger_useful_peers,
     uses_aggressive_by_hash_timeout,
 };
 // Removed: InboundLedgersLocal, InboundLedgerRoute, stash_stale_packet
@@ -1474,6 +1477,39 @@ impl Ledger {
         Ok(snapshot)
     }
 
+    /// rippled 3.5.0 `collectFeeLevels` (cddc9cef27) walks the transaction
+    /// map and parses each leaf under its own `try`, so one leaf that does
+    /// not parse is left out instead of aborting the walk. This returns one
+    /// entry per leaf: the decoded transaction or why it did not decode. A
+    /// traversal failure (a missing node) still fails the whole walk.
+    pub fn tx_snapshot_per_leaf(
+        &self,
+    ) -> Result<Vec<Result<LedgerTxRead, LedgerTxReadError>>, TraversalError> {
+        let mut stack: Vec<NodePathEntry> = Vec::new();
+        let mut snapshot = Vec::new();
+        let mut current = self.tx_map.peek_first_item(&mut stack, &mut |_| None)?;
+
+        while let Some(node) = current {
+            if !node.is_leaf() {
+                break;
+            }
+
+            let item = node
+                .peek_item()
+                .expect("ledger tx snapshot leaf nodes should carry an item");
+            match decode_tx_node(self.header.seq, &node) {
+                Ok(Some(decoded)) => snapshot.push(Ok(decoded)),
+                Ok(None) => {}
+                Err(error) => snapshot.push(Err(error)),
+            }
+            current = self
+                .tx_map
+                .peek_next_item(item.key(), &mut stack, &mut |_| None)?;
+        }
+
+        Ok(snapshot)
+    }
+
     pub fn tx_snapshot_with_family<CLOCK, S, FB, F, MR, NS>(
         &self,
         family: &SHAMapFamily<CLOCK, S, FB, F, MR, NS>,
@@ -1788,6 +1824,26 @@ impl Ledger {
         })
     }
 
+    /// Like [`Self::visit_state_sles_while`], but reports a state item that
+    /// does not parse as a ledger entry as `Err(key)` instead of skipping it
+    /// silently, so a caller can account for it (rippled 463779a158).
+    pub fn visit_state_entries_while<V>(&self, visit: &mut V) -> Result<(), TraversalError>
+    where
+        V: FnMut(Result<&STLedgerEntry, Uint256>) -> bool,
+    {
+        self.state_map.visit_nodes(&mut |_| None, &mut |node| {
+            if !node.is_leaf() {
+                return true;
+            }
+
+            let item = node.peek_item().expect("leaf nodes should carry an item");
+            match parse_state_sle_any(item.data(), item.key()) {
+                Some(sle) => visit(Ok(&sle)),
+                None => visit(Err(item.key())),
+            }
+        })
+    }
+
     pub fn visit_state_sles_with_family<CLOCK, S, C, F, MR, NS, V>(
         &self,
         family: &SHAMapFamily<CLOCK, S, C, F, MR, NS>,
@@ -2087,10 +2143,18 @@ impl Ledger {
             return false;
         }
 
+        // rippled 3.5.0 0baab3b60c: the maps are already immutable and the
+        // header may have been rehashed, so a setup failure cannot be undone;
+        // every caller that checks the result discards the ledger. A ledger
+        // acquired from peers can carry an entry setup cannot read, so this
+        // is an error, not a panic. A missing node is not a failure, as in
+        // rippled's `setup()`.
         if let Err(error) = self.setup_from_state_map()
             && !matches!(error, LedgerSetupError::Traversal(_))
         {
-            panic!("xrpl::Ledger::setImmutable : setup failed: {error:?}");
+            tracing::error!(target: "ledger", seq = self.header.seq, ?error,
+                "Ledger setup failed");
+            return false;
         }
         true
     }
@@ -3319,16 +3383,24 @@ where
     ))
 }
 
+/// rippled 3.5.0 `isValidTimeResolution` (0c90967606): whether a close time
+/// resolution is one of the protocol's bins {10, 20, 30, 60, 90, 120}.
+pub fn is_valid_time_resolution(resolution: u8) -> bool {
+    LEDGER_POSSIBLE_TIME_RESOLUTIONS.contains(&resolution)
+}
+
 pub fn get_next_ledger_time_resolution(
     previous_resolution: u8,
     previous_agree: bool,
     ledger_seq: u32,
 ) -> u8 {
+    // rippled 3.5.0 (0c90967606): an invalid previous resolution yields the
+    // default (30 s), not itself.
     let Some(index) = LEDGER_POSSIBLE_TIME_RESOLUTIONS
         .iter()
         .position(|&resolution| resolution == previous_resolution)
     else {
-        return previous_resolution;
+        return LEDGER_DEFAULT_TIME_RESOLUTION;
     };
 
     if !previous_agree && ledger_seq.is_multiple_of(DECREASE_LEDGER_TIME_RESOLUTION_EVERY) {

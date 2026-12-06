@@ -76,11 +76,12 @@ fn decode_replay_delta_response(
         }))
         .map_err(|_| "invalid replay TransactionMd payload")?;
 
+        // The payload is remote input, so the item bound is checked rather
+        // than asserted (rippled 3.5.0 e91e17413d).
+        let item = SHAMapItem::try_new(tx.get_transaction_id(), payload.clone())
+            .map_err(|_| "invalid replay transaction SHAMap item")?;
         if !tx_map
-            .add_item(
-                SHAMapNodeType::TransactionMd,
-                SHAMapItem::new(tx.get_transaction_id(), payload.clone()),
-            )
+            .add_item(SHAMapNodeType::TransactionMd, item)
             .map_err(|_| "invalid replay transaction SHAMap item")?
         {
             return Err("duplicate replay transaction SHAMap item");
@@ -159,7 +160,13 @@ impl ApplicationRoot {
                     payload.data().to_vec()
                 })
                 .collect(),
-            Err(_) => return replay_error_response(request.ledger_hash.clone(), RE_NO_NODE),
+            // A node missing while the transactions are packed means the
+            // ledger cannot be served (rippled 3.5.0 9b393c2436).
+            Err(_) => {
+                tracing::warn!(target: "ledger_replay", %hash,
+                    "getReplayDelta: Missing node in ledger");
+                return replay_error_response(request.ledger_hash.clone(), RE_NO_LEDGER);
+            }
         };
         TmReplayDeltaResponse {
             ledger_hash: request.ledger_hash.clone(),
@@ -194,12 +201,18 @@ impl ApplicationRoot {
         let Some(ledger) = ledger else {
             return proof_error_response(request, RE_NO_LEDGER);
         };
+        // A backed ledger's maps can release nodes to the node store, so the
+        // walk reads it, as rippled's `descendThrow` does. A node missing from
+        // both is answered reNO_NODE (rippled 3.5.0 9b393c2436).
+        let store = self.node_fetcher_from_store();
+        let mut fetch = |hash| store.as_ref().and_then(|fetch| fetch(hash));
         let path = match request.r#type {
-            LM_ACCOUNT_STATE => ledger.state_map().get_proof_path(key, &mut |_| None),
-            LM_TRANSACTION => ledger.tx_map().get_proof_path(key, &mut |_| None),
-            _ => unreachable!("validated ledger-map type"),
+            LM_ACCOUNT_STATE => ledger.state_map().get_proof_path(key, &mut fetch),
+            _ => ledger.tx_map().get_proof_path(key, &mut fetch),
         };
         let Ok(Some(path)) = path else {
+            tracing::warn!(target: "ledger_replay", %hash, %key,
+                "getProofPath: Missing node in ledger");
             return proof_error_response(request, RE_NO_NODE);
         };
         TmProofPathResponse {

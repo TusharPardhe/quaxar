@@ -93,17 +93,23 @@ fn load_type_scope_starts_at_reference_and_restores_on_drop() {
     assert_eq!(current_load_type(), None, "unwinding restores the slot");
 }
 
-/// rippled `callMethod`: an exception changes a Reference load type to
-/// Exception and leaves a handler-assigned load type alone.
+/// rippled 3.5.0 `callMethod` (97b6019519): an exception raises the load
+/// type to at least Exception and leaves a costlier one alone.
 #[test]
 fn handler_exception_charges_exception_only_over_reference() {
     let ((), load_type) = with_load_type_scope(mark_handler_exception);
     assert_eq!(load_type, RpcLoadType::Exception);
-    let ((), load_type) = with_load_type_scope(|| {
-        set_load_type(RpcLoadType::HeavyBurden);
-        mark_handler_exception();
-    });
-    assert_eq!(load_type, RpcLoadType::HeavyBurden);
+    for kept in [
+        RpcLoadType::Exception,
+        RpcLoadType::MediumBurden,
+        RpcLoadType::HeavyBurden,
+    ] {
+        let ((), load_type) = with_load_type_scope(|| {
+            set_load_type(kept);
+            mark_handler_exception();
+        });
+        assert_eq!(load_type, kept);
+    }
 }
 
 #[test]

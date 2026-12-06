@@ -225,7 +225,7 @@ fn check_amm_mptokens_v2_gate<V: ledger::ApplyView>(view: &V, assets: &[Asset]) 
     Ter::TES_SUCCESS
 }
 
-fn account_holds_amm_asset<V: ledger::ApplyView>(
+pub(crate) fn account_holds_amm_asset<V: ledger::ApplyView>(
     view: &V,
     account: &AccountID,
     asset: Asset,
@@ -5722,6 +5722,15 @@ fn handle_real_dispatch_inner<V: ledger::ApplyView>(
                     } else {
                         Ter::TEM_BAD_SIGNATURE
                     };
+                }
+                // rippled ae2c8c62c4: a stored sfPublicKey that is not a
+                // key is impossible; tefBAD_LEDGER keeps the transaction
+                // from being broadcast.
+                if sttx.is_field_present(sf("sfSignature"))
+                    && protocol::PublicKey::from_slice(&chan.get_field_vl(sf("sfPublicKey")))
+                        .is_err()
+                {
+                    return Ter::TEF_BAD_LEDGER;
                 }
                 if sttx.is_field_present(sf("sfSignature"))
                     && sttx.get_field_vl(sf("sfPublicKey")) != chan.get_field_vl(sf("sfPublicKey"))

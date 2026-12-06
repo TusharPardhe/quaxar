@@ -15,6 +15,12 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     println!("cargo:rerun-if-changed={}", proto_file.display());
 
-    prost_build::Config::new().compile_protos(&[proto_file], &[proto_root])?;
+    // The descriptor set lets the pre-parse limit scan (message_limits.rs)
+    // walk a payload by field number and wire type, as rippled's
+    // MessageLimitsBase::checkFields does with the protobuf descriptors.
+    let out_dir = PathBuf::from(env::var("OUT_DIR")?);
+    prost_build::Config::new()
+        .file_descriptor_set_path(out_dir.join("xrpl_descriptor_set.bin"))
+        .compile_protos(&[proto_file], &[proto_root])?;
     Ok(())
 }

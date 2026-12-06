@@ -216,6 +216,82 @@ where
     )
 }
 
+/// rippled `Transactor::checkSeqProxy` against `view`.
+fn ledger_check_seq_proxy<V: ReadView>(view: &V, tx: &STTx) -> Ter {
+    let adapted = LedgerPreclaimTx { tx };
+    let read_failed = Cell::new(false);
+    let result = run_transactor_check_seq_proxy(
+        &adapted,
+        |account| read_account(view, account, &read_failed).map(LedgerSignAccountState::from),
+        |account| account.sequence,
+        |account, seq_proxy| match view.exists(protocol::ticket_keylet_from_seq_proxy(
+            Uint160::from_void(account.data()),
+            seq_proxy,
+        )) {
+            Ok(exists) => exists,
+            Err(_) => {
+                read_failed.set(true);
+                false
+            }
+        },
+    );
+    if read_failed.get() {
+        Ter::TEF_BAD_LEDGER
+    } else {
+        result
+    }
+}
+
+/// rippled 9f1535de1e `Batch::checkSeqProxy`, after the outer
+/// `Transactor::checkSeqProxy` passed. Under fixCleanup3_5_0, on the open
+/// ledger only, an all-or-nothing Batch whose inner transaction uses an
+/// already consumed Sequence or Ticket returns that tef result. ter results
+/// are not checked: an earlier inner transaction can make them valid. In a
+/// closed ledger the losing batch must still pay its fee, so nothing is
+/// checked there.
+pub(crate) fn batch_check_seq_proxy<V: ReadView>(view: &V, tx: &STTx) -> Ter {
+    if !view.rules().enabled(&protocol::fix_cleanup_3_5_0())
+        || !view.open()
+        || tx.get_flags() & protocol::BatchTransactionFlags::ALL_OR_NOTHING.bits() == 0
+    {
+        return Ter::TES_SUCCESS;
+    }
+    let Ok(inner_transactions) = tx::canonical_batch_inner_transactions(tx) else {
+        // Batch::preflight already rejected a batch whose inner
+        // transactions cannot be built.
+        return Ter::TES_SUCCESS;
+    };
+    let outer_account = tx.get_account_id(sf("sfAccount"));
+    let outer_seq_proxy = tx.get_seq_proxy();
+    for inner in &inner_transactions {
+        let seq_proxy = inner.get_seq_proxy();
+        // The outer transaction consumes its Sequence or Ticket first, so an
+        // inner using the same value cannot be valid.
+        let result = if inner.get_account_id(sf("sfAccount")) == outer_account
+            && seq_proxy.value() == outer_seq_proxy.value()
+        {
+            if seq_proxy.is_seq() {
+                Ter::TEF_PAST_SEQ
+            } else {
+                Ter::TEF_NO_TICKET
+            }
+        } else {
+            ledger_check_seq_proxy(view, inner)
+        };
+        if protocol::is_tef_failure(result) {
+            tracing::debug!(
+                target: "tx",
+                batch = %tx.get_transaction_id(),
+                inner = %inner.get_transaction_id(),
+                ?result,
+                "BatchTrace: inner txn has a consumed Sequence or Ticket"
+            );
+            return result;
+        }
+    }
+    Ter::TES_SUCCESS
+}
+
 /// Shared `invokePreclaim` with the `parentBatchId` carried by
 /// `applySteps.cpp::preclaim` into `PreclaimContext`.
 #[allow(clippy::too_many_arguments)]
@@ -256,29 +332,11 @@ where
     run_transactor_invoke_preclaim(
         account_is_zero,
         || {
-            let read_failed = Cell::new(false);
-            let result = run_transactor_check_seq_proxy(
-                &adapted,
-                |account| {
-                    read_account(view, account, &read_failed).map(LedgerSignAccountState::from)
-                },
-                |account| account.sequence,
-                |account, seq_proxy| match view.exists(protocol::ticket_keylet_from_seq_proxy(
-                    Uint160::from_void(account.data()),
-                    seq_proxy,
-                )) {
-                    Ok(exists) => exists,
-                    Err(_) => {
-                        read_failed.set(true);
-                        false
-                    }
-                },
-            );
-            if read_failed.get() {
-                Ter::TEF_BAD_LEDGER
-            } else {
-                result
+            let result = ledger_check_seq_proxy(view, tx);
+            if result != Ter::TES_SUCCESS || tx.get_txn_type() != protocol::TxType::BATCH {
+                return result;
             }
+            batch_check_seq_proxy(view, tx)
         },
         || {
             let read_failed = Cell::new(false);
@@ -356,6 +414,34 @@ where
 #[derive(Clone, Copy)]
 struct LedgerPreclaimTx<'a> {
     tx: &'a STTx,
+}
+
+/// rippled 3.5.0 `Transactor::checkSignerAuthorization(view, tx, j)`
+/// (a2e85db565): whether the transaction's signer may sign for its account in
+/// `view`, through the account's (or a permitted delegate's) master key,
+/// regular key or signer list. A co-signing sponsor is checked the same way.
+/// Signatures are not verified.
+pub(crate) fn check_signer_authorization<V: ReadView>(view: &V, tx: &STTx) -> NotTec {
+    // `checkSign` asserts a signing key unless the transaction is multi-signed.
+    if tx.get_field_vl(sf("sfSigningPubKey")).is_empty() && !tx.is_field_present(sf("sfSigners")) {
+        return Ter::TEF_BAD_AUTH;
+    }
+    let adapted = LedgerPreclaimTx { tx };
+    let permission = typed_check_permission(view, tx, &adapted);
+    if !protocol::is_tes_success(permission) {
+        return permission;
+    }
+    check_ledger_signer_authorization(view, &adapted, ApplyFlags::NONE, None)
+}
+
+/// rippled `Transactor::checkSeqProxy(view, tx, j)` is `tefPAST_SEQ` or
+/// `tefNO_TICKET`: `view` has already used the transaction's sequence or
+/// ticket. `HeldTransactions::tryInsert` discards such held copies first.
+pub(crate) fn seq_proxy_already_used<V: ReadView>(view: &V, tx: &STTx) -> bool {
+    matches!(
+        ledger_check_seq_proxy(view, tx),
+        Ter::TEF_PAST_SEQ | Ter::TEF_NO_TICKET
+    )
 }
 
 pub(crate) fn scale_fee_load(
@@ -1637,5 +1723,87 @@ mod tests {
             check_loan_set_counterparty_sign(&view, &tx, ApplyFlags::NONE, || Ter::TES_SUCCESS),
             Ter::TEM_BAD_SIGNER
         );
+    }
+
+    /// rippled 3.5.0 a2e85db565 `Transactor::checkSignerAuthorization`: only
+    /// the account's own key (or a regular key / signer list) authorizes a
+    /// transaction for it; an unsigned one is tefBAD_AUTH.
+    #[test]
+    fn signer_authorization_accepts_only_the_accounts_own_key() {
+        use super::{check_signer_authorization, seq_proxy_already_used};
+        use protocol::{PublicKey, calc_account_id};
+        let key = |passphrase| {
+            protocol::generate_key_pair(
+                protocol::KeyType::Secp256k1,
+                &protocol::generate_seed(passphrase),
+            )
+            .expect("key pair")
+            .0
+        };
+        let owner_key = key("owner");
+        let stranger_key = key("stranger");
+        let owner = calc_account_id(owner_key.as_bytes());
+        let mut view = ledger::Sandbox::new(
+            Arc::new(Ledger::from_ledger_seq_and_close_time(1, 0, false)),
+            ApplyFlags::NONE,
+        );
+        insert_account(&mut view, owner, 1_000_000_000, 0);
+        let account_set = |signing_key: Option<&PublicKey>, sequence: u32| {
+            STTx::new(TxType::ACCOUNT_SET, |tx| {
+                tx.set_account_id(get_field_by_symbol("sfAccount"), owner);
+                tx.set_field_u32(get_field_by_symbol("sfSequence"), sequence);
+                tx.set_field_amount(
+                    get_field_by_symbol("sfFee"),
+                    STAmount::new_native(10, false),
+                );
+                tx.set_field_vl(
+                    get_field_by_symbol("sfSigningPubKey"),
+                    signing_key
+                        .map(|key| key.as_bytes().to_vec())
+                        .unwrap_or_default()
+                        .as_slice(),
+                );
+            })
+        };
+
+        assert_eq!(
+            check_signer_authorization(&view, &account_set(Some(&owner_key), 5)),
+            Ter::TES_SUCCESS
+        );
+        assert_eq!(
+            check_signer_authorization(&view, &account_set(Some(&stranger_key), 5)),
+            Ter::TEF_BAD_AUTH
+        );
+        assert_eq!(
+            check_signer_authorization(&view, &account_set(None, 5)),
+            Ter::TEF_BAD_AUTH
+        );
+
+        // The account root is at sequence 1: an earlier sequence is used.
+        assert!(!seq_proxy_already_used(
+            &view,
+            &account_set(Some(&owner_key), 1)
+        ));
+        assert!(!seq_proxy_already_used(
+            &view,
+            &account_set(Some(&owner_key), 5)
+        ));
+        let mut advanced = STLedgerEntry::from_stobject(
+            view.peek(protocol::account_keylet(Uint160::from_void(owner.data())))
+                .expect("peek")
+                .expect("owner")
+                .clone_as_object(),
+            protocol::account_keylet(Uint160::from_void(owner.data())).key,
+        );
+        advanced.set_field_u32(get_field_by_symbol("sfSequence"), 3);
+        view.update(Arc::new(advanced)).expect("update owner");
+        assert!(seq_proxy_already_used(
+            &view,
+            &account_set(Some(&owner_key), 2)
+        ));
+        assert!(!seq_proxy_already_used(
+            &view,
+            &account_set(Some(&owner_key), 3)
+        ));
     }
 }

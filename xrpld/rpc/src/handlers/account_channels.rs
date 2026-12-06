@@ -378,7 +378,7 @@ pub fn do_account_channels<S: AccountChannelsSource>(
         let Some(marker_sle) = source.read_ledger_entry(&ledger, start_after) else {
             return rpc_error(RpcErrorCode::InvalidParams);
         };
-        if !is_related_to_account(&marker_sle, |page| {
+        if !is_related_to_account(&marker_sle, account_id, |page| {
             source.read_owner_dir_page(&ledger, account_id, page)
         }) {
             return rpc_error(RpcErrorCode::InvalidParams);

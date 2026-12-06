@@ -31,6 +31,9 @@ pub struct AccountInfoRequest<'a> {
     pub role: RpcRole,
 }
 
+/// rippled `kInitialXrp`, the total XRP supply, in drops.
+const INITIAL_XRP_DROPS: u64 = protocol::INITIAL_XRP.drops() as u64;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AccountQueueTransaction {
     pub seq_proxy: protocol::SeqProxy,
@@ -44,10 +47,12 @@ pub struct AccountQueueTransaction {
 impl<Tx, Account> From<TxDetails<Tx, Account>> for AccountQueueTransaction {
     fn from(value: TxDetails<Tx, Account>) -> Self {
         let fee_drops = value.consequences.fee();
+        // rippled 3.5.0 (344b392d2a): clamped at the total XRP supply.
         let max_spend_drops = value
             .consequences
             .potential_spend()
-            .saturating_add(fee_drops);
+            .saturating_add(fee_drops)
+            .min(INITIAL_XRP_DROPS);
 
         Self {
             seq_proxy: value.seq_proxy,
@@ -531,7 +536,9 @@ fn build_queue_data(queue_txs: Vec<AccountQueueTransaction>) -> JsonValue {
         tx_json.insert("auth_change".to_owned(), JsonValue::Bool(tx.auth_change));
 
         any_auth_changed |= tx.auth_change;
-        max_spend_drops_total = max_spend_drops_total.saturating_add(tx.max_spend_drops);
+        max_spend_drops_total = max_spend_drops_total
+            .saturating_add(tx.max_spend_drops)
+            .min(INITIAL_XRP_DROPS);
         queue_entries.push(JsonValue::Object(tx_json));
     }
 

@@ -34,6 +34,9 @@ impl QueueApplyBalanceDecision {
     }
 }
 
+/// rippled `kInitialXrp`, the total XRP supply, in drops.
+const INITIAL_XRP_DROPS: u64 = protocol::INITIAL_XRP.drops() as u64;
+
 pub fn evaluate_queue_apply_balance<Account, T>(
     tx_q_account: &TxQAccount<Account, T>,
     account_seq_proxy: SeqProxy,
@@ -54,16 +57,19 @@ pub fn evaluate_queue_apply_balance<Account, T>(
             totals.total_fee_drops = totals
                 .total_fee_drops
                 .saturating_add(queued.consequences.fee());
+            // rippled 3.5.0 (344b392d2a): clamped at the total XRP supply.
             totals.potential_spend_drops = totals
                 .potential_spend_drops
-                .saturating_add(queued.consequences.potential_spend());
+                .saturating_add(queued.consequences.potential_spend())
+                .min(INITIAL_XRP_DROPS);
         } else if relevant.peek().is_some() {
             totals.total_fee_drops = totals
                 .total_fee_drops
                 .saturating_add(candidate_consequences.fee());
             totals.potential_spend_drops = totals
                 .potential_spend_drops
-                .saturating_add(candidate_consequences.potential_spend());
+                .saturating_add(candidate_consequences.potential_spend())
+                .min(INITIAL_XRP_DROPS);
         }
     }
 
@@ -83,6 +89,39 @@ mod tests {
 
     use super::{QueueApplyBalanceDecision, QueueApplyBalanceTotals, evaluate_queue_apply_balance};
     use crate::{MaybeTxCore, TxConsequences, TxQAccount};
+
+    /// rippled 3.5.0 344b392d2a: potentialSpend is clamped at the total XRP
+    /// supply as it accumulates.
+    #[test]
+    fn potential_spend_is_clamped_at_the_xrp_supply() {
+        let supply = protocol::INITIAL_XRP.drops() as u64;
+        let mut account = TxQAccount::new("acct");
+        for seq in 5..8 {
+            account.add(
+                SeqProxy::sequence(seq),
+                MaybeTxCore::new(
+                    "big",
+                    TxConsequences::with_potential_spend(10, SeqProxy::sequence(seq), supply),
+                ),
+            );
+        }
+        let decision = evaluate_queue_apply_balance(
+            &account,
+            SeqProxy::sequence(5),
+            SeqProxy::sequence(9),
+            TxConsequences::with_potential_spend(10, SeqProxy::sequence(9), 1),
+            1_000,
+            500,
+            10,
+        );
+        assert_eq!(
+            decision,
+            QueueApplyBalanceDecision::Allowed(QueueApplyBalanceTotals {
+                total_fee_drops: 30,
+                potential_spend_drops: supply,
+            })
+        );
+    }
 
     #[test]
     fn balance_gate_accumulates_relevant_tail_and_replacement_in_middle() {

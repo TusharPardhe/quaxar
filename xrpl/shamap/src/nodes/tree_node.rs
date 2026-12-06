@@ -415,6 +415,9 @@ pub enum SHAMapCodecError {
     ShortAccountStateNode(usize),
     InvalidAccountStateNode,
     EmptyInnerNodeSerialization,
+    /// A leaf's item is above `MAX_SHAMAP_ITEM_BYTES` (rippled 3.5.0
+    /// e91e17413d).
+    ItemTooLarge(usize),
 }
 struct InnerLock<'a>(&'a SHAMapInnerNode);
 impl Drop for InnerLock<'_> {
@@ -1325,6 +1328,11 @@ fn make_account_state_node(
     })
 }
 fn validate_leaf_payload(node_type: SHAMapNodeType, data: &[u8]) -> Result<(), SHAMapCodecError> {
+    // Leaf data comes off the wire, so the item bound is checked here rather
+    // than left to `SHAMapItem::new`'s assertion.
+    if data.len() > crate::nodes::item::MAX_SHAMAP_ITEM_BYTES {
+        return Err(SHAMapCodecError::ItemTooLarge(data.len()));
+    }
     if data.len() < MIN_SHAMAP_ITEM_BYTES {
         Err(SHAMapCodecError::ShortLeafNode {
             node_type,
@@ -1450,6 +1458,28 @@ mod tests {
 
     fn sample_uint256(fill: u8) -> Uint256 {
         Uint256::from_array([fill; 32])
+    }
+
+    // rippled 3.5.0 e91e17413d: a leaf above kMaxSHAMapItemBytes off the
+    // wire is refused rather than reaching the item's size assertion.
+    #[test]
+    fn wire_leaf_above_the_item_bound_is_refused_without_panicking() {
+        let bound = crate::nodes::item::MAX_SHAMAP_ITEM_BYTES;
+        let mut raw = vec![0x11; bound + 1];
+        raw.extend_from_slice(sample_uint256(7).data());
+        raw.push(WIRE_TYPE_ACCOUNT_STATE);
+        assert_eq!(
+            SHAMapTreeNode::make_from_wire(&raw).err(),
+            Some(SHAMapCodecError::ItemTooLarge(bound + 1))
+        );
+
+        let mut at_bound = vec![0x11; bound];
+        at_bound.extend_from_slice(sample_uint256(7).data());
+        at_bound.push(WIRE_TYPE_ACCOUNT_STATE);
+        assert!(matches!(
+            SHAMapTreeNode::make_from_wire(&at_bound),
+            Ok(Some(_))
+        ));
     }
 
     #[test]

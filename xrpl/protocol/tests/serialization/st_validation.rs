@@ -180,3 +180,68 @@ fn protocol_stvalidation_signing_hash_uses_validation_prefix() {
 
     assert_eq!(validation.get_signing_hash(), manual.get_sha512_half());
 }
+
+fn signed_for_order_tests() -> STValidation {
+    let secret = SecretKey::from_bytes([0x66; 32]);
+    let public = derive_public_key(KeyType::Secp256k1, &secret).expect("public key");
+    STValidation::new_signed(
+        1_000,
+        &public,
+        calc_node_id(&public),
+        &secret,
+        |validation| {
+            validation.set_field_h256(get_field_by_symbol("sfLedgerHash"), hash(0xD1));
+            validation.set_field_u32(get_field_by_symbol("sfLedgerSequence"), 99);
+            validation.set_flag(VF_FULL_VALIDATION);
+        },
+    )
+    .expect("signed validation should build")
+}
+
+// rippled 3.5.0 d58e19e42a: validations are deserialized in canonical field
+// order only; any other order comes from a faulty or malicious peer.
+#[test]
+fn protocol_stvalidation_rejects_fields_out_of_canonical_order() {
+    let validation = signed_for_order_tests();
+    let serialized = validation.get_serialized();
+    let mut iter = protocol::SerialIter::new(&serialized);
+    assert!(STValidation::from_serial_iter(&mut iter, calc_node_id, true).is_ok());
+
+    // The same fields, written in reverse canonical order.
+    let mut object_iter = protocol::SerialIter::new(&serialized);
+    let object = protocol::STObject::from_serial_iter(
+        &mut object_iter,
+        get_field_by_symbol("sfValidation"),
+        0,
+    );
+    let fields = object.iter().collect::<Vec<_>>();
+    assert!(fields.len() > 2);
+    let mut reversed = Serializer::default();
+    for field in fields.iter().rev() {
+        field.add_field_id(&mut reversed);
+        field.add(&mut reversed);
+    }
+    let mut iter = protocol::SerialIter::new(reversed.data());
+    assert_eq!(
+        STValidation::from_serial_iter(&mut iter, calc_node_id, false).err(),
+        Some(protocol::StValidationError::NonCanonicalFieldOrder)
+    );
+}
+
+// rippled 3.5.0 d58e19e42a: validationUniqueId hashes the raw bytes after
+// HashPrefix::Validation.
+#[test]
+fn protocol_validation_unique_id_hashes_after_the_validation_prefix() {
+    let serialized = signed_for_order_tests().get_serialized();
+    let mut prefixed = Serializer::default();
+    prefixed.add32_prefix(HashPrefix::Validation);
+    prefixed.add_raw(&serialized);
+    assert_eq!(
+        protocol::validation_unique_id(&serialized),
+        protocol::sha512_half(prefixed.data())
+    );
+    assert_ne!(
+        protocol::validation_unique_id(&serialized),
+        protocol::sha512_half(&serialized)
+    );
+}

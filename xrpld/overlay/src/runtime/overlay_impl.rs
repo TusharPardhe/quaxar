@@ -17,7 +17,7 @@ use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
 use prost::Message as ProstMessage;
 use protocol::{
     JsonValue, KeyType, PublicKey, STTx, SecretKey, SerialIter, Serializer, derive_public_key,
-    sha512_half as protocol_sha512_half, sign_digest,
+    sign_digest,
 };
 use rand::seq::SliceRandom;
 use resource::{Consumer, Disposition, NullCollector, NullJournal, ResourceManager, make_manager};
@@ -470,6 +470,10 @@ impl PeerReservationSource for CorePeerReservationTable<PublicKey> {
     }
 }
 
+/// rippled 3.5.0 `tuning::kMinValidationBytes`: a validation's required
+/// fields alone take more bytes, so no valid validation is this short.
+pub const MIN_VALIDATION_BYTES: usize = 50;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum RelayKind {
     Proposal,
@@ -491,6 +495,26 @@ struct RelayHistoryEntry {
     peers: BTreeSet<PeerId>,
     relayed_at: Option<Instant>,
     last_touched: Option<Instant>,
+    /// rippled `HashRouterFlags::BAD`: the bytes failed to parse or carry a
+    /// bad signature, so a copy is charged without being parsed again
+    /// (rippled 3.5.0 d58e19e42a).
+    bad: bool,
+    /// The validator that signed the message, recorded when it is relayed so
+    /// that a duplicate, which is not parsed, can still reach the squelch
+    /// slots (rippled 3.5.0 `Slots::recordSigner`).
+    signer: Option<PublicKey>,
+}
+
+/// How a received validation's raw bytes were admitted, before parsing
+/// (rippled 3.5.0 `PeerImp::onMessage(TMValidation)`, d58e19e42a).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValidationSourceAdmission {
+    /// First sight of these bytes: parse and process them.
+    New,
+    /// A copy of bytes already seen.
+    Duplicate,
+    /// A copy of bytes already flagged bad: charge the sender.
+    DuplicateOfBad,
 }
 
 impl RelayHistoryEntry {
@@ -520,7 +544,9 @@ fn relay_history_entry<'a>(
         *last_expiry = Some(now);
     }
     match history.entry(key) {
-        std::collections::hash_map::Entry::Vacant(vacant) => (vacant.insert(RelayHistoryEntry::default()), true),
+        std::collections::hash_map::Entry::Vacant(vacant) => {
+            (vacant.insert(RelayHistoryEntry::default()), true)
+        }
         std::collections::hash_map::Entry::Occupied(occupied) => {
             let entry = occupied.into_mut();
             if entry.is_live(now) {
@@ -653,15 +679,94 @@ impl PeerSessionHooks for OverlayPeerSessionHooks {
         self.overlay.discard_deferred_ledger_data(peer.id());
     }
 
-    fn on_message_unknown(&self, _peer: &Arc<PeerImp>, _message_type: u16) {
-        tracing::warn!(target: "overlay", "Failed to decode message from peer");
-        let bytes = self.take_inbound_bytes().unwrap_or(0);
-        self.overlay.observe_inbound_unknown(bytes);
+    /// rippled `PeerImp::onMessageUnknown`.
+    fn on_message_unknown(&self, peer: &Arc<PeerImp>, _message_type: u16, received: usize) {
+        self.overlay.observe_inbound_unknown(received as u64);
+        peer.charge(
+            (*resource::FEE_USELESS_DATA).clone(),
+            "unknown type".to_owned(),
+        );
+    }
+
+    /// rippled `PeerImp::onMessageRejected`.
+    fn on_message_rejected(
+        &self,
+        peer: &Arc<PeerImp>,
+        message_type: u16,
+        size: crate::message::RejectedSize,
+        reason: crate::message::MessageRejection,
+    ) {
+        self.overlay.observe_inbound_unknown(size.received as u64);
+        let (fee, context) = rejected_message_charge(message_type, reason);
+        peer.charge(fee, context.to_owned());
+    }
+
+    fn on_skipped_bytes(&self, _peer: &Arc<PeerImp>, bytes: usize) {
+        self.overlay.observe_inbound_skipped(bytes as u64);
     }
 }
 
-fn sha512_half(bytes: &[u8]) -> Uint256 {
-    protocol_sha512_half(bytes)
+/// A cluster load source's uint32 cost as a gossip balance: rippled 3.5.0
+/// (ebc499e908) clamps it to the int range, where it used to wrap negative.
+pub(crate) fn load_source_balance(cost: u32) -> i64 {
+    i64::from(cost.min(i32::MAX as u32))
+}
+
+/// rippled `PeerImp::onMessageRejected`'s charge for a frame dropped before
+/// it was parsed.
+pub(crate) fn rejected_message_charge(
+    message_type: u16,
+    reason: crate::message::MessageRejection,
+) -> (resource::Charge, &'static str) {
+    use crate::message::MessageRejection as Rejection;
+    let why = reason.reason();
+
+    // Older releases relay these as received (with unknown fields before
+    // 3.4.0, and before 3.5.0 oversized, or a TMGetLedger with too many node
+    // IDs), so the sender may be an honest relay.
+    let relayed_as_received = [
+        ProtocolMessageType::MtValidation,
+        ProtocolMessageType::MtProposeLedger,
+        ProtocolMessageType::MtGetLedger,
+        ProtocolMessageType::MtLedgerData,
+    ];
+    if relayed_as_received
+        .iter()
+        .any(|relayed| *relayed as u16 == message_type)
+    {
+        return ((*resource::FEE_TRIVIAL_PEER).clone(), why);
+    }
+
+    let fee = match reason {
+        // A TMGetObjectByHash over its cap may be a query or a reply, so it
+        // pays the query's oversized charge, which is the larger.
+        Rejection::TooManyEntries if message_type == ProtocolMessageType::MtGetObjects as u16 => {
+            oversized_get_object_by_hash_query_fee()
+        }
+        Rejection::TooManyEntries
+        | Rejection::EntryTooSmall
+        | Rejection::TooManyUnknownFields
+        | Rejection::RepeatedSingularField => (*resource::FEE_INVALID_DATA).clone(),
+        Rejection::Oversized | Rejection::NotFromCluster => (*resource::FEE_USELESS_DATA).clone(),
+        Rejection::OverConfiguredSize => (*resource::FEE_TRIVIAL_PEER).clone(),
+    };
+    (fee, why)
+}
+
+/// rippled `computeOversizedGetObjectByHashFee(true, kHardMaxReplyNodes)`:
+/// `computeGetObjectByHashFee(12288, 0)` plus `kFeeInvalidData`. Every
+/// billable object is a miss: (12288 - 16) * 8, plus the large band's 1000,
+/// plus 400.
+fn oversized_get_object_by_hash_query_fee() -> resource::Charge {
+    const FREE_OBJECTS_PER_REQUEST: i32 = 16;
+    const COST_PER_LOOKUP_MISS: i32 = 8;
+    const COST_BAND_LARGE: i32 = 1000;
+    let objects = crate::tuning::HARD_MAX_REPLY_NODES as i32;
+    let limit_fee = (objects - FREE_OBJECTS_PER_REQUEST) * COST_PER_LOOKUP_MISS + COST_BAND_LARGE;
+    resource::Charge::new(
+        limit_fee + resource::FEE_INVALID_DATA.cost(),
+        "oversized get object",
+    )
 }
 
 fn proposal_unique_id(
@@ -770,6 +875,14 @@ impl MessageRouter for OverlayInboundRouter<'_> {
                 "empty manifests".to_owned(),
             );
             return crate::router::RouteAction::Continue;
+        }
+        // rippled PeerImp::onMessage(TMManifests): more than 100 entries is
+        // charged as a moderate burden, and the message is still processed.
+        if message.list.len() > 100 {
+            self.peer.charge(
+                (*resource::FEE_MODERATE_BURDEN_PEER).clone(),
+                "oversize".to_owned(),
+            );
         }
         tracing::debug!(
             target: "overlay",
@@ -935,9 +1048,8 @@ impl MessageRouter for OverlayInboundRouter<'_> {
                             .ok()
                             .map(|ip| SocketAddr::new(ip, 0))
                     })?;
-                    // rippled `item.balance = node.cost()`: uint32 into int.
                     Some(resource::GossipItem::new(
-                        i64::from(source.cost as i32),
+                        load_source_balance(source.cost),
                         address,
                     ))
                 })
@@ -1153,6 +1265,15 @@ impl MessageRouter for OverlayInboundRouter<'_> {
             {
                 return self.reject_malformed("get_ledger invalid node ids");
             }
+        } else if !message.node_i_ds.is_empty() && message.request_cookie.is_none() {
+            // rippled 3.5.0 b8dedb8aae: a request for a ledger's header names
+            // no nodes. A relayed one is not charged, as an older relay
+            // forwards its requester's node IDs unchanged; they are never read.
+            self.peer.charge(
+                (*resource::FEE_INVALID_DATA).clone(),
+                "get_ledger Ledger base request lists node IDs".to_owned(),
+            );
+            return crate::router::RouteAction::Continue;
         }
         // rippled accepts only qtINDIRECT when querytype is present.
         if message.query_type.is_some_and(|query_type| query_type != 0) {
@@ -1339,15 +1460,17 @@ impl MessageRouter for OverlayInboundRouter<'_> {
             len = message.validation.len(),
             "on_validation: received TMValidation from peer"
         );
-        if message.validation.len() < 50 {
-            tracing::trace!(
+        if message.validation.len() < MIN_VALIDATION_BYTES {
+            tracing::warn!(
                 target: "overlay",
                 peer_id = %self.peer.id(),
-                "Validation too short, ignoring"
+                "Validation: Too small"
             );
-            return self.reject_malformed("validation too short");
+            return self.reject_malformed("too small");
         }
-        let suppression = sha512_half(&message.validation);
+        // rippled 3.5.0 d58e19e42a: the key hashes the raw bytes after
+        // HashPrefix::Validation, so duplicates are checked before any parse.
+        let suppression = protocol::validation_unique_id(&message.validation);
         self.overlay.inbound_handler.on_validation(
             self.peer,
             QueuedValidation {
@@ -1462,7 +1585,7 @@ impl MessageRouter for OverlayInboundRouter<'_> {
             .iter()
             .map(|hash| Uint256::from_slice(hash))
             .collect::<Option<Vec<_>>>();
-        let Some(hashes) = hashes else {
+        let Some(mut hashes) = hashes else {
             tracing::trace!(
                 target: "overlay",
                 peer_id = %self.peer.id(),
@@ -1470,6 +1593,10 @@ impl MessageRouter for OverlayInboundRouter<'_> {
             );
             return self.reject_malformed("have_transactions malformed hash");
         };
+        // rippled 3.5.0 76e2ddd917: a hash announced more than once is
+        // requested once.
+        let mut seen = std::collections::HashSet::with_capacity(hashes.len());
+        hashes.retain(|hash| seen.insert(*hash));
 
         tracing::trace!(
             target: "overlay",
@@ -1481,8 +1608,10 @@ impl MessageRouter for OverlayInboundRouter<'_> {
             self.peer,
             QueuedHaveTransactions {
                 peer_id: self.peer.id(),
+                message: crate::message::TmHaveTransactions {
+                    hashes: hashes.iter().map(|hash| hash.data().to_vec()).collect(),
+                },
                 hashes,
-                message: message.clone(),
             },
         );
         crate::router::RouteAction::Continue
@@ -1521,13 +1650,25 @@ impl MessageRouter for OverlayInboundRouter<'_> {
     }
 
     fn on_squelch(&mut self, message: &crate::message::TmSquelch) -> crate::router::RouteAction {
+        // rippled charges kFeeInvalidData for a missing or unparseable key.
+        if message.validator_pub_key.is_empty() {
+            self.peer.charge(
+                (*resource::FEE_INVALID_DATA).clone(),
+                "squelch no pubkey".to_owned(),
+            );
+            return crate::router::RouteAction::Continue;
+        }
         let Ok(validator) = PublicKey::from_slice(&message.validator_pub_key) else {
             tracing::debug!(
                 target: "overlay",
                 peer_id = %self.peer.id(),
                 "Invalid squelch public key"
             );
-            return self.reject_malformed("squelch malformed public key");
+            self.peer.charge(
+                (*resource::FEE_INVALID_DATA).clone(),
+                "squelch bad pubkey".to_owned(),
+            );
+            return crate::router::RouteAction::Continue;
         };
 
         if !message.squelch {
@@ -1543,7 +1684,16 @@ impl MessageRouter for OverlayInboundRouter<'_> {
             duration_secs = duration.as_secs(),
             "Squelch applied"
         );
-        let _ = self.peer.apply_squelch(validator, duration);
+        // Only an out-of-range duration is charged: a squelch refused at
+        // MAX_SQUELCHED_VALIDATORS is not the sender's fault.
+        if self.peer.apply_squelch(validator, duration)
+            == crate::squelch::AddSquelchResult::InvalidDuration
+        {
+            self.peer.charge(
+                (*resource::FEE_INVALID_DATA).clone(),
+                "squelch duration".to_owned(),
+            );
+        }
         crate::router::RouteAction::Continue
     }
 
@@ -2890,6 +3040,9 @@ impl OverlayImpl {
     }
 
     pub fn on_peer_deactivate(&self, id: PeerId) {
+        // rippled 3.5.0 onPeerDeactivate: reset the peer's manifest intake
+        // count. Its queued messages are skipped at drain time.
+        self.inbound_handler.on_peer_deactivate(id);
         let peer = {
             // Keep the public-key gate before the peer map here as in
             // activation. Remove an identity entry only when it still names
@@ -3191,6 +3344,61 @@ impl OverlayImpl {
         added
     }
 
+    /// Admit a validation by the key of its raw bytes before it is parsed
+    /// (rippled 3.5.0 d58e19e42a). A copy goes to the squelch slots under the
+    /// signer recorded when the original was relayed.
+    pub fn admit_validation_bytes(
+        &self,
+        uid: Uint256,
+        peer_id: PeerId,
+    ) -> ValidationSourceAdmission {
+        if self.register_relay_source(RelayKind::Validation, uid, peer_id) {
+            return ValidationSourceAdmission::New;
+        }
+        let (bad, signer) = self
+            .relay_history
+            .lock()
+            .expect("relay history lock")
+            .get(&RelayKey {
+                kind: RelayKind::Validation,
+                uid,
+            })
+            .map_or((false, None), |entry| (entry.bad, entry.signer));
+        if bad {
+            return ValidationSourceAdmission::DuplicateOfBad;
+        }
+        if let Some(signer) = signer {
+            self.update_slot_for_recent_duplicate(
+                RelayKind::Validation,
+                uid,
+                signer,
+                peer_id,
+                ProtocolMessageType::MtValidation,
+            );
+        }
+        ValidationSourceAdmission::Duplicate
+    }
+
+    /// Flag a validation's bytes as bad (`HashRouterFlags::BAD`), so copies
+    /// are charged without a second parse or signature check.
+    pub fn flag_validation_bad(&self, uid: Uint256) {
+        let now = Instant::now();
+        let mut history = self.relay_history.lock().expect("relay history lock");
+        let mut last_expiry = self
+            .relay_history_last_expiry
+            .lock()
+            .expect("relay expiry lock");
+        let key = RelayKey {
+            kind: RelayKind::Validation,
+            uid,
+        };
+        let (entry, inserted) = relay_history_entry(&mut history, &mut last_expiry, key, now);
+        if inserted {
+            entry.last_touched = Some(now);
+        }
+        entry.bad = true;
+    }
+
     pub fn admit_validation_source(
         &self,
         uid: Uint256,
@@ -3221,12 +3429,17 @@ impl OverlayImpl {
     pub fn suppress_validation(&self, uid: Uint256) {
         let now = Instant::now();
         let mut history = self.relay_history.lock().expect("relay history lock");
-        let mut last_expiry = self.relay_history_last_expiry.lock().expect("relay expiry lock");
+        let mut last_expiry = self
+            .relay_history_last_expiry
+            .lock()
+            .expect("relay expiry lock");
         let key = RelayKey {
             kind: RelayKind::Validation,
             uid,
         };
-        relay_history_entry(&mut history, &mut last_expiry, key, now).0.last_touched = Some(now);
+        relay_history_entry(&mut history, &mut last_expiry, key, now)
+            .0
+            .last_touched = Some(now);
     }
 
     pub fn relay_proposal(
@@ -3389,7 +3602,10 @@ impl OverlayImpl {
     fn register_relay_source(&self, kind: RelayKind, uid: Uint256, peer_id: PeerId) -> bool {
         let now = Instant::now();
         let mut history = self.relay_history.lock().expect("relay history lock");
-        let mut last_expiry = self.relay_history_last_expiry.lock().expect("relay expiry lock");
+        let mut last_expiry = self
+            .relay_history_last_expiry
+            .lock()
+            .expect("relay expiry lock");
         let (state, inserted) =
             relay_history_entry(&mut history, &mut last_expiry, RelayKey { kind, uid }, now);
         state.last_touched = Some(now);
@@ -3437,13 +3653,17 @@ impl OverlayImpl {
         let mut relayed = BTreeSet::new();
         let now = Instant::now();
         let mut history = self.relay_history.lock().expect("relay history lock");
-        let mut last_expiry = self.relay_history_last_expiry.lock().expect("relay expiry lock");
+        let mut last_expiry = self
+            .relay_history_last_expiry
+            .lock()
+            .expect("relay expiry lock");
         // `HashRouter::emplace` expires aged entries before admitting a new
         // key. This is time-based retention, not arbitrary eviction; an aged
         // entry is treated as absent and the full walk is amortized.
         let (entry, _) = relay_history_entry(&mut history, &mut last_expiry, relay_key, now);
         drop(last_expiry);
         entry.last_touched = Some(now);
+        entry.signer = Some(validator);
         let relay_due = entry
             .relayed_at
             .is_none_or(|relayed_at| now.duration_since(relayed_at) >= RELAY_HISTORY_RELAY_TIME);
@@ -3567,13 +3787,20 @@ impl OverlayImpl {
         router.ledger_data_deferred
     }
 
+    /// rippled `PeerImp::reportUnknownInbound(bytes, IsNewMessage::Yes)`.
     fn observe_inbound_unknown(&self, bytes: u64) {
-        if bytes == 0 {
-            return;
-        }
+        self.traffic.add_count(TrafficCategory::Total, true, bytes);
         self.traffic
             .add_count(TrafficCategory::Unknown, true, bytes);
-        self.traffic.add_count(TrafficCategory::Total, true, bytes);
+    }
+
+    /// rippled `PeerImp::reportUnknownInbound(bytes, IsNewMessage::No)`: the
+    /// rest of a frame handled from its header.
+    fn observe_inbound_skipped(&self, bytes: u64) {
+        self.traffic
+            .add_inbound_bytes(TrafficCategory::Total, bytes);
+        self.traffic
+            .add_inbound_bytes(TrafficCategory::Unknown, bytes);
     }
 
     fn active_peers_snapshot(&self) -> Vec<Arc<PeerImp>> {

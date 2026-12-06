@@ -8,6 +8,7 @@ pub mod transport;
 
 pub use cluster::cluster_node;
 pub use peer::peer_imp;
+pub use peer::peer_requests;
 pub use peer::peer_set;
 pub use peer::predicates;
 pub use peer::slot;
@@ -18,7 +19,9 @@ pub use transport::compression;
 pub use transport::connect_attempt;
 pub use transport::handshake;
 pub use transport::inbound;
+pub use transport::manifest_intake;
 pub use transport::message;
+pub use transport::message_limits;
 pub use transport::port_limit;
 pub use transport::protocol_version;
 pub use transport::router;
@@ -57,13 +60,14 @@ pub use message::{
 };
 pub use overlay::{Handoff, Overlay, OverlayStats, Promote, Setup};
 pub use overlay_impl::{
-    ManifestAdmission, OverlayAcceptor, OverlayError, OverlayHandoff, OverlayImpl, PeerReservation,
-    PeerReservationSource, PeerReservationTable,
+    MIN_VALIDATION_BYTES, ManifestAdmission, OverlayAcceptor, OverlayError, OverlayHandoff,
+    OverlayImpl, PeerReservation, PeerReservationSource, PeerReservationTable,
+    ValidationSourceAdmission,
 };
 pub use peer::{Peer, PeerId, ProtocolFeature};
 pub use peer_imp::PeerImp;
 pub use peer_set::{
-    DummyPeerSet, OverlayPeerSetBuilder, PeerSet, PeerSetBuilder, SimplePeerSet,
+    Candidates, DummyPeerSet, OverlayPeerSetBuilder, PeerSet, PeerSetBuilder, SimplePeerSet,
     SimplePeerSetBuilder,
 };
 pub use predicates::{
@@ -78,7 +82,7 @@ pub use slot::{
     Clock, ManualClock, PeerState, Slot, SlotPeerSnapshot, SlotState, Slots, SquelchHandler,
     SystemClock,
 };
-pub use squelch::Squelch;
+pub use squelch::{AddSquelchResult, Squelch};
 pub use traffic_count::{TrafficCategory, TrafficCount, TrafficStats};
 pub use transport::port_limit::{PortConnection, PortConnectionLimit};
 pub use tuning::{

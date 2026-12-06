@@ -287,8 +287,14 @@ pub struct StoredLedgerInfo {
 }
 
 impl StoredLedgerInfo {
-    /// Convert to a `LedgerHeader`. Returns `None` if any hash fails to parse.
+    /// Convert to a `LedgerHeader`. Returns `None` if any hash fails to parse,
+    /// or if the close time resolution is not one of {10, 20, 30, 60, 90,
+    /// 120} (rippled 3.5.0 `getLedgerInfo`, 0c90967606: corruption, not
+    /// something to default).
     pub fn to_header(&self) -> Option<LedgerHeader> {
+        if ![10u8, 20, 30, 60, 90, 120].contains(&self.close_time_res) {
+            return None;
+        }
         use basics::base_uint::Uint256;
         use basics::sha_map_hash::SHAMapHash;
 
@@ -372,6 +378,18 @@ mod tests {
             validated: false,
             accepted: false,
         }
+    }
+
+    /// rippled 3.5.0 0c90967606 `getLedgerInfo`: an unknown close time
+    /// resolution is corruption, so the header is not returned.
+    #[test]
+    fn an_invalid_close_time_resolution_is_not_a_header() {
+        let db = LedgerDb::open(Path::new(":memory:")).unwrap();
+        let mut header = make_header(300);
+        header.close_time_resolution = 45;
+        db.insert_ledger(&header).unwrap();
+        let info = db.get_ledger_info_by_seq(300).unwrap().unwrap();
+        assert!(info.to_header().is_none());
     }
 
     #[test]

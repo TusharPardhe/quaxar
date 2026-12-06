@@ -295,6 +295,10 @@ pub struct AppOpenLedgerView {
     pub parent_close_time: u32,
     pub close_time_resolution: u8,
     txs: Vec<AppOpenLedgerTxRecord>,
+    /// rippled e6d4aaa14a `OpenView::innerTxCount_`: the inner transactions
+    /// of the tesSUCCESS Batches applied to this open ledger. They are not
+    /// inserted in the open ledger but count toward `txCount()`.
+    inner_tx_count: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -336,6 +340,7 @@ impl AppOpenLedgerView {
             parent_close_time,
             close_time_resolution,
             txs: Vec::new(),
+            inner_tx_count: 0,
         }
     }
 
@@ -352,11 +357,34 @@ impl AppOpenLedgerView {
             parent_close_time: 0,
             close_time_resolution: 0,
             txs,
+            inner_tx_count: 0,
         }
     }
 
     pub fn push_transaction(&mut self, tx: std::sync::Arc<protocol::STTx>) {
         self.txs.push(AppOpenLedgerTxRecord::new(tx));
+    }
+
+    /// rippled e6d4aaa14a `ApplyStateTable::apply` on the open ledger: a
+    /// tesSUCCESS Batch adds its inner transaction count
+    /// (`OpenView::addInnerTxCount`).
+    pub fn push_applied_transaction(
+        &mut self,
+        tx: std::sync::Arc<protocol::STTx>,
+        result: protocol::Ter,
+    ) {
+        if protocol::is_tes_success(result) && tx.get_txn_type() == protocol::TxType::BATCH {
+            self.inner_tx_count += tx
+                .get_field_array(protocol::get_field_by_symbol("sfRawTransactions"))
+                .len();
+        }
+        self.push_transaction(tx);
+    }
+
+    /// rippled `OpenView::txCount()` for the open ledger: inserted
+    /// transactions plus the inner transactions of applied Batches.
+    pub fn open_tx_count(&self) -> usize {
+        self.txs.len() + self.inner_tx_count
     }
 
     pub fn tx_ids(&self) -> Vec<Uint256> {
@@ -388,7 +416,7 @@ impl OpenLedgerView<AppOpenLedgerTxRecord> for AppOpenLedgerView {
 
 impl tx::QueueAcceptLedgerViewSource for AppOpenLedgerView {
     fn open_ledger_tx_count(&self) -> usize {
-        self.txs.len()
+        self.open_tx_count()
     }
 
     fn parent_hash(&self) -> Uint256 {
@@ -469,7 +497,7 @@ impl QueueTxQRpcView for AppOpenLedgerView {
     }
 
     fn open_ledger_tx_count(&self) -> usize {
-        self.txs.len()
+        self.open_tx_count()
     }
 
     fn base_fee_drops(&self) -> u64 {
@@ -594,7 +622,7 @@ where
     }
 
     fn open_ledger_tx_count(&self) -> usize {
-        self.open_ledger.tx_count()
+        self.open_ledger.open_tx_count()
     }
 
     fn open_ledger_seq(&self) -> u32 {
@@ -821,6 +849,37 @@ impl Deref for SharedAppOpenLedger {
     }
 }
 
+/// rippled 3.5.0 `TxQ::apply` (7396c2e846): an exception anywhere in the queue
+/// apply is logged and returns `{tefEXCEPTION, false}`. Callers run `apply`
+/// while they hold the TxQ guard, so the panic is caught before the guard is
+/// dropped and the mutex is not poisoned. `TxQ::with_apply_journal_txq` has
+/// already put the queue state back before re-raising the panic.
+fn catch_txq_apply_panic<Account, Tx, Journal, ParentBatchId, TxId>(
+    tx_id: Uint256,
+    apply: impl FnOnce() -> tx::QueueApplyPreflightStage<Account, Tx, Journal, ParentBatchId, TxId>,
+) -> tx::QueueApplyPreflightStage<Account, Tx, Journal, ParentBatchId, TxId> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(apply)) {
+        Ok(stage) => stage,
+        Err(payload) => {
+            let message = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| {
+                    payload
+                        .downcast_ref::<&str>()
+                        .map(|text| (*text).to_owned())
+                })
+                .unwrap_or_else(|| "unknown exception".to_owned());
+            tracing::warn!(target: "TxQ", "TxQ::apply: transaction {tx_id}: {message}");
+            tx::QueueApplyPreflightStage::RejectPreflight(tx::ApplyResult::new(
+                protocol::Ter::TEF_EXCEPTION,
+                false,
+                false,
+            ))
+        }
+    }
+}
+
 /// The application TxQ behind its mutex, plus the last fee report computed
 /// from it. Read-only RPC reports use that copy while a queue operation holds
 /// the mutex (see [`SharedAppTxQ::current_rpc_report_nonblocking`]).
@@ -877,6 +936,11 @@ impl SharedAppTxQ {
 
     pub fn reconfigure_setup(&self, setup: tx::TxQSetup) {
         self.lock().reconfigure_setup(setup);
+    }
+
+    /// `[transaction_queue] maximum_txn_per_account`.
+    pub fn maximum_txn_per_account(&self) -> u32 {
+        self.lock().setup().maximum_txn_per_account
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, AppTxQ> {
@@ -1046,10 +1110,18 @@ impl SharedAppTxQ {
         TxSource:
             tx::QueueApplyHoldPreflightTxSource<Account = AppTxQAccount, TransactionId = TxId>,
     {
-        self.lock()
-            .apply_with_owned_metrics_and_derived_preflight_facts_and_hold_admission(
+        // rippled 3.5.0 `TxQ::apply` (7396c2e846): an exception anywhere in
+        // the queue apply is logged and returns `{tefEXCEPTION, false}`. The
+        // panic is caught while the guard is still held, so the TxQ mutex is
+        // not poisoned; `TxQ::with_apply_journal_txq` has already put the
+        // queue state back before re-raising it.
+        let mut txq = self.lock();
+        let tx_id = tx_source.tx_id();
+        catch_txq_apply_panic(tx_id, || {
+            txq.apply_with_owned_metrics_and_derived_preflight_facts_and_hold_admission(
                 lock, app, view, tx_source,
             )
+        })
     }
 
     pub fn current_account_txs(
@@ -1163,6 +1235,9 @@ pub struct AppConfig {
     /// rippled `Config::canSign`: `[signing_support]`, default false. Lets
     /// non-admin callers use `sign`, `sign_for` and `submit` with a secret.
     pub signing_support: bool,
+    /// rippled 3.5.0 `Config::disabledPublicRpcs` (`[disabled_public_rpcs]`,
+    /// 12a1d6fd7b): methods the server does not run for non-admin callers.
+    pub disabled_public_rpcs: std::collections::BTreeSet<String>,
 }
 
 impl Default for AppConfig {
@@ -1186,6 +1261,7 @@ impl Default for AppConfig {
             validation_seed: None,
             validator_token: None,
             signing_support: false,
+            disabled_public_rpcs: std::collections::BTreeSet::new(),
         }
     }
 }
@@ -1578,6 +1654,7 @@ impl ApplicationRegistryOwners {
                 validation_seed: None,
                 validator_token: None,
                 signing_support: false,
+                disabled_public_rpcs: std::collections::BTreeSet::new(),
             },
         })
     }
@@ -1612,6 +1689,25 @@ mod tests {
     use std::sync::Arc;
     use time::Duration as TimeDuration;
     use xrpl_core::{HashRouterFlags, LoadMonitorJournalFactory, NetworkIDService};
+
+    /// rippled 3.5.0 7396c2e846 `TxQ::apply`: an exception inside the queue
+    /// apply returns `{tefEXCEPTION, false}`, and the TxQ mutex stays usable.
+    #[test]
+    fn a_panicking_txq_apply_returns_tef_exception_without_poisoning_the_queue() {
+        let tx_q = super::default_app_tx_q();
+        let guard = tx_q.0.lock().expect("txq mutex");
+        let stage =
+            super::catch_txq_apply_panic::<(), (), (), (), ()>(Uint256::from_u64(7), || {
+                let _held = &guard;
+                panic!("Can't add amounts that are't comparable!")
+            });
+        drop(guard);
+        let result = stage.apply_result();
+        assert_eq!(result.ter, protocol::Ter::TEF_EXCEPTION);
+        assert!(!result.applied);
+        assert!(!tx_q.0.is_poisoned());
+        let _ = tx_q.current_max_size();
+    }
 
     /// RPC fee reports must not wait behind a queue operation holding the
     /// TxQ mutex (mainnet `fee` waited up to 2.1 s, 2026-11-25). While it is

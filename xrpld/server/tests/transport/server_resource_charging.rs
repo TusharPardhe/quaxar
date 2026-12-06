@@ -261,8 +261,9 @@ async fn http_proxy_request_is_charged_to_the_forwarded_address() {
     assert_eq!(fixture.balance(LOCALHOST), 0);
 }
 
-/// rippled batch: an overloaded client gets a per-entry
-/// `{"error": {"code": -32604, "message": "Server is overloaded"}}`.
+/// rippled batch: an overloaded client gets
+/// `{"error": {"code": -32604, "message": "Server is overloaded"}}` for the
+/// entry, and since 3.5.0 (c26b553f02) the batch stops there.
 #[tokio::test]
 async fn batch_entries_from_an_overloaded_client_report_server_overloaded() {
     let fixture = Fixture::new();
@@ -275,14 +276,12 @@ async fn batch_entries_from_an_overloaded_client_report_server_overloaded() {
     assert_eq!(status, StatusCode::OK);
     let reply: Value = serde_json::from_str(&body).expect("json reply");
     let entries = reply.as_array().expect("batch reply is an array");
-    assert_eq!(entries.len(), 2);
-    for entry in entries {
-        assert_eq!(
-            entry["error"],
-            json!({"code": -32604, "message": "Server is overloaded"}),
-            "{body}"
-        );
-    }
+    assert_eq!(entries.len(), 1, "{body}");
+    assert_eq!(
+        entries[0]["error"],
+        json!({"code": -32604, "message": "Server is overloaded"}),
+        "{body}"
+    );
     assert_eq!(fixture.calls(), 0);
 }
 
@@ -473,8 +472,8 @@ async fn http_request_over_the_size_cap_is_rejected() {
     assert_eq!(fixture.calls(), 0);
 }
 
-/// rippled `onWSMessage` answers a message over `kMaxRequestSize` with an
-/// error and does not run it.
+/// rippled 3.5.0 (c05e52edf5): the transport reads at most `kMaxRequestSize`,
+/// so a larger message closes the session with code 1009 and no reply.
 #[tokio::test]
 async fn websocket_message_over_the_size_cap_is_rejected() {
     let fixture = Fixture::new();
@@ -482,22 +481,307 @@ async fn websocket_message_over_the_size_cap_is_rejected() {
     let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/"))
         .await
         .expect("websocket connects");
-    let mut request = oversized_ping();
-    request["command"] = json!("ping");
-    socket
-        .send(Message::text(request.to_string()))
+    // A masked text frame header declaring 1,000,001 bytes. The server
+    // refuses it from the header, as Beast does for an uncompressed frame, so
+    // no payload needs to follow.
+    let mut header = vec![0x81u8, 0x80 | 127];
+    header.extend_from_slice(&1_000_001u64.to_be_bytes());
+    header.extend_from_slice(&[1, 2, 3, 4]);
+    {
+        use tokio::io::AsyncWriteExt;
+        let tokio_tungstenite::MaybeTlsStream::Plain(stream) = socket.get_mut() else {
+            panic!("plain TCP expected");
+        };
+        stream.write_all(&header).await.expect("write header");
+    }
+    let message = next_message(&mut socket).await;
+    let Message::Close(Some(frame)) = message else {
+        panic!("expected a close frame, got {message:?}");
+    };
+    assert_eq!(u16::from(frame.code), 1009);
+    assert_eq!(fixture.calls(), 0);
+    task.abort();
+}
+
+/// A message of exactly `kMaxRequestSize` bytes is read and served.
+#[tokio::test]
+async fn websocket_message_at_the_size_cap_is_served() {
+    let fixture = Fixture::new();
+    let (addr, task) = serve(fixture.server(false, false)).await;
+    let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/"))
         .await
-        .expect("send");
+        .expect("websocket connects");
+    let base = json!({"command": "ping", "padding": ""}).to_string();
+    let request =
+        json!({"command": "ping", "padding": "x".repeat(1_000_000 - base.len())}).to_string();
+    assert_eq!(request.len(), 1_000_000);
+    socket.send(Message::text(request)).await.expect("send");
     let Message::Text(text) = next_message(&mut socket).await else {
         panic!("expected a text reply");
     };
     let reply: Value = serde_json::from_str(&text).expect("json reply");
     assert_eq!(
         reply["status"],
-        json!("error"),
+        json!("success"),
         "{}",
         &text[..text.len().min(200)]
     );
+    assert_eq!(fixture.calls(), 1);
+    task.abort();
+}
+
+/// rippled ebc499e908: an overloaded consumer is disconnected, and charged
+/// `kFeeDrop`, once per batch, not once per element.
+#[tokio::test]
+async fn an_overloaded_batch_is_charged_the_drop_fee_once() {
+    let fixture = Fixture::new();
+    fixture.charge_to(LOCALHOST, rpc::resource::DROP_THRESHOLD);
+    let before = fixture.balance(LOCALHOST);
+    let (status, body) = send(
+        fixture.server(false, false),
+        post(
+            "/v2/batch",
+            json!([
+                method("ping"),
+                method("ping"),
+                method("ping"),
+                method("ping")
+            ]),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let reply: Value = serde_json::from_str(&body).expect("json reply");
+    // The batch stops at the first entry the client is too loaded to serve.
+    assert_eq!(reply.as_array().expect("array").len(), 1);
+    // kFeeDrop is 6000; the balance is the decaying sum / 32.
+    assert_eq!(fixture.balance(LOCALHOST) - before, 6_000 / 32, "{body}");
+    assert_eq!(fixture.calls(), 0);
+}
+
+// rippled 3.5.0 c26b553f02: `POST /` with `"method": "batch"`.
+
+fn rippled_batch(entries: Value) -> Value {
+    json!({"method": "batch", "params": entries})
+}
+
+#[tokio::test]
+async fn rippled_batch_runs_each_entry_as_a_request() {
+    let fixture = Fixture::new();
+    let (status, body) = send(
+        fixture.server(false, false),
+        post(
+            "/",
+            rippled_batch(json!([
+                {"method": "ping", "id": 1},
+                {"method": "heavy", "jsonrpc": "2.0"}
+            ])),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let reply: Value = serde_json::from_str(&body).expect("json reply");
+    assert_eq!(
+        reply,
+        json!([
+            {"id": 1, "result": {"ok": true, "status": "success"}},
+            {"jsonrpc": "2.0", "result": {"ok": true, "status": "success"}}
+        ])
+    );
+    assert_eq!(fixture.calls(), 2);
+    assert_eq!(fixture.balance(LOCALHOST), (20 + 3_000) / 32);
+}
+
+#[tokio::test]
+async fn rippled_batch_over_100_entries_is_refused_for_admin_too() {
+    let entries = Value::Array(vec![json!({"method": "ping"}); 101]);
+    for admin in [false, true] {
+        let fixture = Fixture::new();
+        let (status, body) = send(
+            fixture.server(admin, false),
+            post("/", rippled_batch(entries.clone())),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body, "Batch has too many entries\r\n");
+        assert_eq!(fixture.calls(), 0);
+        // kFeeMalformedRpc for a guest; nothing for an admin.
+        let expected = if admin { 0 } else { 100 / 32 };
+        assert_eq!(fixture.balance(LOCALHOST), expected);
+    }
+
+    // 100 entries are served.
+    let fixture = Fixture::new();
+    let entries = Value::Array(vec![json!({"method": "ping"}); 100]);
+    let (status, _) = send(
+        fixture.server(true, false),
+        post("/", rippled_batch(entries)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fixture.calls(), 100);
+}
+
+#[tokio::test]
+async fn quaxar_batch_over_100_entries_is_refused() {
+    let fixture = Fixture::new();
+    let entries = Value::Array(vec![method("ping"); 101]);
+    let (status, body) = send(fixture.server(true, false), post("/v2/batch", entries)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body, "Batch has too many entries\r\n");
+    assert_eq!(fixture.calls(), 0);
+}
+
+#[tokio::test]
+async fn rippled_batch_without_a_params_array_is_malformed_and_charged() {
+    let fixture = Fixture::new();
+    let (status, body) = send(
+        fixture.server(false, false),
+        post("/", json!({"method": "batch", "params": {}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body, "Malformed batch request\r\n");
+    assert_eq!(fixture.calls(), 0);
+    assert_eq!(fixture.balance(LOCALHOST), 100 / 32);
+}
+
+#[tokio::test]
+async fn rippled_batch_stops_at_the_first_overloaded_entry() {
+    let fixture = Fixture::new();
+    fixture.charge_to(LOCALHOST, rpc::resource::DROP_THRESHOLD);
+    let before = fixture.balance(LOCALHOST);
+    let (status, body) = send(
+        fixture.server(false, false),
+        post(
+            "/",
+            rippled_batch(json!([{"method": "ping"}, {"method": "ping"}, {"method": "ping"}])),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let reply: Value = serde_json::from_str(&body).expect("json reply");
+    assert_eq!(
+        reply,
+        json!([{"method": "ping",
+                "error": {"error": {"code": -32604, "message": "Server is overloaded"}}}])
+    );
+    assert_eq!(fixture.calls(), 0);
+    assert_eq!(fixture.balance(LOCALHOST) - before, 6_000 / 32);
+}
+
+/// rippled 3.5.0: a non-object entry and an entry with an invalid
+/// `api_version` are charged kFeeMalformedRpc.
+#[tokio::test]
+async fn rippled_batch_malformed_entries_are_charged() {
+    let fixture = Fixture::new();
+    let mut entries = vec![json!(7); 16];
+    entries.extend(vec![json!({"method": "ping", "api_version": 99}); 16]);
+    let (status, body) = send(
+        fixture.server(false, false),
+        post("/", rippled_batch(Value::Array(entries))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let reply: Value = serde_json::from_str(&body).expect("json reply");
+    assert_eq!(
+        reply[0],
+        json!({"request": 7, "error": {"error": {"code": -32601, "message": "Method not found"}}})
+    );
+    assert_eq!(
+        reply[16]["error"],
+        json!({"error": {"code": -32606, "message": "invalid_API_version"}})
+    );
+    assert_eq!(fixture.calls(), 0);
+    // 32 x kFeeMalformedRpc (100).
+    assert_eq!(fixture.balance(LOCALHOST), 100);
+}
+
+/// rippled batch entry errors: the entry with an `error` member.
+#[tokio::test]
+async fn rippled_batch_entry_errors_echo_the_entry() {
+    let fixture = Fixture::new();
+    let (status, body) = send(
+        fixture.server(false, false),
+        post(
+            "/",
+            rippled_batch(json!([{"method": "stop"}, {"method": ""}, {"method": 5}])),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let reply: Value = serde_json::from_str(&body).expect("json reply");
+    assert_eq!(
+        reply,
+        json!([
+            {"method": "stop", "error": {"error": {"code": -32605, "message": "Forbidden"}}},
+            {"method": "", "error": {"error": {"code": -32601, "message": "method is empty"}}},
+            {"method": 5, "error": {"error": {"code": -32601, "message": "method is not string"}}}
+        ])
+    );
+    assert_eq!(fixture.calls(), 0);
+}
+
+/// rippled 3.5.0: a body that does not parse is charged kFeeMalformedRpc.
+#[tokio::test]
+async fn http_unparsable_request_is_charged_malformed() {
+    let fixture = Fixture::new();
+    let mut request = post("/", json!({}));
+    *request.body_mut() = Body::from("{not json");
+    let (status, _) = send(fixture.server(false, false), request).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(fixture.balance(LOCALHOST), 100 / 32);
+}
+
+/// rippled 3.5.0 (c05e52edf5): a WebSocket message that is not a JSON object
+/// gets `jsonInvalid` with at most 256 bytes of it echoed, and is charged
+/// kFeeMalformedRpc; enough of them close the session with 1008.
+#[tokio::test]
+async fn websocket_invalid_json_is_echoed_truncated_and_charged() {
+    let fixture = Fixture::new();
+    let (addr, task) = serve(fixture.server(false, false)).await;
+    let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/"))
+        .await
+        .expect("websocket connects");
+
+    // 255 ASCII bytes then a 2-byte character: the cut at 256 would split it.
+    let text = format!("{}é and more", "x".repeat(255));
+    socket
+        .send(Message::text(text.clone()))
+        .await
+        .expect("send");
+    let Message::Text(reply) = next_message(&mut socket).await else {
+        panic!("expected a text reply");
+    };
+    let reply: Value = serde_json::from_str(&reply).expect("json reply");
+    assert_eq!(
+        reply,
+        json!({"type": "error", "error": "jsonInvalid", "value": "x".repeat(255)})
+    );
+    assert_eq!(fixture.balance(LOCALHOST), 100 / 32);
+
+    // JSON that is not an object is jsonInvalid too.
+    socket.send(Message::text("[1,2]")).await.expect("send");
+    let Message::Text(reply) = next_message(&mut socket).await else {
+        panic!("expected a text reply");
+    };
+    let reply: Value = serde_json::from_str(&reply).expect("json reply");
+    assert_eq!(reply["error"], json!("jsonInvalid"));
+    assert_eq!(reply["value"], json!("[1,2]"));
+
+    // Over the drop threshold the reply is still sent, then the session is
+    // closed.
+    fixture.charge_to(LOCALHOST, rpc::resource::DROP_THRESHOLD - 1);
+    socket.send(Message::text("nope")).await.expect("send");
+    let Message::Text(reply) = next_message(&mut socket).await else {
+        panic!("expected the jsonInvalid reply before the close");
+    };
+    assert!(reply.contains("jsonInvalid"), "{reply}");
+    let Message::Close(Some(frame)) = next_message(&mut socket).await else {
+        panic!("expected a close frame");
+    };
+    assert_eq!(u16::from(frame.code), 1008);
+    assert_eq!(frame.reason.as_str(), "threshold exceeded");
     assert_eq!(fixture.calls(), 0);
     task.abort();
 }

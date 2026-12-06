@@ -387,6 +387,76 @@ pub fn can_transfer_lp_token(
     Ok(Ter::TES_SUCCESS)
 }
 
+/// rippled `getLPTokenPoolAssets` (9660c6069a): the pool assets of the AMM
+/// whose LPToken is `issue`. `Ok(Ok(None))` if `issue` is not an AMM's
+/// LPToken; `Ok(Err(tecINTERNAL))` if the issuer's AMM object is missing.
+pub fn get_lp_token_pool_assets(
+    view: &dyn ReadView,
+    issue: &Issue,
+) -> Result<Result<Option<(Asset, Asset)>, Ter>, ViewError> {
+    let Some(issuer) = view.read(account_keylet(to_uint160(issue.issuer())))? else {
+        return Ok(Ok(None));
+    };
+    if !issuer.is_field_present(sf("sfAMMID")) {
+        return Ok(Ok(None));
+    }
+    let Some(amm) = view.read(protocol::amm_keylet(issuer.get_field_h256(sf("sfAMMID"))))? else {
+        return Ok(Err(Ter::TEC_INTERNAL));
+    };
+    let lp_token_balance = amm.get_field_amount(sf("sfLPTokenBalance"));
+    if lp_token_balance.holds_mpt_issue() || *issue != lp_token_balance.issue() {
+        return Ok(Ok(None));
+    }
+    Ok(Ok(Some((
+        amm.get_field_issue(sf("sfAsset")).asset(),
+        amm.get_field_issue(sf("sfAsset2")).asset(),
+    ))))
+}
+
+/// rippled `checkLPTokenAuthorization(view, account, Issue)` (9660c6069a):
+/// when `issue` is an AMM's LPToken, `account` must pass `requireAuth` for
+/// both pool assets, as AMMDeposit demands. Any other issue passes.
+pub fn check_lp_token_authorization(
+    view: &dyn ReadView,
+    account: &AccountID,
+    issue: &Issue,
+) -> Result<Ter, ViewError> {
+    match get_lp_token_pool_assets(view, issue)? {
+        Err(ter) => Ok(ter),
+        Ok(None) => Ok(Ter::TES_SUCCESS),
+        Ok(Some(pool_assets)) => check_lp_token_pool_authorization(view, account, &pool_assets),
+    }
+}
+
+/// rippled `checkLPTokenAuthorization(view, account, poolAssets)`
+/// (9660c6069a): `requireAuth(WeakAuth)` for both pool assets, failing closed
+/// with `tecNO_ISSUER` on a missing IOU pool-asset issuer. Returns the first
+/// failing code.
+pub fn check_lp_token_pool_authorization(
+    view: &dyn ReadView,
+    account: &AccountID,
+    pool_assets: &(Asset, Asset),
+) -> Result<Ter, ViewError> {
+    let authorized = |asset: Asset| -> Result<Ter, ViewError> {
+        // Unlike requireAuth, fail closed on a missing IOU issuer.
+        if let Asset::Issue(issue) = asset
+            && !issue.native()
+            && view
+                .read(account_keylet(to_uint160(issue.issuer())))?
+                .is_none()
+        {
+            return Ok(Ter::TEC_NO_ISSUER);
+        }
+        // WeakAuth, as in AMMDeposit.
+        require_auth_asset_with_depth(view, asset, account, MPTAuthType::Weak, 0)
+    };
+    let first = authorized(pool_assets.0)?;
+    if first != Ter::TES_SUCCESS {
+        return Ok(first);
+    }
+    authorized(pool_assets.1)
+}
+
 /// Check if an asset can be traded on the DEX.
 pub fn can_trade(view: &dyn ReadView, asset: &Asset) -> Result<Ter, ViewError> {
     can_trade_with_depth(view, asset, 0)

@@ -427,6 +427,7 @@ fn update_scans_directory_nodes_and_keeps_domain_xrp_split() {
         OrderBookUpdateResult::Updated {
             seq: 700,
             book_count: 2,
+            skipped: 0,
         }
     );
     assert_eq!(
@@ -471,6 +472,7 @@ fn update_scans_amm_entries_as_two_directed_books() {
         OrderBookUpdateResult::Updated {
             seq: 701,
             book_count: 2,
+            skipped: 0,
         }
     );
     assert_eq!(
@@ -715,6 +717,7 @@ fn update_halted_stopping_preserves_previous_state_and_resets_seq() {
         OrderBookUpdateResult::Updated {
             seq: 400,
             book_count: 1,
+            skipped: 0,
         }
     );
 
@@ -913,5 +916,53 @@ fn process_txn_logs_panic_detail_for_malformed_offer_nodes() {
                 .starts_with("processTxn: field not found (")
                 && message.ends_with(')')),
         "unexpected journal output: {info_messages:?}"
+    );
+}
+
+/// rippled 463779a158: an entry that can't be parsed is skipped rather than
+/// failing the update, and `seq` is reset so the next setup() rebuilds.
+#[test]
+fn update_skips_unreadable_entries_and_resets_seq_for_a_rebuild() {
+    let taker_pays = issue(0x61, 0x71);
+    let taker_gets = issue(0x62, 0x72);
+    let root_key = sample_uint256(0x63);
+    let ledger = build_ledger(
+        LedgerHeader {
+            seq: 900,
+            ..LedgerHeader::default()
+        },
+        &[
+            (
+                root_key,
+                directory_entry_bytes(root_key, taker_pays, taker_gets, None, root_key, Some(1)),
+            ),
+            // Not a serialized ledger entry.
+            (sample_uint256(0x64), vec![0xFF; 16]),
+        ],
+    );
+    let db = Arc::new(OrderBookDB::new(OrderBookDBConfig {
+        path_search_max: 8,
+        standalone: true,
+    }));
+    let runtime = RecordingRuntime::new();
+
+    assert_eq!(
+        db.update(ledger.as_ref(), &runtime, &NullOrderBookDBJournal),
+        OrderBookUpdateResult::Updated {
+            seq: 900,
+            book_count: 1,
+            skipped: 1,
+        }
+    );
+    // The readable book is still indexed and listeners are notified.
+    assert_eq!(
+        sorted_books(db.get_books_by_taker_pays(taker_pays, None)),
+        BTreeSet::from([Book::new(taker_pays, taker_gets, None)])
+    );
+    assert_eq!(runtime.notifications(), 1);
+    assert_eq!(
+        db.seq(),
+        0,
+        "a skipped entry forces the next setup() to rebuild"
     );
 }

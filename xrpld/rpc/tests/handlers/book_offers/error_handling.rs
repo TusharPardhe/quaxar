@@ -529,3 +529,55 @@ fn book_offers_xrp_to_xrp_bad_market() {
         Some(&JsonValue::String("badMarket".to_owned()))
     );
 }
+
+/// rippled 3.5.0 `doBookOffers` (BookOffers.cpp parseTaker): a `currency` or
+/// `mpt_issuance_id` that is not a string is `invalidParams` with
+/// "Invalid field '<side>.currency', not string." (checked for rippled
+/// 97b6019519, which adds the same string check to subscribe books).
+#[test]
+fn book_offers_rejects_non_string_currency_and_mpt_issuance_id() {
+    let source = FakeSource {
+        ledger: Some(closed_ledger()),
+        client_jobs: 0,
+    };
+    let runtime = FakeRuntime::default();
+    let xrp = || object([("currency", JsonValue::String("XRP".to_owned()))]);
+    for (side, bad) in [
+        ("taker_pays", object([("currency", JsonValue::Unsigned(5))])),
+        (
+            "taker_pays",
+            object([("mpt_issuance_id", JsonValue::Array(Vec::new()))]),
+        ),
+        ("taker_gets", object([("currency", JsonValue::Bool(true))])),
+        (
+            "taker_gets",
+            object([("mpt_issuance_id", JsonValue::Signed(-1))]),
+        ),
+    ] {
+        let other = if side == "taker_pays" {
+            "taker_gets"
+        } else {
+            "taker_pays"
+        };
+        let reply = result_object(run(
+            JsonValue::Object(BTreeMap::from([
+                (side.to_owned(), bad),
+                (other.to_owned(), xrp()),
+            ])),
+            &source,
+            &runtime,
+        ));
+        assert_eq!(
+            reply.get("error"),
+            Some(&JsonValue::String("invalidParams".to_owned())),
+            "{side}"
+        );
+        assert_eq!(
+            reply.get("error_message"),
+            Some(&JsonValue::String(format!(
+                "Invalid field '{side}.currency', not string."
+            ))),
+            "{side}"
+        );
+    }
+}

@@ -14,6 +14,11 @@ pub const MIN_UNSQUELCH_EXPIRE: Duration = Duration::from_secs(300);
 pub const MAX_UNSQUELCH_EXPIRE_DEFAULT: Duration = Duration::from_secs(600);
 pub const SQUELCH_PER_PEER: Duration = Duration::from_secs(10);
 pub const MAX_UNSQUELCH_EXPIRE_PEERS: Duration = Duration::from_secs(3600);
+/// rippled `reduce_relay::kMaxSquelchedValidators`: the most validators a
+/// node keeps squelched for one peer. A squelch past it is rejected, so the
+/// peer keeps relaying that validator; it only needs to exceed the number of
+/// validators active on the network.
+pub const MAX_SQUELCHED_VALIDATORS: usize = 1000;
 pub const IDLED: Duration = Duration::from_secs(8);
 pub const MIN_MESSAGE_THRESHOLD: u16 = 19;
 pub const MAX_MESSAGE_THRESHOLD: u16 = 20;
@@ -319,6 +324,9 @@ impl Slot {
                 .len()
                 .saturating_sub(self.max_selected_peers as usize),
         );
+        // Squelched after the loop and once the slot is Selected (rippled
+        // 973cebd06a), so the handler runs against a settled slot.
+        let mut to_squelch = Vec::new();
         for (id, peer) in &mut self.peers {
             peer.count = 0;
             if selected.contains(id) {
@@ -328,16 +336,19 @@ impl Slot {
             if peer.state != PeerState::Squelched {
                 peer.state = PeerState::Squelched;
                 peer.expire = now + squelch_duration;
-                self.handler.squelch(
-                    validator,
-                    *id,
-                    squelch_duration.as_secs().min(u32::MAX as u64) as u32,
-                );
+                to_squelch.push(*id);
             }
         }
         self.considered.clear();
         self.reached_threshold = 0;
         self.state = SlotState::Selected;
+        for id in to_squelch {
+            self.handler.squelch(
+                validator,
+                id,
+                squelch_duration.as_secs().min(u32::MAX as u64) as u32,
+            );
+        }
     }
 
     fn get_squelch_duration(&self, npeers: usize) -> Duration {

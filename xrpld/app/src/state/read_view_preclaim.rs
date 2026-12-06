@@ -742,6 +742,23 @@ fn preclaim_payment_channel_fund() -> Result<Ter, Ter> {
 }
 
 fn preclaim_payment_channel_claim<V: ReadView>(view: &V, tx: &STTx) -> Result<Ter, Ter> {
+    // rippled ae2c8c62c4: under fixCleanup3_5_0 a signed claim against a
+    // channel whose stored key is a weak Ed25519 encoding is
+    // tecNO_PERMISSION, and a missing channel is tecNO_TARGET.
+    if tx.is_field_present(sf("sfSignature"))
+        && view.rules().enabled(&protocol::fix_cleanup_3_5_0())
+    {
+        let channel = protocol::pay_channel_keylet_from_key(tx.get_field_h256(sf("sfChannel")));
+        match view.read(channel).map_err(|_| view_error())? {
+            Some(sle) => {
+                if protocol::is_weak_ed25519_key(&sle.get_field_vl(sf("sfPublicKey"))) {
+                    return Ok(Ter::TEC_NO_PERMISSION);
+                }
+            }
+            None => return Ok(Ter::TEC_NO_TARGET),
+        }
+    }
+
     let credentials_enabled = view.rules().enabled(&protocol::feature_id("Credentials"));
     if !credentials_enabled {
         return Ok(run_payment_channel_claim_preclaim(
@@ -2170,6 +2187,74 @@ mod tests {
                 ApplyFlags::NONE
             ),
             None
+        );
+    }
+
+    /// rippled ae2c8c62c4 PaymentChannelClaim::preclaim: under
+    /// fixCleanup3_5_0 a signed claim against a stored weak Ed25519 key is
+    /// tecNO_PERMISSION and a missing channel is tecNO_TARGET; claims without
+    /// a Signature and pre-amendment claims are unchanged.
+    #[test]
+    fn paychan_claim_preclaim_rejects_weak_stored_key_with_cleanup() {
+        let channel_key = Uint256::from_array([0xCE; 32]);
+        let channel = |public_key: &[u8]| {
+            let mut sle = STLedgerEntry::new(protocol::pay_channel_keylet_from_key(channel_key));
+            sle.set_account_id(sf("sfAccount"), account(0x11));
+            sle.set_account_id(sf("sfDestination"), account(0x22));
+            sle.set_field_vl(sf("sfPublicKey"), public_key);
+            Arc::new(sle)
+        };
+        let view = |rules: Rules, public_key: Option<&[u8]>| {
+            let mut entries = BTreeMap::new();
+            if let Some(public_key) = public_key {
+                entries.insert(channel_key, channel(public_key));
+            }
+            MockView {
+                entries,
+                rules,
+                ..MockView::default()
+            }
+        };
+        let claim = |signed: bool| {
+            STTx::new(TxType::PAYCHAN_CLAIM, move |tx| {
+                tx.set_account_id(sf("sfAccount"), account(0x22));
+                tx.set_field_h256(sf("sfChannel"), channel_key);
+                if signed {
+                    tx.set_field_vl(sf("sfSignature"), &[1; 64]);
+                }
+            })
+        };
+        let cleanup = Rules::new([protocol::fix_cleanup_3_5_0()]);
+        let weak = protocol::ED25519_SMALL_ORDER_POINTS[3];
+        let good = [0x02; 33];
+        let run = |view: &MockView, tx: &STTx| {
+            run_read_view_preclaim(view, tx, TxType::PAYCHAN_CLAIM, ApplyFlags::NONE)
+        };
+
+        assert_eq!(
+            run(&view(cleanup.clone(), Some(&weak)), &claim(true)),
+            Some(Ter::TEC_NO_PERMISSION)
+        );
+        assert_eq!(
+            run(&view(cleanup.clone(), None), &claim(true)),
+            Some(Ter::TEC_NO_TARGET)
+        );
+        assert_eq!(
+            run(&view(cleanup.clone(), Some(&good)), &claim(true)),
+            Some(Ter::TES_SUCCESS)
+        );
+        assert_eq!(
+            run(&view(cleanup, Some(&weak)), &claim(false)),
+            Some(Ter::TES_SUCCESS),
+            "an unsigned claim does not read the channel here"
+        );
+        assert_eq!(
+            run(&view(Rules::default(), Some(&weak)), &claim(true)),
+            Some(Ter::TES_SUCCESS)
+        );
+        assert_eq!(
+            run(&view(Rules::default(), None), &claim(true)),
+            Some(Ter::TES_SUCCESS)
         );
     }
 }
