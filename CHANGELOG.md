@@ -7,6 +7,21 @@ and this project adheres to [Conventional Commits](https://www.conventionalcommi
 
 ## [Unreleased]
 
+### Fixed
+
+- **Consensus:** a Payment on the path branch (SendMax, Paths or an IOU
+  amount) creates a missing destination account before RippleCalc, as rippled
+  `Payment::doApply` does. Before, a cross-currency payment that funded a new
+  account failed with tecPATH_DRY (mainnet fork at 109090059). See
+  docs/incidents/2026-12-19-mainnet-fork-captures-review.md.
+
+### Added
+
+- `scripts/repair_sparse_capture.py` adds the read-only entries a fork capture
+  misses (Tickets, Delegates, domain Credentials, book directory pages).
+- `QUAXAR_REPLAY_TRACE` prints per-transaction results from the sparse replay
+  harness, including each inner Batch transaction.
+
 ### rippled 3.5.0 sync
 
 - All 114 rippled 3.5.0 commits that never reached `develop` are now

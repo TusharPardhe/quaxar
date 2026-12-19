@@ -4783,6 +4783,15 @@ fn apply_submit_batch_followup<V: ledger::ApplyView + ?Sized>(
         };
         let (mut result, delivered_amount) = result;
         let inner_applied = is_tes_success(result) || is_tec_claim(result);
+        tracing::debug!(
+            target: "lcl_audit",
+            parent_batch_id = %parent_batch_id,
+            inner_tx_id = %inner_tx.get_transaction_id(),
+            ?preflight,
+            ?preclaim,
+            ?result,
+            "LCL_AUDIT batch inner transaction result"
+        );
 
         if inner_applied && destination == BatchApplyDestination::Closed {
             let inner_tx_id = inner_tx.get_transaction_id();

@@ -281,7 +281,7 @@ pub fn do_payment<V: ledger::ApplyView>(
     }
     // A deleted credential lowers its owner's OwnerCount, and the owner may
     // be the destination. Re-read it so later writes keep that change.
-    let dst_exists = match view.peek(dst_keylet) {
+    let mut dst_exists = match view.peek(dst_keylet) {
         Ok(destination) => destination,
         Err(_) => return Ter::TEF_BAD_LEDGER,
     };
@@ -296,12 +296,26 @@ pub fn do_payment<V: ledger::ApplyView>(
     let ripple =
         (has_paths || send_max.is_some() || !is_dst_native) && (!is_dst_mpt || mp_tokens_v2);
 
+    // Payment::doApply creates a missing destination before RippleCalc, so a
+    // cross-currency payment that funds a new account (XRP delivered through
+    // a book, e.g. SendMax in an IOU) builds its strand to an existing
+    // account. Without it the strand builder reports terNO_ACCOUNT and the
+    // payment fails as tecPATH_DRY. The direct XRP branch creates it itself.
+    let dst_was_present = dst_exists.is_some();
+    if ripple && !dst_was_present {
+        match create_destination_account(view, &account, &dst_account_id, sttx) {
+            Ok(created) => dst_exists = Some(created),
+            Err(ter) => return ter,
+        }
+    }
+
     // Payment::doApply marks an existing destination AccountRoot modified
     // before entering RippleCalc or the direct-MPT branch.  Even when its
     // fields do not otherwise change, this is a canonical metadata/threading
     // input on success.  The surrounding transaction sandbox discards the
     // touch on a failed/tec application.
     if (ripple || is_dst_mpt)
+        && dst_was_present
         && let Some(dst_sle) = dst_exists.as_ref()
     {
         if view.update(dst_sle.clone()).is_err() {
@@ -694,6 +708,56 @@ fn do_direct_iou_payment<V: ledger::ApplyView>(
     result
 }
 
+/// rippled `Payment::doApply` creates a missing destination AccountRoot
+/// (Sequence = ledger sequence, zero balance, optional sponsor) before it
+/// chooses between RippleCalc and the direct XRP transfer, so both branches
+/// see the new account.
+fn create_destination_account<V: ledger::ApplyView>(
+    view: &mut V,
+    account: &AccountID,
+    dst_account_id: &AccountID,
+    sttx: &STTx,
+) -> Result<Arc<STLedgerEntry>, Ter> {
+    let dst_keylet = protocol::account_keylet(Uint160::from_void(dst_account_id.data()));
+    let mut obj = protocol::STObject::new(sf("sfLedgerEntry"));
+    obj.set_field_u16(sf("sfLedgerEntryType"), 0x0061); // ltACCOUNT_ROOT
+    obj.set_account_id(sf("sfAccount"), *dst_account_id);
+    obj.set_field_u32(sf("sfSequence"), view.seq());
+    obj.set_field_amount(
+        sf("sfBalance"),
+        STAmount::from_xrp_amount(XRPAmount::from_drops(0)),
+    );
+    if sttx.get_flags() & protocol::tfSponsorCreatedAccount != 0 {
+        let sponsor_keylet = protocol::account_keylet(Uint160::from_void(account.data()));
+        let sponsor = match view.peek(sponsor_keylet) {
+            Ok(Some(sponsor)) => sponsor,
+            Ok(None) => return Err(Ter::TEF_INTERNAL),
+            Err(_) => return Err(Ter::TEF_BAD_LEDGER),
+        };
+        let current = sponsor.get_field_u32(sf("sfSponsoringAccountCount"));
+        let Some(next) = current.checked_add(1) else {
+            return Err(Ter::TEC_INTERNAL);
+        };
+        let mut sponsor_obj = sponsor.clone_as_object();
+        sponsor_obj.set_field_u32(sf("sfSponsoringAccountCount"), next);
+        if view
+            .update(Arc::new(STLedgerEntry::from_stobject(
+                sponsor_obj,
+                *sponsor.key(),
+            )))
+            .is_err()
+        {
+            return Err(Ter::TEF_BAD_LEDGER);
+        }
+        obj.set_account_id(sf("sfSponsor"), *account);
+    }
+    let new_sle = Arc::new(STLedgerEntry::from_stobject(obj, dst_keylet.key));
+    if view.insert(new_sle.clone()).is_err() {
+        return Err(Ter::TEF_BAD_LEDGER);
+    }
+    Ok(new_sle)
+}
+
 fn do_direct_xrp_payment<V: ledger::ApplyView>(
     view: &mut V,
     account: &AccountID,
@@ -709,7 +773,6 @@ fn do_direct_xrp_payment<V: ledger::ApplyView>(
     }
 
     let src_keylet = protocol::account_keylet(Uint160::from_void(account.data()));
-    let dst_keylet = protocol::account_keylet(Uint160::from_void(dst_account_id.data()));
     let sponsor_created_account = sttx.get_flags() & protocol::tfSponsorCreatedAccount != 0;
     if sponsor_created_account && dst_sle_opt.is_some() {
         return Ter::TEC_NO_SPONSOR_PERMISSION;
@@ -720,45 +783,10 @@ fn do_direct_xrp_payment<V: ledger::ApplyView>(
         // Tell the engine we intend to change the destination
         existing
     } else {
-        // Create the account — reference creates SLE with Sequence = view().seq()
-        let ledger_seq = view.seq();
-        let mut obj = protocol::STObject::new(sf("sfLedgerEntry"));
-        obj.set_field_u16(sf("sfLedgerEntryType"), 0x0061); // ltACCOUNT_ROOT
-        obj.set_account_id(sf("sfAccount"), *dst_account_id);
-        obj.set_field_u32(sf("sfSequence"), ledger_seq);
-        obj.set_field_amount(
-            sf("sfBalance"),
-            STAmount::from_xrp_amount(XRPAmount::from_drops(0)),
-        );
-        if sponsor_created_account {
-            let sponsor_keylet = protocol::account_keylet(Uint160::from_void(account.data()));
-            let sponsor = match view.peek(sponsor_keylet) {
-                Ok(Some(sponsor)) => sponsor,
-                Ok(None) => return Ter::TEF_INTERNAL,
-                Err(_) => return Ter::TEF_BAD_LEDGER,
-            };
-            let current = sponsor.get_field_u32(sf("sfSponsoringAccountCount"));
-            let Some(next) = current.checked_add(1) else {
-                return Ter::TEC_INTERNAL;
-            };
-            let mut sponsor_obj = sponsor.clone_as_object();
-            sponsor_obj.set_field_u32(sf("sfSponsoringAccountCount"), next);
-            if view
-                .update(Arc::new(STLedgerEntry::from_stobject(
-                    sponsor_obj,
-                    *sponsor.key(),
-                )))
-                .is_err()
-            {
-                return Ter::TEF_BAD_LEDGER;
-            }
-            obj.set_account_id(sf("sfSponsor"), *account);
+        match create_destination_account(view, account, dst_account_id, sttx) {
+            Ok(created) => created,
+            Err(ter) => return ter,
         }
-        let new_sle = Arc::new(STLedgerEntry::from_stobject(obj, dst_keylet.key));
-        if view.insert(new_sle.clone()).is_err() {
-            return Ter::TEF_BAD_LEDGER;
-        }
-        new_sle
     };
 
     // Source account checks

@@ -65,3 +65,4 @@ app = { path = ".", features = ["journal-capture"] }
 overlay = { path = "../overlay", features = ["charge-capture"] }
 sonic-rs = "0.3.17"
 tempfile = "3"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
