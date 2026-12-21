@@ -1438,7 +1438,13 @@ impl<'a> Cursor<'a> {
         if b1 <= 254 {
             let b2 = usize::from(self.read_u8()?);
             let b3 = usize::from(self.read_u8()?);
-            return Ok(12_481 + ((usize::from(b1) - 241) << 16) + (b2 << 8) + b3);
+            let length = 12_481 + ((usize::from(b1) - 241) << 16) + (b2 << 8) + b3;
+            // rippled 3.5.0 e20f448a71: refuse a 3-byte length the encoder
+            // cannot write.
+            if length > 918_744 {
+                return Err(LedgerEntryDecodeError::InvalidVariableLengthPrefix(b1));
+            }
+            return Ok(length);
         }
 
         Err(LedgerEntryDecodeError::InvalidVariableLengthPrefix(b1))
@@ -1460,6 +1466,24 @@ mod tests {
         encode_fee_settings_entry, make_constructor_fee_settings_entry,
     };
     use basics::base_uint::{Uint160, Uint256};
+
+    // rippled 3.5.0 e20f448a71 / ed272d32d3: a 3-byte length past the
+    // largest the encoder writes is refused.
+    #[test]
+    fn read_variable_length_refuses_lengths_the_encoder_cannot_write() {
+        assert_eq!(
+            super::Cursor::new(&[254, 212, 23]).read_variable_length(),
+            Ok(918_744)
+        );
+        for header in [[254, 212, 24], [254, 255, 255]] {
+            assert_eq!(
+                super::Cursor::new(&header).read_variable_length(),
+                Err(super::LedgerEntryDecodeError::InvalidVariableLengthPrefix(
+                    254
+                ))
+            );
+        }
+    }
 
     fn bytes_to_hex(bytes: &[u8]) -> String {
         bytes.iter().map(|byte| format!("{byte:02X}")).collect()
