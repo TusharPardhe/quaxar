@@ -285,6 +285,228 @@ mod tests {
         assert!(verify_digest(&public, digest, &signature, false));
     }
 
+    // rippled 8e03be8a4d replaced its custom DER parser and canonicality
+    // check with libsecp256k1's strict parser and `normalize`. The accepted
+    // set did not change; these cases pin it down for quaxar.
+    fn der_from_compact(compact: &[u8; 64]) -> Vec<u8> {
+        fn int(bytes: &[u8]) -> Vec<u8> {
+            let first = bytes
+                .iter()
+                .position(|b| *b != 0)
+                .unwrap_or(bytes.len() - 1);
+            let mut v = bytes[first..].to_vec();
+            if v[0] & 0x80 != 0 {
+                v.insert(0, 0);
+            }
+            let mut out = vec![0x02, v.len() as u8];
+            out.extend(v);
+            out
+        }
+        let mut body = int(&compact[..32]);
+        body.extend(int(&compact[32..]));
+        let mut der = vec![0x30, body.len() as u8];
+        der.extend(body);
+        der
+    }
+
+    fn secp256k1_fixture() -> (crate::PublicKey, Uint256, Vec<u8>) {
+        let secret = SecretKey::from_bytes([0x5Au8; 32]);
+        let public =
+            crate::derive_public_key(KeyType::Secp256k1, &secret).expect("valid secp256k1 key");
+        let digest =
+            Uint256::from_hex("0F1E2D3C4B5A69788796A5B4C3D2E1F00F1E2D3C4B5A69788796A5B4C3D2E1F0")
+                .expect("digest hex should parse");
+        let signature = sign_digest(&public, &secret, digest).expect("digest signature");
+        (public, digest, signature)
+    }
+
+    #[test]
+    fn verify_digest_rejects_non_strict_der_of_a_valid_signature() {
+        let (public, digest, good) = secp256k1_fixture();
+        assert!(verify_digest(&public, digest, &good, false));
+        assert!(verify_digest(&public, digest, &good, true));
+
+        // 30 <len> 02 <lenR> <R> 02 <lenS> <S>
+        const SEQ_LEN: usize = 1;
+        const R_LEN: usize = 3;
+        const R_OFF: usize = 4;
+        let s_len = R_OFF + good[R_LEN] as usize + 1;
+        let s_off = s_len + 1;
+
+        type Mutation = Box<dyn Fn(&mut Vec<u8>)>;
+        let cases: Vec<(&str, Mutation)> = vec![
+            (
+                "R has an extra leading zero",
+                Box::new(move |b| {
+                    b.insert(R_OFF, 0);
+                    b[R_LEN] += 1;
+                    b[SEQ_LEN] += 1;
+                }),
+            ),
+            (
+                "S has an extra leading zero",
+                Box::new(move |b| {
+                    b.insert(s_off, 0);
+                    b[s_len] += 1;
+                    b[SEQ_LEN] += 1;
+                }),
+            ),
+            ("trailing byte after the sequence", Box::new(|b| b.push(0))),
+            (
+                "trailing byte inside the sequence",
+                Box::new(|b| {
+                    b.push(0);
+                    b[SEQ_LEN] += 1;
+                }),
+            ),
+            (
+                "long-form sequence length",
+                Box::new(|b| b.insert(SEQ_LEN, 0x81)),
+            ),
+            (
+                "long-form R length",
+                Box::new(|b| {
+                    b.insert(R_LEN, 0x81);
+                    b[SEQ_LEN] += 1;
+                }),
+            ),
+            (
+                "long-form S length",
+                Box::new(move |b| {
+                    b.insert(s_len, 0x81);
+                    b[SEQ_LEN] += 1;
+                }),
+            ),
+            (
+                "indefinite sequence length",
+                Box::new(|b| {
+                    b[SEQ_LEN] = 0x80;
+                    b.extend([0, 0]);
+                }),
+            ),
+            (
+                "sequence length one too small",
+                Box::new(|b| b[SEQ_LEN] -= 1),
+            ),
+            (
+                "sequence length one too large",
+                Box::new(|b| b[SEQ_LEN] += 1),
+            ),
+        ];
+        for (name, mutate) in cases {
+            let mut bad = good.clone();
+            mutate(&mut bad);
+            assert!(!verify_digest(&public, digest, &bad, false), "{name}");
+            assert!(!verify_digest(&public, digest, &bad, true), "{name}");
+        }
+    }
+
+    #[test]
+    fn verify_digest_accepts_high_s_only_when_not_fully_canonical() {
+        let (public, digest, good) = secp256k1_fixture();
+        let parsed = secp256k1::ecdsa::Signature::from_der(&good).expect("valid DER");
+        let compact = parsed.serialize_compact();
+
+        // S' = n - S: the same signature with a high S.
+        const ORDER: [u8; 32] = [
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0xFF, 0xFE, 0xBA, 0xAE, 0xDC, 0xE6, 0xAF, 0x48, 0xA0, 0x3B, 0xBF, 0xD2, 0x5E, 0x8C,
+            0xD0, 0x36, 0x41, 0x41,
+        ];
+        let mut high = compact;
+        let mut borrow = 0i16;
+        for i in (0..32).rev() {
+            let diff = ORDER[i] as i16 - compact[32 + i] as i16 - borrow;
+            borrow = i16::from(diff < 0);
+            high[32 + i] = diff.rem_euclid(256) as u8;
+        }
+        let high_der = der_from_compact(&high);
+        assert_ne!(high_der, good);
+        assert!(!verify_digest(&public, digest, &high_der, true));
+        assert!(verify_digest(&public, digest, &high_der, false));
+    }
+
+    #[test]
+    fn verify_digest_rejects_malformed_der() {
+        let (public, digest, _) = secp256k1_fixture();
+        let r = "5990e0584b2b238e1dfaad8d6ed69ecc1a4a13ac85fc0b31d0df395eb1ba6105";
+        let s = "2d5876262c288beb511d061691bf26777344b702b00f8fe28621fe4e566695ed";
+        let order = "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141";
+        let cases = [
+            String::new(),
+            "30".into(),
+            "3000".into(),
+            "30050201FF0200".into(),
+            "3006020101020202".into(),
+            "3006020701020102".into(),
+            "3006020100020102".into(),
+            "3006020101020100".into(),
+            format!("30240200 0220{s}"),
+            format!("30240220{r}0200"),
+            format!("31440220{r}0220{s}"),
+            format!("30450220{r}0220{s}"),
+            format!("30430220{r}0220{s}"),
+            format!("30450220{r}0220{s}00"),
+            format!("30440220{r}0220{s}00"),
+            format!("30440120{r}0220{s}"),
+            format!("30440220{r}0120{s}"),
+            format!("3044022089{}0220{s}", &r[2..]),
+            format!("30440220{r}0220fd{}", &s[2..]),
+            format!("3045022100{r}0220{s}"),
+            format!("30450220{r}022100{s}"),
+            format!("3026022100{order}020101"),
+            format!("3026020101022100{order}"),
+            format!(
+                "304702230100000000000000000000000000000000000000000000000000000000000000000220{s}"
+            ),
+        ];
+        for hex in cases {
+            let sig = basics::string_utilities::str_unhex(&hex.replace(' ', ""))
+                .expect("case hex should decode");
+            assert!(!verify_digest(&public, digest, &sig, false), "{hex}");
+            assert!(!verify_digest(&public, digest, &sig, true), "{hex}");
+        }
+    }
+
+    #[test]
+    fn verify_rejects_ed25519_s_at_or_above_the_group_order() {
+        let secret = SecretKey::from_bytes([0x3Cu8; 32]);
+        let public =
+            crate::derive_public_key(KeyType::Ed25519, &secret).expect("valid ed25519 key");
+        let good = sign(&public, &secret, b"https://xrpl.org").expect("signature");
+        assert!(verify(&public, b"https://xrpl.org", &good));
+
+        // L in little-endian, the encoding of S.
+        let mut order = [0u8; 32];
+        let be = basics::string_utilities::str_unhex(
+            "1000000000000000000000000000000014DEF9DEA2F79CD65812631A5CF5D3ED",
+        )
+        .expect("order hex");
+        for (dst, src) in order.iter_mut().zip(be.iter().rev()) {
+            *dst = *src;
+        }
+
+        // S + L is congruent to S; RFC 8032 requires rejecting it.
+        let mut plus_l = good.clone();
+        let mut carry = 0u16;
+        for i in 0..32 {
+            let sum = plus_l[32 + i] as u16 + order[i] as u16 + carry;
+            plus_l[32 + i] = sum as u8;
+            carry = sum >> 8;
+        }
+        assert!(!verify(&public, b"https://xrpl.org", &plus_l));
+
+        let mut equal_l = good.clone();
+        equal_l[32..].copy_from_slice(&order);
+        assert!(!verify(&public, b"https://xrpl.org", &equal_l));
+
+        assert!(!verify(&public, b"https://xrpl.org", &good[..63]));
+        let mut longer = good.clone();
+        longer.push(0);
+        assert!(!verify(&public, b"https://xrpl.org", &longer));
+        assert!(!verify(&public, b"https://xrpl.org", &[]));
+    }
+
     #[test]
     fn sign_st_object_sets_signing_fields() {
         let mut object = STObject::new(get_field_by_symbol("sfTransaction"));
