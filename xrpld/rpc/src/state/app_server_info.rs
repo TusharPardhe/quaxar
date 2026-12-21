@@ -3281,18 +3281,16 @@ impl<V: AppServerInfoView> crate::state::tx_reduce_relay::TxReduceRelaySource
 impl<V: AppServerInfoView> crate::handlers::get_aggregate_price::AggregatePriceSource
     for ApplicationServerInfo<V>
 {
+    /// rippled `doGetAggregatePrice` reads the ledger the request selected
+    /// (current by default), not the validated ledger.
     fn read_oracle(
         &self,
-        account: &str,
+        ledger: &LedgerLookupLedger,
+        account_id: AccountID,
         document_id: u32,
     ) -> Option<crate::handlers::get_aggregate_price::OracleData> {
-        let ledger = self
-            .view
-            .validated_ledger()
-            .or_else(|| self.view.closed_ledger())?;
-        let account_id = protocol::parse_base58_account_id(account)?;
         let keylet = protocol::oracle_keylet(Uint160::from_void(account_id.data()), document_id);
-        let sle = ledger.read(keylet).ok().flatten()?;
+        let sle = read_lookup_ledger_entry(&self.view, ledger, keylet)?;
         let last_update_time = sle.get_field_u32(protocol::get_field_by_symbol("sfLastUpdateTime"));
         let price_data_series_arr =
             sle.get_field_array(protocol::get_field_by_symbol("sfPriceDataSeries"));
