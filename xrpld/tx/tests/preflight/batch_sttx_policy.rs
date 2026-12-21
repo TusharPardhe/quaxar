@@ -350,3 +350,24 @@ fn tx_sttx_batch_preflight_requires_raw_transaction_wrapper_under_fix_batch_v1_2
         "the wrapper is not checked before fixBatchV1_2"
     );
 }
+
+/// rippled d91e7475bc (#8743) Batch_test: an inner with a zero Delegate makes
+/// zero a required signer, but a matching zero BatchSigner must still be
+/// rejected in preflight.
+#[test]
+fn tx_sttx_batch_preflight_rejects_zero_batch_signer_matching_zero_delegate() {
+    let outer = account(0x10);
+    let bob = account(0x20);
+    let zero = AccountID::default();
+    let mut delegated = inner_payment(bob, 1);
+    delegated.set_account_id(get_field_by_symbol("sfDelegate"), zero);
+    let outer_inner = inner_payment(outer, 2);
+
+    let mut batch = batch(outer, &[delegated, outer_inner]);
+    set_batch_signers(&mut batch, &[zero]);
+    assert_eq!(validate_sttx_batch_preflight(&batch), Ter::TEM_BAD_SIGNER);
+    assert_eq!(
+        tx::validate_sttx_batch_preflight_sig_validated(&batch, &Rules::default()),
+        Ter::TEM_BAD_SIGNER
+    );
+}
