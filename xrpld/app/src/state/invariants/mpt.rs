@@ -201,6 +201,7 @@ pub(super) fn validates_confidential_mpt<V: ApplyView + ?Sized>(
     let fix_cleanup_3_5_0 = view
         .rules()
         .enabled(&protocol::feature_id("fixCleanup3_5_0"));
+    let fix_cleanup_3_6_0 = view.rules().enabled(&protocol::fix_cleanup_3_6_0());
     changes.iter().all(|(id, change)| {
         let issuance = if let Some(issuance) = change.issuance.clone() {
             Some(issuance)
@@ -234,7 +235,16 @@ pub(super) fn validates_confidential_mpt<V: ApplyView + ?Sized>(
         {
             return false;
         }
+        // These checks only apply to transactions that change COA
+        // (ConfidentialMPTConvert, ConvertBack, Clawback).
         if change.coa_delta != 0 {
+            // rippled #8953: no transaction that changes COA mints tokens, so
+            // under fixCleanup3_6_0 OutstandingAmount must not increase.
+            if fix_cleanup_3_6_0 && change.outstanding_delta > 0 {
+                return false;
+            }
+            // The change in MPTAmount plus the change in COA must equal the
+            // change in OutstandingAmount.
             change.mpt_amount_delta + change.coa_delta == change.outstanding_delta
         } else if confidential_tx {
             change.mpt_amount_delta == 0 && change.outstanding_delta == 0
