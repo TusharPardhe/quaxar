@@ -17974,6 +17974,115 @@ fn loan_pay_base_fee_uses_loan_scale_and_upward_periodic_rounding() {
     assert_eq!(calculate_loan_pay_base_fee(&ledger, &tx, 10), Ok(10));
 }
 
+/// rippled CalculateBaseFeeCrash_test (rippled 2bee58d24e): a LoanPay with a
+/// huge negative Amount against a loan with more than
+/// `LOAN_PAYMENTS_PER_FEE_INCREMENT` payments left must cost one base fee,
+/// without overflowing, so that preflight can reject it with temBAD_AMOUNT.
+/// rippled guards this under fixCleanup3_4_0; quaxar's floor/ceil helpers
+/// turn the negative estimate into one fee increment under any rules.
+#[test]
+fn loan_pay_base_fee_of_huge_negative_amount_is_one_base_fee() {
+    let borrower = sample_account(0xC1);
+    let broker_owner = sample_account(0xC2);
+    let broker_pseudo = sample_account(0xC3);
+    let vault_pseudo = sample_account(0xC4);
+    let issuer = sample_account(0xC5);
+    let loan_id = sample_uint256(0xC6);
+    let broker_id = sample_uint256(0xC7);
+    let vault_id = protocol::vault_keylet(raw_account_id(broker_owner), 1).key;
+    let issue = Issue {
+        currency: currency_from_string("USD"),
+        account: issuer,
+    };
+    let asset = Asset::Issue(issue);
+
+    let pay = |mantissa: i64, exponent: i32| {
+        STTx::new(TxType::LOAN_PAY, |tx| {
+            tx.set_account_id(get_field_by_symbol("sfAccount"), borrower);
+            tx.set_field_h256(get_field_by_symbol("sfLoanID"), loan_id);
+            tx.set_field_amount(
+                get_field_by_symbol("sfAmount"),
+                STAmount::from_iou_amount(
+                    get_field_by_symbol("sfAmount"),
+                    IOUAmount::from_parts(mantissa, exponent).expect("iou amount"),
+                    issue,
+                ),
+            );
+            tx.set_field_amount(
+                get_field_by_symbol("sfFee"),
+                STAmount::from_xrp_amount(XRPAmount::from_drops(10)),
+            );
+            tx.set_field_u32(get_field_by_symbol("sfSequence"), 1);
+        })
+    };
+    let huge_negative = pay(-1, 70);
+    // Ten periodic payments of 20: two fee increments. This shows the loan
+    // is set up so that the fee calculation reaches the estimate.
+    let ten_payments = pay(200, 0);
+
+    let lending = protocol::feature_id("LendingProtocol");
+    for features in [
+        vec![lending],
+        vec![
+            lending,
+            protocol::fix_cleanup_3_1_3(),
+            protocol::fix_cleanup_3_4_0(),
+        ],
+    ] {
+        let mut loan = loan_entry(loan_id, borrower, broker_id, 0, 0);
+        loan.set_field_i32(get_field_by_symbol("sfLoanScale"), -2);
+        loan.set_field_number(
+            get_field_by_symbol("sfTotalValueOutstanding"),
+            asset_number(asset, 1_000),
+        );
+        loan.set_field_number(
+            get_field_by_symbol("sfPrincipalOutstanding"),
+            asset_number(asset, 1_000),
+        );
+        loan.set_field_number(
+            get_field_by_symbol("sfManagementFeeOutstanding"),
+            asset_number(asset, 0),
+        );
+        loan.set_field_number(
+            get_field_by_symbol("sfPeriodicPayment"),
+            asset_number(asset, 20),
+        );
+        loan.set_field_u32(get_field_by_symbol("sfPaymentRemaining"), 50);
+        loan.set_field_u32(get_field_by_symbol("sfNextPaymentDueDate"), 120);
+
+        let broker = loan_broker_entry(
+            broker_id,
+            broker_owner,
+            broker_pseudo,
+            vault_id,
+            asset,
+            1_000,
+            0,
+            0,
+            0,
+        );
+        let mut vault = vault_entry(broker_owner, vault_pseudo, 1, asset);
+        vault.set_field_number(
+            get_field_by_symbol("sfAssetsTotal"),
+            asset_number(asset, 1_000),
+        );
+
+        let mut ledger = empty_ledger(vec![loan, broker, vault]);
+        ledger.set_rules(protocol::Rules::new(features.clone()));
+
+        assert_eq!(
+            calculate_loan_pay_base_fee(&ledger, &huge_negative, 10),
+            Ok(10),
+            "features {features:?}"
+        );
+        assert_eq!(
+            calculate_loan_pay_base_fee(&ledger, &ten_payments, 10),
+            Ok(20),
+            "features {features:?}"
+        );
+    }
+}
+
 #[test]
 fn loan_pay_regular_mode_processes_multiple_scheduled_periods() {
     let borrower = sample_account(0xB8);
