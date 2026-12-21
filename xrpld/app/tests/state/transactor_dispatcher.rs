@@ -4860,6 +4860,94 @@ fn check_cash_enforces_new_holding_reserve_and_accepts_reserve_sponsor() {
     );
 }
 
+/// rippled Check_test testCashToIssuerDeliverMin (rippled 378444939c): the
+/// issuer cashes a holder's IOU check with DeliverMin. With fixCleanup3_4_0
+/// the issuer gets no limit waiver, so flow can only redeem the holder's 1
+/// USD. Before the fix the waiver lifts the high side of the trust line;
+/// with the issuer as the high account that is the issuer's own limit, and
+/// the payment overdraws the holder to -999.
+#[test]
+fn check_cash_to_issuer_with_deliver_min_waives_no_limit_after_fix_cleanup_3_4_0() {
+    let alice = sample_account(0x10);
+    let gw = sample_account(0x20);
+    assert!(gw > alice, "the issuer must be the high account");
+    let usd = Issue::new(currency_from_string("USD"), gw);
+    let usd_amount = |field: &str, mantissa: i64, exponent: i32| {
+        STAmount::from_iou_amount(
+            sf(field),
+            IOUAmount::from_parts(mantissa, exponent).expect("IOU amount"),
+            usd,
+        )
+    };
+    let check = protocol::check_keylet(raw_account_id(alice), 3);
+    let trust_line = line(alice, gw, usd.currency);
+
+    for fix in [false, true] {
+        // alice (low) trusts gw for 1000 USD and holds 1; gw's own limit is 0.
+        let mut line_entry = trust_line_entry(alice, gw, usd.currency, 1);
+        line_entry.set_field_amount(
+            sf("sfLowLimit"),
+            STAmount::from_iou_amount(
+                sf_generic(),
+                IOUAmount::from_parts(1_000, 0).expect("low limit"),
+                Issue::new(usd.currency, alice),
+            ),
+        );
+        line_entry.set_field_amount(
+            sf("sfHighLimit"),
+            STAmount::from_iou_amount(
+                sf_generic(),
+                IOUAmount::from_parts(0, 0).expect("high limit"),
+                Issue::new(usd.currency, gw),
+            ),
+        );
+        line_entry.set_field_u32(sf("sfFlags"), protocol::lsfLowReserve);
+        line_entry.set_field_u64(sf("sfLowNode"), 0);
+        line_entry.set_field_u64(sf("sfHighNode"), 0);
+
+        let mut ledger = empty_ledger(vec![
+            account_root_with_balance(alice, 2, 0, 1_000_000_000),
+            account_root_with_balance(gw, 0, 0, 1_000_000_000),
+            owner_dir_root_with_children(alice, vec![check.key, trust_line.key]),
+            owner_dir_root_with_children(gw, vec![check.key, trust_line.key]),
+            check_entry(alice, gw, 3, usd_amount("sfSendMax", 1_000, 0)),
+            line_entry,
+        ]);
+        ledger.set_rules(protocol::Rules::new(if fix {
+            vec![protocol::fix_cleanup_3_4_0()]
+        } else {
+            vec![]
+        }));
+        let mut view = ApplyViewImpl::new(Arc::new(ledger), ApplyFlags::NONE);
+        let tx = STTx::new(TxType::CHECK_CASH, |object| {
+            object.set_account_id(sf("sfAccount"), gw);
+            object.set_field_h256(sf("sfCheckID"), check.key);
+            object.set_field_amount(sf("sfDeliverMin"), usd_amount("sfDeliverMin", 5, -1));
+            object.set_field_amount(sf("sfFee"), test_xrp(10));
+            object.set_field_u32(sf("sfSequence"), 1);
+        });
+        assert_eq!(
+            handle_real_dispatch(&mut view, &tx, TxType::CHECK_CASH, None),
+            Ter::TES_SUCCESS,
+            "fixCleanup3_4_0 {fix}"
+        );
+
+        let balance = view
+            .read(trust_line)
+            .expect("line read")
+            .expect("line")
+            .get_field_amount(sf("sfBalance"));
+        // sfBalance is held from the low account's (alice's) side.
+        let expected = if fix {
+            IOUAmount::from_parts(0, 0)
+        } else {
+            IOUAmount::from_parts(-999, 0)
+        }
+        .expect("IOU amount");
+        assert_eq!(balance.iou(), expected, "fixCleanup3_4_0 {fix}");
+    }
+}
+
 #[test]
 fn check_cash_delivered_amount_matches_xrp_amount_and_deliver_min_rules() {
     let source = sample_account(0xD7);
@@ -17972,6 +18060,115 @@ fn loan_pay_base_fee_uses_loan_scale_and_upward_periodic_rounding() {
     });
 
     assert_eq!(calculate_loan_pay_base_fee(&ledger, &tx, 10), Ok(10));
+}
+
+/// rippled CalculateBaseFeeCrash_test (rippled 2bee58d24e): a LoanPay with a
+/// huge negative Amount against a loan with more than
+/// `LOAN_PAYMENTS_PER_FEE_INCREMENT` payments left must cost one base fee,
+/// without overflowing, so that preflight can reject it with temBAD_AMOUNT.
+/// rippled guards this under fixCleanup3_4_0; quaxar's floor/ceil helpers
+/// turn the negative estimate into one fee increment under any rules.
+#[test]
+fn loan_pay_base_fee_of_huge_negative_amount_is_one_base_fee() {
+    let borrower = sample_account(0xC1);
+    let broker_owner = sample_account(0xC2);
+    let broker_pseudo = sample_account(0xC3);
+    let vault_pseudo = sample_account(0xC4);
+    let issuer = sample_account(0xC5);
+    let loan_id = sample_uint256(0xC6);
+    let broker_id = sample_uint256(0xC7);
+    let vault_id = protocol::vault_keylet(raw_account_id(broker_owner), 1).key;
+    let issue = Issue {
+        currency: currency_from_string("USD"),
+        account: issuer,
+    };
+    let asset = Asset::Issue(issue);
+
+    let pay = |mantissa: i64, exponent: i32| {
+        STTx::new(TxType::LOAN_PAY, |tx| {
+            tx.set_account_id(get_field_by_symbol("sfAccount"), borrower);
+            tx.set_field_h256(get_field_by_symbol("sfLoanID"), loan_id);
+            tx.set_field_amount(
+                get_field_by_symbol("sfAmount"),
+                STAmount::from_iou_amount(
+                    get_field_by_symbol("sfAmount"),
+                    IOUAmount::from_parts(mantissa, exponent).expect("iou amount"),
+                    issue,
+                ),
+            );
+            tx.set_field_amount(
+                get_field_by_symbol("sfFee"),
+                STAmount::from_xrp_amount(XRPAmount::from_drops(10)),
+            );
+            tx.set_field_u32(get_field_by_symbol("sfSequence"), 1);
+        })
+    };
+    let huge_negative = pay(-1, 70);
+    // Ten periodic payments of 20: two fee increments. This shows the loan
+    // is set up so that the fee calculation reaches the estimate.
+    let ten_payments = pay(200, 0);
+
+    let lending = protocol::feature_id("LendingProtocol");
+    for features in [
+        vec![lending],
+        vec![
+            lending,
+            protocol::fix_cleanup_3_1_3(),
+            protocol::fix_cleanup_3_4_0(),
+        ],
+    ] {
+        let mut loan = loan_entry(loan_id, borrower, broker_id, 0, 0);
+        loan.set_field_i32(get_field_by_symbol("sfLoanScale"), -2);
+        loan.set_field_number(
+            get_field_by_symbol("sfTotalValueOutstanding"),
+            asset_number(asset, 1_000),
+        );
+        loan.set_field_number(
+            get_field_by_symbol("sfPrincipalOutstanding"),
+            asset_number(asset, 1_000),
+        );
+        loan.set_field_number(
+            get_field_by_symbol("sfManagementFeeOutstanding"),
+            asset_number(asset, 0),
+        );
+        loan.set_field_number(
+            get_field_by_symbol("sfPeriodicPayment"),
+            asset_number(asset, 20),
+        );
+        loan.set_field_u32(get_field_by_symbol("sfPaymentRemaining"), 50);
+        loan.set_field_u32(get_field_by_symbol("sfNextPaymentDueDate"), 120);
+
+        let broker = loan_broker_entry(
+            broker_id,
+            broker_owner,
+            broker_pseudo,
+            vault_id,
+            asset,
+            1_000,
+            0,
+            0,
+            0,
+        );
+        let mut vault = vault_entry(broker_owner, vault_pseudo, 1, asset);
+        vault.set_field_number(
+            get_field_by_symbol("sfAssetsTotal"),
+            asset_number(asset, 1_000),
+        );
+
+        let mut ledger = empty_ledger(vec![loan, broker, vault]);
+        ledger.set_rules(protocol::Rules::new(features.clone()));
+
+        assert_eq!(
+            calculate_loan_pay_base_fee(&ledger, &huge_negative, 10),
+            Ok(10),
+            "features {features:?}"
+        );
+        assert_eq!(
+            calculate_loan_pay_base_fee(&ledger, &ten_payments, 10),
+            Ok(20),
+            "features {features:?}"
+        );
+    }
 }
 
 #[test]

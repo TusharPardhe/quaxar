@@ -1762,6 +1762,93 @@ fn local_replay_txq_persists_sequence_chain_and_later_drains() {
     );
 }
 
+/// rippled Simulate_test testDryRunQueuing (rippled 5c8dbaba37): while fee
+/// escalation is active, simulating a transaction whose fee is above the base
+/// fee but below the escalated fee reports telCAN_NOT_QUEUE (a dry run cannot
+/// be queued) and leaves the TxQ unchanged. The same transaction submitted
+/// for real is queued.
+#[test]
+fn simulate_under_fee_escalation_reports_tel_can_not_queue_and_does_not_queue() {
+    let destination = AccountID::from_array([0xE2; 20]);
+    let (source, tx) = signed_payment_tx(0xE1, destination, 1, 20);
+
+    let root = ApplicationRoot::new(0).expect("root should build");
+    let parent = Arc::new(ledger_view(10, source, 1, &[]));
+    root.process_closed_ledger_txq(parent.as_ref(), false);
+    let metrics = root.registry.tx_q.metrics_snapshot();
+
+    // Count-only saturation of the open ledger, as in
+    // local_replay_txq_persists_sequence_chain_and_later_drains.
+    let mut open_ledger = AppOpenLedgerView::with_parent_hash(
+        11,
+        parent.fees().base,
+        *parent.header().hash.as_uint256(),
+    );
+    let saturation_count = u32::try_from(metrics.txns_expected.saturating_mul(2).max(2))
+        .expect("test TxQ saturation count must fit in a transaction sequence");
+    for sequence in 1..=saturation_count {
+        open_ledger.push_transaction(Arc::new(STTx::new(TxType::PAYMENT, |filler| {
+            filler.set_account_id(
+                get_field_by_symbol("sfAccount"),
+                AccountID::from_array([0xD1; 20]),
+            );
+            filler.set_account_id(
+                get_field_by_symbol("sfDestination"),
+                AccountID::from_array([0xD2; 20]),
+            );
+            filler.set_field_amount(
+                get_field_by_symbol("sfAmount"),
+                STAmount::new_native(1_000_000, false),
+            );
+            filler.set_field_amount(
+                get_field_by_symbol("sfFee"),
+                STAmount::new_native(10, false),
+            );
+            filler.set_field_u32(get_field_by_symbol("sfSequence"), sequence);
+        })));
+    }
+    let saturated = open_ledger.clone();
+    root.open_ledger().modify(|current| {
+        *current = saturated;
+        true
+    });
+    *root.open_ledger_sandbox.lock().expect("sandbox mutex") = Some(Sandbox::new(
+        Arc::new(OpenView::new_open(
+            cached_open_base(&parent),
+            parent.rules().clone(),
+        )),
+        ApplyFlags::NONE,
+    ));
+
+    let outcome = root.simulate_transaction(Arc::clone(&parent), Arc::clone(&tx));
+    assert_eq!(outcome.result.ter, Ter::TEL_CAN_NOT_QUEUE);
+    assert!(!outcome.result.applied);
+    assert!(
+        root.registry.tx_q.current_account_txs(source).is_empty(),
+        "a simulated transaction must not be queued"
+    );
+
+    // The same transaction submitted for real is queued, so escalation was
+    // active for the simulation.
+    let mut rebase_view = Sandbox::new(
+        Arc::new(OpenView::new_open(
+            Arc::clone(&parent),
+            parent.rules().clone(),
+        )),
+        ApplyFlags::NONE,
+    );
+    let mut applied_ids = std::collections::HashSet::new();
+    let real = root.apply_local_open_ledger_record_with_txq(
+        &mut open_ledger,
+        &mut rebase_view,
+        &mut applied_ids,
+        &super::AppOpenLedgerTxRecord::new(Arc::clone(&tx)),
+        ApplyFlags::NONE,
+    );
+    assert_eq!(real.ter, Ter::TER_QUEUED);
+    assert_eq!(root.registry.tx_q.current_account_txs(source).len(), 1);
+}
+
 #[test]
 fn submit_direct_apply_ticket_create_updates_ticket_tracking() {
     let (source, ticket_create) = signed_ticket_create_tx(0x51, 1, 2, 10);

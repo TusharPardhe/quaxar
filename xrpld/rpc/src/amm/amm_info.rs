@@ -535,4 +535,190 @@ mod tests {
         assert_eq!(expiration_to_iso8601(0), "2000-01-01T00:00:00+0000");
         assert_eq!(expiration_to_iso8601(123_456), "2000-01-02T10:17:36+0000");
     }
+    mod errors_carry_ledger_fields {
+        use super::super::{AmmInfoRequest, AmmInfoSource, do_amm_info};
+        use crate::ledger_lookup::{LedgerLookupLedger, LedgerLookupSource, RpcRole};
+        use basics::base_uint::Uint256;
+        use protocol::{AccountID, JsonValue, STLedgerEntry};
+        use std::collections::BTreeMap;
+        use std::time::Duration;
+
+        /// An open ledger (seq 10) with no account roots and no AMMs.
+        struct Empty;
+
+        impl LedgerLookupSource for Empty {
+            fn get_ledger_by_hash(&self, _hash: Uint256) -> Option<LedgerLookupLedger> {
+                None
+            }
+            fn get_ledger_by_seq(&self, _seq: u32) -> Option<LedgerLookupLedger> {
+                None
+            }
+            fn get_current_ledger(&self) -> Option<LedgerLookupLedger> {
+                Some(LedgerLookupLedger {
+                    hash: Uint256::zero(),
+                    seq: 10,
+                    open: true,
+                })
+            }
+            fn get_closed_ledger(&self) -> Option<LedgerLookupLedger> {
+                None
+            }
+            fn get_validated_ledger(&self) -> Option<LedgerLookupLedger> {
+                None
+            }
+            fn get_valid_ledger_index(&self) -> u32 {
+                0
+            }
+            fn get_validated_ledger_age(&self) -> Duration {
+                Duration::ZERO
+            }
+            fn is_validated(&self, _ledger: &LedgerLookupLedger) -> bool {
+                false
+            }
+            fn standalone(&self) -> bool {
+                true
+            }
+        }
+
+        impl AmmInfoSource for Empty {
+            fn read_account_root(
+                &self,
+                _ledger: &LedgerLookupLedger,
+                _account_id: AccountID,
+            ) -> Option<STLedgerEntry> {
+                None
+            }
+            fn read_ledger_entry(
+                &self,
+                _ledger: &LedgerLookupLedger,
+                _entry_index: Uint256,
+            ) -> Option<STLedgerEntry> {
+                None
+            }
+            fn parent_close_time(&self, _ledger: &LedgerLookupLedger) -> u32 {
+                0
+            }
+        }
+
+        fn obj(fields: Vec<(&str, JsonValue)>) -> JsonValue {
+            JsonValue::Object(
+                fields
+                    .into_iter()
+                    .map(|(key, value)| (key.to_owned(), value))
+                    .collect(),
+            )
+        }
+
+        fn s(text: &str) -> JsonValue {
+            JsonValue::String(text.to_owned())
+        }
+
+        const GW: &str = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+        const BOGIE: &str = "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe";
+
+        fn xrp() -> JsonValue {
+            obj(vec![("currency", s("XRP"))])
+        }
+
+        fn usd() -> JsonValue {
+            obj(vec![("currency", s("USD")), ("issuer", s(GW))])
+        }
+
+        fn with_assets(asset: JsonValue, asset2: JsonValue) -> Vec<(&'static str, JsonValue)> {
+            vec![("asset", asset), ("asset2", asset2)]
+        }
+
+        fn call(params: Vec<(&str, JsonValue)>, api_version: u32) -> BTreeMap<String, JsonValue> {
+            let params = obj(params);
+            let JsonValue::Object(result) = do_amm_info(
+                &AmmInfoRequest {
+                    params: &params,
+                    api_version,
+                    role: RpcRole::User,
+                },
+                &Empty,
+            ) else {
+                panic!("object");
+            };
+            result
+        }
+
+        fn expect_error(
+            params: Vec<(&str, JsonValue)>,
+            error: &str,
+            message: &str,
+            api_version: u32,
+        ) {
+            let result = call(params, api_version);
+            assert_eq!(result.get("error"), Some(&s(error)), "{result:?}");
+            assert_eq!(result.get("error_message"), Some(&s(message)), "{result:?}");
+            assert!(result.contains_key("ledger_current_index"), "{result:?}");
+            assert!(result.contains_key("validated"), "{result:?}");
+        }
+
+        /// rippled AMMInfo_test testErrorsCarryLedgerFields (rippled #8626).
+        #[test]
+        fn amm_info_errors_carry_the_ledger_fields() {
+            let issue = "Issue is malformed.";
+            expect_error(with_assets(s("XRP"), usd()), "issueMalformed", issue, 1);
+            expect_error(
+                with_assets(xrp(), obj(vec![("currency", s("USD"))])),
+                "issueMalformed",
+                issue,
+                1,
+            );
+            expect_error(
+                with_assets(xrp(), obj(vec![("mpt_issuance_id", s("NOTHEX"))])),
+                "issueMalformed",
+                issue,
+                1,
+            );
+            expect_error(
+                with_assets(JsonValue::Null, usd()),
+                "issueMalformed",
+                issue,
+                1,
+            );
+
+            for account in [JsonValue::Unsigned(42), JsonValue::Null, s(BOGIE)] {
+                let mut params = with_assets(xrp(), usd());
+                params.push(("account", account));
+                expect_error(params, "actMalformed", "Account malformed.", 1);
+            }
+
+            expect_error(
+                vec![("amm_account", s(BOGIE))],
+                "actMalformed",
+                "Account malformed.",
+                1,
+            );
+            expect_error(
+                vec![("asset", xrp())],
+                "invalidParams",
+                "Invalid parameters.",
+                1,
+            );
+            let asset_and_account = || vec![("asset", xrp()), ("account", s(BOGIE))];
+            expect_error(
+                asset_and_account(),
+                "invalidParams",
+                "Invalid parameters.",
+                1,
+            );
+            expect_error(asset_and_account(), "actMalformed", "Account malformed.", 3);
+            expect_error(
+                with_assets(usd(), usd()),
+                "actNotFound",
+                "Account not found.",
+                1,
+            );
+
+            let mut params = with_assets(xrp(), usd());
+            params.push(("ledger_index", JsonValue::Unsigned(1000)));
+            let result = call(params, 1);
+            assert_eq!(result.get("error"), Some(&s("lgrNotFound")));
+            assert!(!result.contains_key("ledger_current_index"));
+            assert!(!result.contains_key("validated"));
+        }
+    }
 }

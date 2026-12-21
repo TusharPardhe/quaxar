@@ -3,12 +3,25 @@
 //! Aggregates oracle price data across multiple oracle objects for a given
 //! base/quote asset pair. Computes mean, median, standard deviation, and
 //! optionally trims outliers.
+//!
+//! Error order follows rippled `GetAggregatePriceHandler` (rippled #8626):
+//! the ledger selector, the `oracles` array shape, `base_asset`,
+//! `quote_asset`, `trim` and `time_threshold` are checked before the ledger
+//! is resolved. The errors of a bad `oracles` element are reported after the
+//! ledger is resolved, so they carry the ledger fields, as do
+//! `objectNotFound` and the success response.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use protocol::{JsonValue, STAmount, STObject, get_field_by_symbol};
+use protocol::{
+    AccountID, JsonValue, bad_currency, currency_from_string, no_currency, parse_base58_account_id,
+};
 
 use crate::commands::rpc_helpers::rpc_error;
+use crate::handlers::ledger_lookup::{
+    LedgerLookupContext, LedgerLookupLedger, LedgerLookupSource, RpcRole,
+    lookup_ledger_with_result, validate_ledger_selector,
+};
 use crate::status::RpcErrorCode;
 
 /// Constants matching reference the reference source
@@ -23,11 +36,23 @@ struct PriceEntry {
     price: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GetAggregatePriceRequest<'a> {
+    pub params: &'a JsonValue,
+    pub api_version: u32,
+    pub role: RpcRole,
+}
+
 /// Trait for ledger access — allows testing without a real ledger.
-pub trait AggregatePriceSource {
-    /// Read an Oracle SLE by account + document_id.
+pub trait AggregatePriceSource: LedgerLookupSource {
+    /// Read an Oracle SLE by account + document_id in the selected ledger.
     /// Returns the PriceDataSeries array and LastUpdateTime if found.
-    fn read_oracle(&self, account: &str, document_id: u32) -> Option<OracleData>;
+    fn read_oracle(
+        &self,
+        ledger: &LedgerLookupLedger,
+        account: AccountID,
+        document_id: u32,
+    ) -> Option<OracleData>;
 
     /// Read historical oracle prices by walking the transaction chain.
     /// Returns a vector of (last_update_time, price_data_series) for each
@@ -36,12 +61,13 @@ pub trait AggregatePriceSource {
     /// `AffectedNodes` → finds Oracle `FinalFields`/`NewFields`.
     fn read_oracle_history(
         &self,
-        account: &str,
+        ledger: &LedgerLookupLedger,
+        account: AccountID,
         document_id: u32,
         max_history: usize,
     ) -> Vec<OracleData> {
         // Default: no history available (single-ledger source)
-        let _ = (account, document_id, max_history);
+        let _ = (ledger, account, document_id, max_history);
         Vec::new()
     }
 }
@@ -109,6 +135,102 @@ fn format_price(price: f64) -> String {
     }
 }
 
+/// rippled `validUInt`: an unsigned or non-negative integer, or a string
+/// holding an unsigned 32-bit integer (a leading `+` is accepted, `-0` is
+/// not). Values that do not fit in 32 bits are rejected rather than
+/// truncated.
+fn parse_uint(value: &JsonValue) -> Option<u32> {
+    match value {
+        JsonValue::Unsigned(v) => u32::try_from(*v).ok(),
+        JsonValue::Signed(v) => u32::try_from(*v).ok(),
+        JsonValue::String(s) => s.parse::<u32>().ok(),
+        _ => None,
+    }
+}
+
+/// rippled `currencyFromJson`: the asset must be a non-empty string that
+/// parses as a currency other than `noCurrency` or `badCurrency`.
+fn valid_currency(value: &JsonValue) -> Option<&str> {
+    let JsonValue::String(text) = value else {
+        return None;
+    };
+    if text.is_empty() {
+        return None;
+    }
+    let currency = currency_from_string(text);
+    if currency == no_currency() || currency == bad_currency() {
+        return None;
+    }
+    Some(text)
+}
+
+/// Parse one `oracles` element. A non-object element or one without both
+/// fields is `oracleMalformed`; a bad `oracle_document_id`, or an `account`
+/// that is not a string, not a valid address or the zero account, is
+/// `invalidParams`.
+fn parse_oracle_element(value: &JsonValue) -> Result<(AccountID, u32), JsonValue> {
+    let JsonValue::Object(oracle) = value else {
+        return Err(oracle_malformed_error());
+    };
+    let (Some(document_id), Some(account)) =
+        (oracle.get("oracle_document_id"), oracle.get("account"))
+    else {
+        return Err(oracle_malformed_error());
+    };
+    let document_id = parse_uint(document_id);
+    let account = match account {
+        JsonValue::String(text) => {
+            parse_base58_account_id(text).filter(|id| *id != protocol::xrp_account())
+        }
+        _ => None,
+    };
+    match (account, document_id) {
+        (Some(account), Some(document_id)) => Ok((account, document_id)),
+        _ => Err(rpc_error(RpcErrorCode::InvalidParams)),
+    }
+}
+
+/// Merge an error into the ledger lookup result, as rippled writes the
+/// ledger fields before the error.
+fn with_ledger_fields(mut result: JsonValue, error: JsonValue) -> JsonValue {
+    match (&mut result, error) {
+        (JsonValue::Object(fields), JsonValue::Object(error)) => {
+            fields.extend(error);
+            result
+        }
+        (_, error) => error,
+    }
+}
+
+fn status_error(status: crate::status::RpcStatus) -> JsonValue {
+    let mut error = JsonValue::Object(BTreeMap::new());
+    status.inject(&mut error);
+    error
+}
+
+fn collect_prices(
+    series: &[PriceDataEntry],
+    last_update_time: u32,
+    base_asset: &str,
+    quote_asset: &str,
+    entries: &mut Vec<PriceEntry>,
+) {
+    // Only take the first matching pair per oracle object.
+    if let Some(entry) = series.iter().find(|entry| {
+        entry.base_asset == base_asset
+            && entry.quote_asset == quote_asset
+            && entry.asset_price.is_some()
+    }) {
+        let price = entry.asset_price.unwrap_or_default();
+        // Convert to f64: price * 10^(-scale)
+        let price_f64 = price as f64 * 10f64.powi(-i32::from(entry.scale));
+        entries.push(PriceEntry {
+            last_update_time,
+            price: price_f64,
+        });
+    }
+}
+
 /// Execute the get_aggregate_price RPC command.
 ///
 /// Parameters:
@@ -117,16 +239,22 @@ fn format_price(price: f64) -> String {
 /// - `quote_asset`: denomination currency
 /// - `trim`: optional percentage of outliers to trim (1-25)
 /// - `time_threshold`: optional max age in seconds
+/// - `ledger_hash` / `ledger_index`: the ledger to read (default current)
 pub fn do_get_aggregate_price<S: AggregatePriceSource>(
-    params: &JsonValue,
+    request: &GetAggregatePriceRequest<'_>,
     source: &S,
 ) -> JsonValue {
     tracing::trace!(target: "rpc", method = "get_aggregate_price", "get_aggregate_price query");
+    let params = request.params;
     let JsonValue::Object(obj) = params else {
         return rpc_error(RpcErrorCode::InvalidParams);
     };
 
-    // Validate required fields
+    // An invalid ledger selector is reported before any other parameter.
+    if let Err(status) = validate_ledger_selector(params) {
+        return status_error(status);
+    }
+
     let Some(oracles_value) = obj.get("oracles") else {
         return missing_field_error("oracles");
     };
@@ -137,122 +265,93 @@ pub fn do_get_aggregate_price<S: AggregatePriceSource>(
         return oracle_malformed_error();
     }
 
+    // base_asset is checked in full before quote_asset (rippled #8626).
     let Some(base_asset_value) = obj.get("base_asset") else {
         return missing_field_error("base_asset");
     };
-    let JsonValue::String(base_asset) = base_asset_value else {
+    let Some(base_asset) = valid_currency(base_asset_value) else {
         return rpc_error(RpcErrorCode::InvalidParams);
     };
-    if base_asset.is_empty() {
-        return rpc_error(RpcErrorCode::InvalidParams);
-    }
 
     let Some(quote_asset_value) = obj.get("quote_asset") else {
         return missing_field_error("quote_asset");
     };
-    let JsonValue::String(quote_asset) = quote_asset_value else {
+    let Some(quote_asset) = valid_currency(quote_asset_value) else {
         return rpc_error(RpcErrorCode::InvalidParams);
     };
-    if quote_asset.is_empty() {
-        return rpc_error(RpcErrorCode::InvalidParams);
-    }
 
-    // Parse optional trim
-    let trim: u32 = if let Some(trim_val) = obj.get("trim") {
-        match trim_val {
-            JsonValue::Unsigned(v) => *v as u32,
-            JsonValue::String(s) => s.parse::<u32>().unwrap_or(0),
+    let trim = match obj.get("trim") {
+        None => None,
+        Some(value) => match parse_uint(value) {
+            Some(trim) if (1..=MAX_TRIM).contains(&trim) => Some(trim),
             _ => return rpc_error(RpcErrorCode::InvalidParams),
-        }
-    } else {
-        0
+        },
     };
-    if obj.contains_key("trim") && (trim == 0 || trim > MAX_TRIM) {
-        return rpc_error(RpcErrorCode::InvalidParams);
-    }
 
-    // Parse optional time_threshold
-    let time_threshold: u32 = if let Some(tt_val) = obj.get("time_threshold") {
-        match tt_val {
-            JsonValue::Unsigned(v) => *v as u32,
-            JsonValue::String(s) => s.parse::<u32>().unwrap_or(0),
-            _ => return rpc_error(RpcErrorCode::InvalidParams),
-        }
-    } else {
-        0
+    let time_threshold = match obj.get("time_threshold") {
+        None => 0,
+        Some(value) => match parse_uint(value) {
+            Some(threshold) => threshold,
+            None => return rpc_error(RpcErrorCode::InvalidParams),
+        },
     };
+
+    let context = LedgerLookupContext {
+        params,
+        source,
+        api_version: request.api_version,
+        role: request.role,
+    };
+    let (ledger, result) = match lookup_ledger_with_result(&context) {
+        Ok(value) => value,
+        Err(status) => return status_error(status),
+    };
+
+    // Every element is checked, in order, before any is read.
+    let mut parsed = Vec::with_capacity(oracles.len());
+    for oracle in oracles {
+        match parse_oracle_element(oracle) {
+            Ok(pair) => parsed.push(pair),
+            Err(error) => return with_ledger_fields(result, error),
+        }
+    }
 
     // Retain the raw request limit above, but only read each valid
-    // {account, oracle_document_id} pair once.  Deduplication must follow
-    // parsing so malformed duplicate entries keep their normal error.
+    // {account, oracle_document_id} pair once.
     let mut seen_oracles = BTreeSet::new();
     let mut entries: Vec<PriceEntry> = Vec::new();
 
-    for oracle_param in oracles {
-        let JsonValue::Object(oracle_obj) = oracle_param else {
-            return oracle_malformed_error();
-        };
-        let Some(JsonValue::String(account)) = oracle_obj.get("account") else {
-            return oracle_malformed_error();
-        };
-        let document_id = match oracle_obj.get("oracle_document_id") {
-            Some(JsonValue::Unsigned(v)) => *v as u32,
-            Some(JsonValue::String(s)) => match s.parse::<u32>() {
-                Ok(v) => v,
-                Err(_) => return rpc_error(RpcErrorCode::InvalidParams),
-            },
-            _ => return oracle_malformed_error(),
-        };
-
-        if !seen_oracles.insert((account.clone(), document_id)) {
+    for (account, document_id) in parsed {
+        if !seen_oracles.insert((account, document_id)) {
             continue;
         }
 
-        // Read oracle data from ledger (current state)
-        if let Some(oracle_data) = source.read_oracle(account, document_id) {
-            // Find matching base/quote pair
-            for entry in &oracle_data.price_data_series {
-                if entry.base_asset == *base_asset
-                    && entry.quote_asset == *quote_asset
-                    && entry.asset_price.is_some()
-                {
-                    let price = entry.asset_price.unwrap();
-                    let scale = entry.scale as i32;
-                    // Convert to f64: price * 10^(-scale)
-                    let price_f64 = price as f64 * 10f64.powi(-scale);
-                    entries.push(PriceEntry {
-                        last_update_time: oracle_data.last_update_time,
-                        price: price_f64,
-                    });
-                    break; // Only take first matching pair per oracle
-                }
-            }
+        // Read oracle data from the selected ledger (current state)
+        if let Some(oracle_data) = source.read_oracle(&ledger, account, document_id) {
+            collect_prices(
+                &oracle_data.price_data_series,
+                oracle_data.last_update_time,
+                base_asset,
+                quote_asset,
+                &mut entries,
+            );
         }
 
         // Read historical oracle data via transaction chain (compatibility:
         // walks PreviousTxnID → AffectedNodes → FinalFields/NewFields)
-        let history = source.read_oracle_history(account, document_id, MAX_HISTORY);
-        for hist_data in &history {
-            for entry in &hist_data.price_data_series {
-                if entry.base_asset == *base_asset
-                    && entry.quote_asset == *quote_asset
-                    && entry.asset_price.is_some()
-                {
-                    let price = entry.asset_price.unwrap();
-                    let scale = entry.scale as i32;
-                    let price_f64 = price as f64 * 10f64.powi(-scale);
-                    entries.push(PriceEntry {
-                        last_update_time: hist_data.last_update_time,
-                        price: price_f64,
-                    });
-                    break;
-                }
-            }
+        for hist_data in source.read_oracle_history(&ledger, account, document_id, MAX_HISTORY) {
+            collect_prices(
+                &hist_data.price_data_series,
+                hist_data.last_update_time,
+                base_asset,
+                quote_asset,
+                &mut entries,
+            );
         }
     }
 
     if entries.is_empty() {
-        return object_not_found_error();
+        return with_ledger_fields(result, object_not_found_error());
     }
 
     // Apply time_threshold filter
@@ -267,7 +366,7 @@ pub fn do_get_aggregate_price<S: AggregatePriceSource>(
     }
 
     if entries.is_empty() {
-        return rpc_error(RpcErrorCode::Internal);
+        return with_ledger_fields(result, rpc_error(RpcErrorCode::Internal));
     }
 
     // Sort prices ascending for statistics
@@ -278,8 +377,9 @@ pub fn do_get_aggregate_price<S: AggregatePriceSource>(
     let (mean, sd, size) = compute_stats(&sorted_prices);
     let median = compute_median(&sorted_prices);
 
-    // Build result
-    let mut result = BTreeMap::new();
+    let JsonValue::Object(mut result) = result else {
+        return rpc_error(RpcErrorCode::Internal);
+    };
 
     // entire_set
     let mut entire_set = BTreeMap::new();
@@ -301,7 +401,7 @@ pub fn do_get_aggregate_price<S: AggregatePriceSource>(
     result.insert("time".to_string(), JsonValue::Unsigned(latest_time as u64));
 
     // trimmed_set (if trim specified)
-    if trim > 0 {
+    if let Some(trim) = trim {
         let trim_count = sorted_prices.len() * trim as usize / 100;
         let trimmed = &sorted_prices[trim_count..sorted_prices.len() - trim_count];
         let (t_mean, t_sd, t_size) = compute_stats(trimmed);
@@ -366,36 +466,101 @@ fn object_not_found_error() -> JsonValue {
 mod tests {
     use super::*;
 
+    use crate::handlers::ledger_lookup::{LedgerLookupLedger, LedgerLookupSource, RpcRole};
+    use basics::base_uint::Uint256;
+
     struct MockSource {
         oracles: BTreeMap<(String, u32), OracleData>,
         history: BTreeMap<(String, u32), Vec<OracleData>>,
     }
 
+    /// A real address derived from a short test label, so that the handler's
+    /// account validation accepts it.
+    fn acct(label: &str) -> String {
+        protocol::to_base58(protocol::calc_account_id(label.as_bytes()))
+    }
+
+    fn current_ledger() -> LedgerLookupLedger {
+        LedgerLookupLedger {
+            hash: Uint256::zero(),
+            seq: 10,
+            open: true,
+        }
+    }
+
+    impl LedgerLookupSource for MockSource {
+        fn get_ledger_by_hash(&self, _hash: Uint256) -> Option<LedgerLookupLedger> {
+            None
+        }
+        fn get_ledger_by_seq(&self, _seq: u32) -> Option<LedgerLookupLedger> {
+            None
+        }
+        fn get_current_ledger(&self) -> Option<LedgerLookupLedger> {
+            Some(current_ledger())
+        }
+        fn get_closed_ledger(&self) -> Option<LedgerLookupLedger> {
+            None
+        }
+        fn get_validated_ledger(&self) -> Option<LedgerLookupLedger> {
+            None
+        }
+        fn get_valid_ledger_index(&self) -> u32 {
+            0
+        }
+        fn get_validated_ledger_age(&self) -> std::time::Duration {
+            std::time::Duration::ZERO
+        }
+        fn is_validated(&self, _ledger: &LedgerLookupLedger) -> bool {
+            false
+        }
+        fn standalone(&self) -> bool {
+            true
+        }
+    }
+
     impl AggregatePriceSource for MockSource {
-        fn read_oracle(&self, account: &str, document_id: u32) -> Option<OracleData> {
+        fn read_oracle(
+            &self,
+            _ledger: &LedgerLookupLedger,
+            account: AccountID,
+            document_id: u32,
+        ) -> Option<OracleData> {
             self.oracles
-                .get(&(account.to_string(), document_id))
+                .get(&(protocol::to_base58(account), document_id))
                 .cloned()
         }
 
         fn read_oracle_history(
             &self,
-            account: &str,
+            _ledger: &LedgerLookupLedger,
+            account: AccountID,
             document_id: u32,
             max_history: usize,
         ) -> Vec<OracleData> {
             self.history
-                .get(&(account.to_string(), document_id))
+                .get(&(protocol::to_base58(account), document_id))
                 .map(|history| history.iter().take(max_history).cloned().collect())
                 .unwrap_or_default()
         }
+    }
+
+    /// The handler under test with the request defaults of these tests.
+    fn do_get_aggregate_price(params: &JsonValue, source: &MockSource) -> JsonValue {
+        super::do_get_aggregate_price(
+            &GetAggregatePriceRequest {
+                params,
+                api_version: 1,
+                role: RpcRole::User,
+            },
+            source,
+        )
     }
 
     fn make_source(data: Vec<(&str, u32, u32, &str, &str, u64, u8)>) -> MockSource {
         let mut oracles = BTreeMap::new();
         for (account, doc_id, time, base, quote, price, scale) in data {
             oracles.insert(
-                (account.to_string(), doc_id),
+                (acct(account), doc_id),
                 OracleData {
                     last_update_time: time,
                     price_data_series: vec![PriceDataEntry {
@@ -478,7 +643,7 @@ mod tests {
             .into_iter()
             .map(|(acct, doc_id)| {
                 let mut o = BTreeMap::new();
-                o.insert("account".to_string(), JsonValue::String(acct.to_string()));
+                o.insert("account".to_string(), JsonValue::String(self::acct(acct)));
                 o.insert(
                     "oracle_document_id".to_string(),
                     JsonValue::Unsigned(doc_id as u64),
@@ -677,7 +842,7 @@ mod tests {
             .into_iter()
             .map(|(acct, doc_id)| {
                 let mut o = BTreeMap::new();
-                o.insert("account".to_string(), JsonValue::String(acct.to_string()));
+                o.insert("account".to_string(), JsonValue::String(self::acct(acct)));
                 o.insert(
                     "oracle_document_id".to_string(),
                     JsonValue::Unsigned(doc_id),
@@ -727,7 +892,7 @@ mod tests {
             .chain(std::iter::once("rA".to_string()))
             .map(|acct| {
                 let mut o = BTreeMap::new();
-                o.insert("account".to_string(), JsonValue::String(acct));
+                o.insert("account".to_string(), JsonValue::String(self::acct(&acct)));
                 o.insert("oracle_document_id".to_string(), JsonValue::Unsigned(1));
                 JsonValue::Object(o)
             })
@@ -892,7 +1057,7 @@ mod tests {
     fn history_duplicate_matches_unique_aggregate_statistics() {
         let mut source = make_source(vec![("rA", 1, 1_000, "XRP", "USD", 10, 0)]);
         source.history.insert(
-            ("rA".to_string(), 1),
+            (acct("rA"), 1),
             vec![
                 aggregate_oracle_data(900, 20),
                 aggregate_oracle_data(800, 30),
@@ -979,5 +1144,263 @@ mod tests {
             error_code(&over_limit),
             Some(&JsonValue::String("oracleMalformed".to_string()))
         );
+    }
+    fn element(document_id: Option<JsonValue>, account: Option<JsonValue>) -> JsonValue {
+        let mut entry = BTreeMap::new();
+        if let Some(document_id) = document_id {
+            entry.insert("oracle_document_id".to_string(), document_id);
+        }
+        if let Some(account) = account {
+            entry.insert("account".to_string(), account);
+        }
+        JsonValue::Object(entry)
+    }
+
+    fn request_with(oracles: Vec<JsonValue>, base: &str, quote: &str) -> JsonValue {
+        let mut obj = BTreeMap::new();
+        obj.insert("oracles".to_string(), JsonValue::Array(oracles));
+        obj.insert(
+            "base_asset".to_string(),
+            JsonValue::String(base.to_string()),
+        );
+        obj.insert(
+            "quote_asset".to_string(),
+            JsonValue::String(quote.to_string()),
+        );
+        JsonValue::Object(obj)
+    }
+
+    fn field<'a>(result: &'a JsonValue, name: &str) -> Option<&'a JsonValue> {
+        let JsonValue::Object(fields) = result else {
+            return None;
+        };
+        fields.get(name)
+    }
+
+    fn expect_error_with_ledger(result: &JsonValue, error: &str, message: &str) {
+        assert_eq!(
+            field(result, "error"),
+            Some(&JsonValue::String(error.to_string())),
+            "{result:?}"
+        );
+        assert_eq!(
+            field(result, "error_message"),
+            Some(&JsonValue::String(message.to_string())),
+            "{result:?}"
+        );
+        assert!(
+            field(result, "ledger_current_index").is_some(),
+            "{result:?}"
+        );
+        assert!(field(result, "validated").is_some(), "{result:?}");
+    }
+
+    /// rippled GetAggregatePrice_test testDeferredErrors (rippled #8626): the
+    /// errors of a bad `oracles` element are reported after the ledger is
+    /// resolved, so they carry the ledger fields. An `account` that is an
+    /// array, a number, or the zero account is `invalidParams` (an array
+    /// used to be an internal error in rippled; quaxar answered
+    /// `oracleMalformed` or `objectNotFound`).
+    #[test]
+    fn element_errors_carry_the_ledger_fields() {
+        let source = make_source(vec![("owner", 1, 1_000, "XRP", "USD", 740, 1)]);
+        let owner = || Some(JsonValue::String(acct("owner")));
+        let doc = || Some(JsonValue::Unsigned(1));
+        let malformed = "Oracle request is malformed.";
+        let invalid = "Invalid parameters.";
+        let cases = [
+            (element(None, owner()), "oracleMalformed", malformed),
+            (element(doc(), None), "oracleMalformed", malformed),
+            (
+                element(Some(JsonValue::String("a".into())), owner()),
+                "invalidParams",
+                invalid,
+            ),
+            (
+                element(Some(JsonValue::String("-0".into())), owner()),
+                "invalidParams",
+                invalid,
+            ),
+            (
+                element(Some(JsonValue::Unsigned(u64::from(u32::MAX) + 1)), owner()),
+                "invalidParams",
+                invalid,
+            ),
+            (
+                element(doc(), Some(JsonValue::Array(vec![]))),
+                "invalidParams",
+                invalid,
+            ),
+            (
+                element(doc(), Some(JsonValue::Object(BTreeMap::new()))),
+                "invalidParams",
+                invalid,
+            ),
+            (
+                element(
+                    doc(),
+                    Some(JsonValue::String(protocol::to_base58(
+                        protocol::xrp_account(),
+                    ))),
+                ),
+                "invalidParams",
+                invalid,
+            ),
+            (
+                element(doc(), Some(JsonValue::Unsigned(5))),
+                "invalidParams",
+                invalid,
+            ),
+            (JsonValue::String("x".into()), "oracleMalformed", malformed),
+            (
+                element(Some(JsonValue::Unsigned(2)), owner()),
+                "objectNotFound",
+                "The requested object was not found.",
+            ),
+        ];
+        for (entry, error, message) in cases {
+            let result = do_get_aggregate_price(&request_with(vec![entry], "XRP", "USD"), &source);
+            expect_error_with_ledger(&result, error, message);
+        }
+
+        // The first bad element decides the error.
+        let good = element(doc(), owner());
+        let bad_id = element(Some(JsonValue::String("a".into())), owner());
+        let no_account = element(doc(), None);
+        let result = do_get_aggregate_price(
+            &request_with(
+                vec![good.clone(), bad_id.clone(), no_account.clone()],
+                "XRP",
+                "USD",
+            ),
+            &source,
+        );
+        expect_error_with_ledger(&result, "invalidParams", invalid);
+        let result = do_get_aggregate_price(
+            &request_with(vec![good, no_account, bad_id], "XRP", "USD"),
+            &source,
+        );
+        expect_error_with_ledger(&result, "oracleMalformed", malformed);
+
+        // A non-canonical currency form never matches.
+        for (base, quote) in [
+            ("0000000000000000000000000000000000000000", "USD"),
+            ("XRP", "0000000000000000000000005553440000000000"),
+        ] {
+            let result = do_get_aggregate_price(
+                &request_with(vec![element(doc(), owner())], base, quote),
+                &source,
+            );
+            expect_error_with_ledger(
+                &result,
+                "objectNotFound",
+                "The requested object was not found.",
+            );
+        }
+    }
+
+    /// Errors found before the ledger is resolved carry no ledger fields, and
+    /// `noCurrency` or `badCurrency` assets are `invalidParams`.
+    #[test]
+    fn request_errors_do_not_carry_the_ledger_fields() {
+        let source = make_source(vec![("owner", 1, 1_000, "XRP", "USD", 740, 1)]);
+        let good = || {
+            element(
+                Some(JsonValue::Unsigned(1)),
+                Some(JsonValue::String(acct("owner"))),
+            )
+        };
+
+        let empty = do_get_aggregate_price(&request_with(vec![], "XRP", "USD"), &source);
+        assert_eq!(
+            field(&empty, "error"),
+            Some(&JsonValue::String("oracleMalformed".into()))
+        );
+        assert!(field(&empty, "ledger_current_index").is_none());
+
+        for special in [
+            "0000000000000000000000000000000000000001",
+            "0000000000000000000000005852500000000000",
+        ] {
+            let result =
+                do_get_aggregate_price(&request_with(vec![good()], special, "USD"), &source);
+            assert_eq!(
+                field(&result, "error"),
+                Some(&JsonValue::String("invalidParams".into()))
+            );
+            assert!(
+                field(&result, "ledger_current_index").is_none(),
+                "{result:?}"
+            );
+        }
+
+        // An invalid base_asset is reported before a missing quote_asset.
+        let mut obj = BTreeMap::new();
+        obj.insert("oracles".to_string(), JsonValue::Array(vec![good()]));
+        obj.insert(
+            "base_asset".to_string(),
+            JsonValue::String("NOTACURRENCY".into()),
+        );
+        let result = do_get_aggregate_price(&JsonValue::Object(obj), &source);
+        assert_eq!(
+            field(&result, "error_message"),
+            Some(&JsonValue::String("Invalid parameters.".into()))
+        );
+
+        // An invalid ledger selector is reported before a missing field.
+        let mut obj = BTreeMap::new();
+        obj.insert("ledger_index".to_string(), JsonValue::Bool(true));
+        let result = do_get_aggregate_price(&JsonValue::Object(obj), &source);
+        assert_eq!(
+            field(&result, "error_message"),
+            Some(&JsonValue::String(
+                "Invalid field 'ledger_index', not string or number.".into()
+            )),
+            "{result:?}"
+        );
+
+        // A bad time_threshold string is invalidParams, not 0.
+        let JsonValue::Object(mut obj) = request_with(vec![good()], "XRP", "USD") else {
+            unreachable!()
+        };
+        obj.insert(
+            "time_threshold".to_string(),
+            JsonValue::String("abc".into()),
+        );
+        let result = do_get_aggregate_price(&JsonValue::Object(obj), &source);
+        assert_eq!(
+            field(&result, "error"),
+            Some(&JsonValue::String("invalidParams".into()))
+        );
+    }
+
+    /// A `+` prefix is accepted on numeric strings, and the success response
+    /// carries the ledger fields.
+    #[test]
+    fn numeric_strings_and_success_ledger_fields() {
+        let source = make_source(vec![("owner", 1, 1_000, "XRP", "USD", 740, 1)]);
+        let JsonValue::Object(mut obj) = request_with(
+            vec![element(
+                Some(JsonValue::String("+1".into())),
+                Some(JsonValue::String(acct("owner"))),
+            )],
+            "XRP",
+            "USD",
+        ) else {
+            unreachable!()
+        };
+        obj.insert("trim".to_string(), JsonValue::String("+5".into()));
+        obj.insert(
+            "time_threshold".to_string(),
+            JsonValue::String("100".into()),
+        );
+        let result = do_get_aggregate_price(&JsonValue::Object(obj), &source);
+        assert!(field(&result, "error").is_none(), "{result:?}");
+        assert_eq!(
+            field(&result, "median"),
+            Some(&JsonValue::String("74".into()))
+        );
+        assert!(field(&result, "ledger_current_index").is_some());
+        assert!(field(&result, "validated").is_some());
     }
 }
