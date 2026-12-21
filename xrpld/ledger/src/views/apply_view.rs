@@ -67,6 +67,30 @@ pub trait ApplyView: ReadView + RawView {
         _next: crate::OwnerCounts,
     ) {
     }
+
+    /// rippled #8739 `ApplyViewBase::markPersistent`: record `key` as a
+    /// persistent delete, an erase that is valid whatever the transaction's
+    /// outcome (an unfunded offer, an expired credential). The key is kept
+    /// when this view is applied to its parent and dropped when the view is
+    /// discarded. With fixCleanup3_6_0 the transactor erases the recorded
+    /// entries again after a `tec` reset. Only views that can be reset or
+    /// applied keep the keys; the default ignores them, as rippled's
+    /// `applyPersistent` does for a non-`ApplyViewBase` target.
+    fn mark_persistent(&mut self, _key: Uint256) {}
+
+    /// The keys recorded with `mark_persistent` (rippled `persistentKeys`).
+    fn persistent_keys(&self) -> std::collections::BTreeSet<Uint256> {
+        std::collections::BTreeSet::new()
+    }
+
+    /// rippled `ApplyView::erasePersistent`: erase a peeked SLE and record
+    /// its key as a persistent delete.
+    fn erase_persistent(&mut self, sle: Arc<STLedgerEntry>) -> Result<(), ViewError> {
+        let key = *sle.key();
+        self.erase(sle)?;
+        self.mark_persistent(key);
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------

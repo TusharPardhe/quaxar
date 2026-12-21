@@ -264,7 +264,14 @@ pub fn do_payment<V: ledger::ApplyView>(
             // credential replay. A non-expired failure observed after an earlier
             // expiration leaves this child unapplied, preserving rollback
             // atomicity while retaining Payment.cpp's selected TER.
-            if result == Ter::TEC_EXPIRED && all_cleanup_results_are_success_or_expired {
+            // rippled #8739: with fixCleanup3_6_0 the reset keeps exactly the
+            // recorded persistent deletes (the expired credentials actually
+            // erased), whatever the tec, so the child always carries them up.
+            let keep_persistent_deletes =
+                ledger::ReadView::rules(&cleanup).enabled(&protocol::fix_cleanup_3_6_0());
+            if keep_persistent_deletes
+                || (result == Ter::TEC_EXPIRED && all_cleanup_results_are_success_or_expired)
+            {
                 if cleanup.apply().is_err() {
                     return Ter::TEF_BAD_LEDGER;
                 }

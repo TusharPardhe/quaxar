@@ -82,6 +82,9 @@ pub struct FlowSandbox<'a, V: ApplyView + ?Sized> {
     /// Set on the sandbox a payment-engine strand runs in: its parent is the
     /// strand's base view, which `ReadView::strand_base_read` exposes.
     strand_root: bool,
+    /// rippled #8739 `ApplyViewBase::persistent_`: keys of persistent
+    /// deletes, merged into the parent on apply and dropped on discard.
+    persistent_keys: std::collections::BTreeSet<Uint256>,
 }
 
 impl<'a, V: ApplyView + ?Sized> FlowSandbox<'a, V> {
@@ -96,6 +99,7 @@ impl<'a, V: ApplyView + ?Sized> FlowSandbox<'a, V> {
             deferred_owner_count_events: Vec::new(),
             erased_runs: Default::default(),
             strand_root: false,
+            persistent_keys: Default::default(),
         }
     }
 
@@ -113,6 +117,7 @@ impl<'a, V: ApplyView + ?Sized> FlowSandbox<'a, V> {
             deferred_owner_count_events: Vec::new(),
             erased_runs: Default::default(),
             strand_root: false,
+            persistent_keys: Default::default(),
         }
     }
 
@@ -654,6 +659,11 @@ impl<'a, V: ApplyView + ?Sized> FlowSandbox<'a, V> {
                 self.parent.adjust_owner_count_hook(account, cur, next);
             }
         }
+        // rippled `applyPersistent`: both `PaymentSandbox::apply` overloads
+        // carry the persistent delete keys to the parent.
+        for key in self.persistent_keys {
+            self.parent.mark_persistent(key);
+        }
         Ok(())
     }
 
@@ -1146,6 +1156,14 @@ impl<'a, V: ApplyView + ?Sized> ApplyView for FlowSandbox<'a, V> {
         self.deferred_credits.owner_count(account, cur, next);
         self.deferred_owner_count_events.push((account, cur, next));
     }
+
+    fn mark_persistent(&mut self, key: Uint256) {
+        self.persistent_keys.insert(key);
+    }
+
+    fn persistent_keys(&self) -> std::collections::BTreeSet<Uint256> {
+        self.persistent_keys.clone()
+    }
 }
 
 #[cfg(test)]
@@ -1162,6 +1180,47 @@ mod tests {
             protocol::IOUAmount::from_parts(mantissa, exponent).expect("valid amount"),
             protocol::Issue::new(protocol::currency_from_string("USD"), issuer),
         )
+    }
+
+    /// rippled #8739 PaymentSandbox_test: persistent delete keys survive an
+    /// applied child view and are dropped with a discarded one.
+    #[test]
+    fn persistent_keys_follow_apply_and_discard() {
+        let mut parent = Sandbox::new(
+            Arc::new(Ledger::new(LedgerHeader::default(), false)),
+            ApplyFlags::NONE,
+        );
+        let entry = |index: u64| {
+            Arc::new(STLedgerEntry::from_type_and_key(
+                LedgerEntryType::DID,
+                Uint256::from_u64(index),
+            ))
+        };
+        let mut base = FlowSandbox::new(&mut parent);
+        for index in 1..=3 {
+            base.insert(entry(index)).expect("insert");
+        }
+        {
+            let mut applied = FlowSandbox::new(&mut base);
+            applied.erase_persistent(entry(1)).expect("erase");
+            applied.mark_persistent(Uint256::from_u64(9));
+            applied.erase(entry(2)).expect("erase");
+            assert_eq!(
+                applied.persistent_keys().into_iter().collect::<Vec<_>>(),
+                [Uint256::from_u64(1), Uint256::from_u64(9)]
+            );
+            applied.apply().expect("apply");
+        }
+        {
+            let mut discarded = FlowSandbox::new(&mut base);
+            discarded.erase_persistent(entry(3)).expect("erase");
+        }
+        assert_eq!(
+            base.persistent_keys().into_iter().collect::<Vec<_>>(),
+            [Uint256::from_u64(1), Uint256::from_u64(9)]
+        );
+        // A view that cannot be reset keeps no keys.
+        assert!(parent.persistent_keys().is_empty());
     }
 
     /// rippled 7b22c26670 SuccMemo_test: succ over a run of erased parent

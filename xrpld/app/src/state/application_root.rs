@@ -4459,17 +4459,30 @@ fn apply_submit_transactor_shell_impl<V: ledger::ApplyView + ?Sized>(
                 .key
             });
 
+            // rippled #8739: with fixCleanup3_6_0 the reset erases again
+            // exactly the entries the transaction recorded as persistent
+            // deletes, instead of scanning every erased entry of the type.
+            let replay_persistent = inner.rules().enabled(&protocol::fix_cleanup_3_6_0());
+            let persistent_keys = ledger::ApplyView::persistent_keys(&inner);
             let erased_entries: Vec<(basics::base_uint::Uint256, Arc<protocol::STLedgerEntry>)> =
-                inner
-                    .items()
-                    .iter()
-                    .filter(|(_, entry)| entry.action == ledger::flow_sandbox::Action::Erase)
-                    .map(|(k, entry)| (*k, entry.sle.clone()))
-                    .collect();
+                if replay_persistent {
+                    Vec::new()
+                } else {
+                    inner
+                        .items()
+                        .iter()
+                        .filter(|(_, entry)| entry.action == ledger::flow_sandbox::Action::Erase)
+                        .map(|(k, entry)| (*k, entry.sle.clone()))
+                        .collect()
+                };
 
             drop(inner); // discard transactor state changes
             let mut cleanup = ledger::FlowSandbox::new(view);
             let mut cleanup_read_failed = false;
+            if replay_persistent {
+                cleanup_read_failed =
+                    !replay_persistent_deletes(&mut cleanup, &persistent_keys, result);
+            }
 
             for (index, after) in erased_entries {
                 match cleanup.peek(protocol::Keylet::new(after.get_type(), index)) {
@@ -4672,6 +4685,95 @@ fn apply_submit_transactor_shell_impl<V: ledger::ApplyView + ?Sized>(
         }
         result
     }
+}
+
+/// rippled #8739 `typesForResult`: the entry types whose deletions a `tec`
+/// result keeps.
+fn persistent_delete_types_for_result(result: Ter) -> &'static [protocol::LedgerEntryType] {
+    use protocol::LedgerEntryType as T;
+    match result {
+        Ter::TEC_OVERSIZE | Ter::TEC_KILLED => &[T::Offer],
+        Ter::TEC_INCOMPLETE => &[T::RippleState],
+        Ter::TEC_EXPIRED => &[T::NFTokenOffer, T::Credential],
+        _ => &[],
+    }
+}
+
+/// rippled #8739 `Transactor::replayPersistentDeletes` (fixCleanup3_6_0):
+/// after the reset, erase again the recorded persistent deletes, in key
+/// order, at most `MAX_PERSISTENT_DELETES` of them over all types. A key
+/// missing from the reset view (the transaction created and then erased the
+/// entry) is skipped. Returns false on a storage failure, which discards the
+/// whole cleanup like the legacy path.
+fn replay_persistent_deletes<V: ledger::ApplyView + ?Sized>(
+    cleanup: &mut ledger::FlowSandbox<'_, V>,
+    keys: &BTreeSet<basics::base_uint::Uint256>,
+    result: Ter,
+) -> bool {
+    use protocol::LedgerEntryType as T;
+    let types = persistent_delete_types_for_result(result);
+    if types.is_empty() {
+        return true;
+    }
+    let mut erased = 0usize;
+    for key in keys.iter().copied() {
+        // One limit covers all entry types.
+        if erased == protocol::MAX_PERSISTENT_DELETES {
+            break;
+        }
+        let sle = match cleanup.peek(protocol::child_keylet(key)) {
+            Ok(Some(sle)) => sle,
+            Ok(None) => continue,
+            Err(_) => return false,
+        };
+        if !types.contains(&sle.get_type()) {
+            continue;
+        }
+        erased += 1;
+        match sle.get_type() {
+            T::Offer => {
+                let account = sle.get_account_id(get_field_by_symbol("sfAccount"));
+                let ter = crate::state::offer_create::offer_delete_pub(cleanup, &account, sle);
+                if is_tef_failure(ter) || ter == Ter::TEC_INTERNAL {
+                    return false;
+                }
+            }
+            T::NFTokenOffer => {
+                if ledger::nftoken_helpers::delete_token_offer(cleanup, sle).is_err() {
+                    return false;
+                }
+            }
+            T::Credential => match ledger::credential_helpers::delete_sle(cleanup, sle) {
+                Ok(ter) if protocol::is_tes_success(ter) => {}
+                Ok(ter) => {
+                    tracing::error!(
+                        target: "tx",
+                        ?ter,
+                        credential = %key,
+                        "replayPersistentDeletes: failed to delete expired credential"
+                    );
+                }
+                Err(_) => return false,
+            },
+            T::RippleState => {
+                let low = sle
+                    .get_field_amount(get_field_by_symbol("sfLowLimit"))
+                    .issue()
+                    .account;
+                let high = sle
+                    .get_field_amount(get_field_by_symbol("sfHighLimit"))
+                    .issue()
+                    .account;
+                let ter = crate::state::trust_set::trust_delete(cleanup, &sle, &low, &high);
+                if is_tef_failure(ter) || ter == Ter::TEC_INTERNAL {
+                    return false;
+                }
+            }
+            // Only the four types above are ever recorded.
+            _ => return false,
+        }
+    }
+    true
 }
 
 #[inline]

@@ -18,6 +18,9 @@ const _: () = assert!(
 );
 pub const UNFUNDED_OFFER_REMOVE_LIMIT: usize = 1000;
 pub const EXPIRED_OFFER_REMOVE_LIMIT: usize = 256;
+/// rippled #8739 `kMaxPersistentDeletes`: the maximum number of persistent
+/// deletes kept after a `tec` result (fixCleanup3_6_0).
+pub const MAX_PERSISTENT_DELETES: usize = 512;
 pub const OVERSIZE_METADATA_CAP: usize = 5200;
 pub const DIR_NODE_MAX_ENTRIES: usize = 32;
 pub const DIR_NODE_MAX_PAGES: u64 = 262_144;

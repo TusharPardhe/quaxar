@@ -439,18 +439,26 @@ fn finish_flow_assets(
 }
 
 /// `offerDelete(sb, ...)` for an offer still in the flow sandbox.
+///
+/// rippled #8739: the removal is recorded as a persistent delete. When an
+/// applied strand sandbox already erased the offer, only its key is
+/// recorded (`sb.markPersistent(o)`).
 fn delete_offer_if_present<V: ApplyView>(
     view: &mut V,
     offer_key: basics::base_uint::Uint256,
 ) -> Ter {
-    match view.peek(protocol::offer_keylet_from_key(offer_key)) {
+    let ter = match view.peek(protocol::offer_keylet_from_key(offer_key)) {
         Ok(Some(offer)) => match crate::offer_helpers::offer_delete(view, offer) {
             Ok(ter) => ter,
             Err(_) => Ter::TEF_BAD_LEDGER,
         },
         Ok(None) => Ter::TES_SUCCESS,
         Err(_) => Ter::TEF_BAD_LEDGER,
+    };
+    if ter == Ter::TES_SUCCESS {
+        view.mark_persistent(offer_key);
     }
+    ter
 }
 
 /// rippled `isRemovalCausedByPriorPasses` (4f1af6369d, 0641a6607a): whether

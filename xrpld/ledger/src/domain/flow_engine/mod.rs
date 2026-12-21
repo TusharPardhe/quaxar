@@ -258,7 +258,9 @@ impl SelfCrossCancellation {
                     }
                 }
                 match crate::offer_helpers::offer_delete(view, offer) {
-                    Ok(Ter::TES_SUCCESS) => {}
+                    // rippled #8739 OfferCreate::flowCross: a stale offer
+                    // removal is a persistent delete.
+                    Ok(Ter::TES_SUCCESS) => view.mark_persistent(offer_key),
                     Ok(ter) => return ter,
                     Err(_) => return Ter::TEF_BAD_LEDGER,
                 }

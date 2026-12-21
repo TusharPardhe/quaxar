@@ -2,7 +2,7 @@
 //! through the full transaction pipeline (preflight, preclaim, apply,
 //! invariants). Reuses the minimal `Env` of `sync_350_flow`.
 
-use super::sync_350_flow::{Env, account, iou};
+use super::sync_350_flow::{Env, account, iou, xrp};
 use protocol::{AccountID, STAmount, Ter, TxType, get_field_by_symbol};
 
 fn sf(name: &str) -> &'static protocol::SField {
@@ -173,5 +173,183 @@ fn unauthorized_balance_in_path_cannot_grow_with_fix_cleanup_3_6_0() {
         env.pay(a2, a1, usd(g1, 4));
         env.pay(a2, g1, usd(g1, if fix { 6 } else { 11 }));
         assert_eq!(env.line_balance(a2, g1, "USD"), Some(usd(g1, 0)));
+    }
+}
+
+// ─── rippled e07602f0a4 / 34ff15a759: persistent deletes across tec resets ──
+
+const TF_FILL_OR_KILL: u32 = 0x0004_0000;
+
+fn owner_count(env: &Env, who: AccountID) -> u32 {
+    env.root(who).get_field_u32(sf("sfOwnerCount"))
+}
+
+fn balance_drops(env: &Env, who: AccountID) -> i64 {
+    env.root(who)
+        .get_field_amount(sf("sfBalance"))
+        .xrp()
+        .drops()
+}
+
+fn eur(issuer: AccountID, value: i64) -> STAmount {
+    iou(issuer, "EUR", value, 0)
+}
+
+fn offer_ter(
+    env: &mut Env,
+    who: AccountID,
+    taker_pays: STAmount,
+    taker_gets: STAmount,
+    flags: u32,
+    offer_sequence: Option<u32>,
+) -> Ter {
+    env.submit_committed(TxType::OFFER_CREATE, who, |tx| {
+        tx.set_field_amount(sf("sfTakerPays"), taker_pays);
+        tx.set_field_amount(sf("sfTakerGets"), taker_gets);
+        if flags != 0 {
+            tx.set_field_u32(sf("sfFlags"), flags);
+        }
+        if let Some(sequence) = offer_sequence {
+            tx.set_field_u32(sf("sfOfferSequence"), sequence);
+        }
+    })
+}
+
+fn features_with(fix: bool) -> Vec<&'static str> {
+    let mut features = vec!["fixAMMv1_3", "fixCleanup3_4_0", "fixCleanup3_5_0"];
+    if fix {
+        features.push("fixCleanup3_6_0");
+    }
+    features
+}
+
+/// rippled Offer_test `createUnfundedOffer`: `owner` offers EUR for USD and
+/// then gives its EUR back. Returns the offer's sequence.
+fn create_unfunded_offer(env: &mut Env, gw: AccountID, owner: AccountID) -> u32 {
+    env.trust(owner, eur(gw, 100));
+    env.pay(gw, owner, eur(gw, 10));
+    env.offer(owner, usd(gw, 10), eur(gw, 10));
+    let sequence = env.last_sequence(owner);
+    env.pay(owner, gw, eur(gw, 10));
+    sequence
+}
+
+/// rippled e07602f0a4 Offer_test "Persistent delete: fill or kill": a killed
+/// offer keeps the removal of the unfunded offers that flow found and then
+/// reported on failure, whatever the amendment.
+#[test]
+fn killed_offer_keeps_unfunded_offer_removal() {
+    for fix in [false, true] {
+        let (gw, alice, bob) = (account(0x81), account(0x82), account(0x83));
+        let mut env = Env::new(&features_with(fix));
+        for who in [gw, alice, bob] {
+            fund(&mut env, who);
+        }
+        env.trust(alice, usd(gw, 100));
+        env.pay(gw, alice, usd(gw, 100));
+        let bob_offer = create_unfunded_offer(&mut env, gw, bob);
+
+        assert_eq!(
+            offer_ter(
+                &mut env,
+                alice,
+                eur(gw, 10),
+                usd(gw, 10),
+                TF_FILL_OR_KILL,
+                None
+            ),
+            Ter::TEC_KILLED
+        );
+        assert!(!env.offer_exists(bob, bob_offer), "fixCleanup3_6_0={fix}");
+    }
+}
+
+/// rippled e07602f0a4 Offer_test "Persistent delete: limit": with
+/// fixCleanup3_6_0 a tec keeps at most MAX_PERSISTENT_DELETES persistent
+/// deletes. Before it, the offer limit is UNFUNDED_OFFER_REMOVE_LIMIT.
+#[test]
+fn persistent_delete_limit_with_fix_cleanup_3_6_0() {
+    const OFFER_COUNT: u32 = protocol::MAX_PERSISTENT_DELETES as u32 + 88;
+    const _: () = assert!((OFFER_COUNT as usize) < protocol::UNFUNDED_OFFER_REMOVE_LIMIT);
+    for fix in [false, true] {
+        let (gw, alice, bob) = (account(0x84), account(0x85), account(0x86));
+        let mut env = Env::new(&features_with(fix));
+        for who in [gw, alice, bob] {
+            env.fund(who, 100_000_000_000);
+            env.account_set(who, ASF_DEFAULT_RIPPLE);
+        }
+        env.trust(alice, usd(gw, 100));
+        env.pay(gw, alice, usd(gw, 100));
+        env.trust(bob, eur(gw, 1_000));
+        env.pay(gw, bob, eur(gw, 10));
+        for _ in 0..OFFER_COUNT {
+            env.offer(bob, usd(gw, 10), eur(gw, 10));
+        }
+        env.pay(bob, gw, eur(gw, 10));
+        assert_eq!(owner_count(&env, bob), OFFER_COUNT + 1);
+
+        assert_eq!(
+            offer_ter(
+                &mut env,
+                alice,
+                eur(gw, 10),
+                usd(gw, 10),
+                TF_FILL_OR_KILL,
+                None
+            ),
+            Ter::TEC_KILLED
+        );
+        // Bob's trust line remains, plus the offers past the limit.
+        let remaining = if fix {
+            OFFER_COUNT - protocol::MAX_PERSISTENT_DELETES as u32
+        } else {
+            0
+        };
+        assert_eq!(
+            owner_count(&env, bob),
+            remaining + 1,
+            "fixCleanup3_6_0={fix}"
+        );
+    }
+}
+
+/// rippled e07602f0a4 Offer_test "Persistent delete: insufficient reserve":
+/// a tecINSUF_RESERVE_OFFER result keeps no deletions: not the
+/// OfferSequence cancel, and not the unfunded offers flow removed.
+#[test]
+fn insufficient_reserve_offer_keeps_no_deletions() {
+    for fix in [false, true] {
+        let (gw, alice, bob) = (account(0x87), account(0x88), account(0x89));
+        let mut env = Env::new(&features_with(fix));
+        for who in [gw, alice, bob] {
+            fund(&mut env, who);
+        }
+        env.trust(alice, usd(gw, 100));
+        env.pay(gw, alice, usd(gw, 100));
+
+        // Leave alice enough XRP for one more offer, but not for a second.
+        let fee = 200_000;
+        let reserve_2 = 1_000_000 + 2 * 200_000;
+        let target = reserve_2 + fee - 1;
+        let pay = balance_drops(&env, alice) - fee - target;
+        env.pay(alice, gw, xrp(pay));
+
+        env.offer(alice, xrp(1_000_000), usd(gw, 1));
+        let alice_offer = env.last_sequence(alice);
+        let bob_offer = create_unfunded_offer(&mut env, gw, bob);
+
+        assert_eq!(
+            offer_ter(
+                &mut env,
+                alice,
+                eur(gw, 10),
+                usd(gw, 10),
+                0,
+                Some(alice_offer)
+            ),
+            Ter::TEC_INSUF_RESERVE_OFFER
+        );
+        assert!(env.offer_exists(alice, alice_offer));
+        assert!(env.offer_exists(bob, bob_offer), "fixCleanup3_6_0={fix}");
     }
 }
