@@ -57,6 +57,10 @@ pub enum AccountDeleteDirectoryEntryDisposition {
     MissingObject,
     Undeletable,
     Deletable,
+    /// rippled #8869: an entry whose type no account owns
+    /// (`DeletionBlocker::Unowned`) found in an owner directory under
+    /// fixCleanup3_6_0. Unreachable in a valid ledger; tecINTERNAL.
+    UnownedObject,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -210,6 +214,9 @@ pub fn run_account_delete_preclaim_directory_scan(
             }
             AccountDeleteDirectoryEntryDisposition::Undeletable => {
                 return Ter::TEC_HAS_OBLIGATIONS;
+            }
+            AccountDeleteDirectoryEntryDisposition::UnownedObject => {
+                return Ter::TEC_INTERNAL;
             }
             AccountDeleteDirectoryEntryDisposition::Deletable => {
                 deletable_dir_entry_count += 1;

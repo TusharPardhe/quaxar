@@ -6912,10 +6912,16 @@ fn handle_real_dispatch_inner<V: ledger::ApplyView>(
                     let Some(offer) = buy_offer.as_ref().cloned() else {
                         return Ter::TEF_INTERNAL;
                     };
+                    let key = *offer.key();
                     match nft_accept_delete_result(ledger::nftoken_helpers::delete_token_offer(
                         view, offer,
                     )) {
-                        Ter::TES_SUCCESS => found_expired = true,
+                        // rippled #8739: deleting an expired offer is a
+                        // persistent delete.
+                        Ter::TES_SUCCESS => {
+                            view.mark_persistent(key);
+                            found_expired = true;
+                        }
                         result => return result,
                     }
                 }
@@ -6923,10 +6929,16 @@ fn handle_real_dispatch_inner<V: ledger::ApplyView>(
                     let Some(offer) = sell_offer.as_ref().cloned() else {
                         return Ter::TEF_INTERNAL;
                     };
+                    let key = *offer.key();
                     match nft_accept_delete_result(ledger::nftoken_helpers::delete_token_offer(
                         view, offer,
                     )) {
-                        Ter::TES_SUCCESS => found_expired = true,
+                        // rippled #8739: deleting an expired offer is a
+                        // persistent delete.
+                        Ter::TES_SUCCESS => {
+                            view.mark_persistent(key);
+                            found_expired = true;
+                        }
                         result => return result,
                     }
                 }
@@ -8320,9 +8332,13 @@ fn handle_real_dispatch_inner<V: ledger::ApplyView>(
             // under-reserved account.
             if ledger::credential_helpers::check_expired(&cred_sle, view.header().parent_close_time)
             {
+                let key = *cred_sle.key();
                 let result = ledger::credential_helpers::delete_sle(view, cred_sle)
                     .unwrap_or(Ter::TEF_BAD_LEDGER);
                 return if result == Ter::TES_SUCCESS {
+                    // rippled #8739 CredentialAccept: deleting the expired
+                    // credential is a persistent delete.
+                    view.mark_persistent(key);
                     Ter::TEC_EXPIRED
                 } else {
                     result

@@ -112,6 +112,11 @@ pub trait BatchSignerEntry {
     type Account: Clone + Eq + Hash;
 
     fn account(&self) -> Self::Account;
+
+    /// Whether the signer's `sfAccount` is the zero account.
+    fn account_is_zero(&self) -> bool {
+        false
+    }
 }
 
 pub fn validate_batch_preflight_structure<InnerTx, InnerPreflight>(
@@ -247,7 +252,7 @@ where
 
 /// `Batch::preflightSigValidated` with rippled ae2c8c62c4's per-signer
 /// `preflightCheckSigningKeys(signer, rules, j, true)`, run after the
-/// ordering checks and before the required-signer match.
+/// zero-account check and before the required-signer match.
 pub fn validate_batch_preflight_sig_validated_with_signing_keys<
     InnerTx,
     Signer,
@@ -299,18 +304,19 @@ where
             return Ter::TEM_ARRAY_TOO_LARGE;
         }
 
-        let mut last_batch_signer = None;
+        // rippled #8743 (d91e7475bc): batch signers must match the required
+        // signers exactly. Both are sorted, so each signer must be the next
+        // required signer. The membership check also rejects unsorted and
+        // duplicate signers, and the outer account, which is never a required
+        // signer. On develop the per-signer key check (ae2c8c62c4) therefore
+        // runs before any ordering failure is reported.
         for signer in batch_signers {
             let signer_account = signer.account();
-            if signer_account == outer_account
-                || last_batch_signer.as_ref() == Some(&signer_account)
-                || last_batch_signer
-                    .as_ref()
-                    .is_some_and(|last| last > &signer_account)
-            {
+            // An inner txn with a zero Delegate makes zero a required signer,
+            // so the membership check alone does not reject a zero signer.
+            if signer.account_is_zero() {
                 return Ter::TEM_BAD_SIGNER;
             }
-            last_batch_signer = Some(signer_account.clone());
 
             let signing_keys = check_signing_keys(&signer);
             if signing_keys != Ter::TES_SUCCESS {
@@ -604,6 +610,10 @@ impl BatchSignerEntry for &STObject {
 
     fn account(&self) -> Self::Account {
         self.get_account_id(get_field_by_symbol("sfAccount"))
+    }
+
+    fn account_is_zero(&self) -> bool {
+        self.account() == AccountID::default()
     }
 }
 

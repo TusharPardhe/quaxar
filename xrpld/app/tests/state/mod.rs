@@ -36,3 +36,6 @@ mod transactor_dispatcher;
 
 #[path = "sync_350_flow.rs"]
 mod sync_350_flow;
+
+#[path = "sync_dec2_ledger.rs"]
+mod sync_dec2_ledger;

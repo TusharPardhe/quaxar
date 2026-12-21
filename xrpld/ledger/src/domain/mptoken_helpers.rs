@@ -545,7 +545,8 @@ fn require_auth_asset_with_depth(
     }
 }
 
-fn require_auth_iou(
+/// rippled `requireAuth(ReadView, Issue, AccountID, AuthType)`.
+pub(crate) fn require_auth_iou(
     view: &dyn ReadView,
     issue: Issue,
     account: &AccountID,

@@ -7,10 +7,22 @@ use crate::known_formats::{KnownFormatItem, KnownFormats, KnownFormatsError};
 use crate::sfield::get_field_by_symbol;
 use crate::so_template::{SOEStyle, SOElement, SOTemplate};
 
+/// rippled `DeletionBlocker` (#8869): whether a ledger entry blocks deletion
+/// of the account that owns it. `No` means the entry is owned but does not
+/// block, either because AccountDelete removes it or because it is not an
+/// obligation. `Unowned` means no account owns the entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DeletionBlocker {
+    Yes,
+    No,
+    Unowned,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LedgerFormatMetadata {
     pub tag_name: &'static str,
     pub rpc_name: &'static str,
+    pub deletion_blocker: DeletionBlocker,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +43,7 @@ pub(crate) struct LedgerFormatSpecInit {
     value: u16,
     name: &'static str,
     rpc_name: &'static str,
+    deletion_blocker: DeletionBlocker,
     field_specs: &'static [LedgerFormatFieldSpec],
 }
 
@@ -50,6 +63,7 @@ impl LedgerFormats {
                 LedgerFormatMetadata {
                     tag_name: spec.tag_name,
                     rpc_name: spec.rpc_name,
+                    deletion_blocker: spec.deletion_blocker,
                 },
             )?;
         }
@@ -85,6 +99,13 @@ impl LedgerFormats {
         name: &str,
     ) -> Option<&KnownFormatItem<LedgerEntryType, LedgerFormatMetadata>> {
         self.formats.find_by_name(name)
+    }
+
+    /// The `DeletionBlocker` of a ledger entry type from rippled's
+    /// `ledger_entries.macro`, or `None` for a type rippled does not define.
+    pub fn deletion_blocker(&self, type_: LedgerEntryType) -> Option<DeletionBlocker> {
+        self.find_by_type(type_)
+            .map(|item| item.metadata().deletion_blocker)
     }
 
     pub fn iter(

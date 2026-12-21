@@ -224,7 +224,7 @@ pub use feature::{
     feature_single_asset_vault, feature_smart_escrow, feature_confidential_mpt_key_rotation, feature_sponsor, feature_token_escrow,
     feature_universal_number, feature_xrp_fees, fix_ammv1_1, fix_ammv1_3,
     fix_cleanup_3_1_3, fix_cleanup_3_2_0, fix_cleanup_3_3_0,
-    fix_batch_v1_2, fix_cleanup_3_4_0, fix_cleanup_3_5_0, fix_enforce_nftoken_trustline_v2, fix_inner_obj_template,
+    fix_batch_v1_2, fix_cleanup_3_4_0, fix_cleanup_3_5_0, fix_cleanup_3_6_0, fix_enforce_nftoken_trustline_v2, fix_inner_obj_template,
     fix_inner_obj_template2, fix_mpt_delivered_amount, fix_nftoken_page_links, fix_previous_txn_id,
     fix_token_escrow_v1, registered_feature, registered_feature_supported,
     registered_feature_supported_with_confidential_crypto,
@@ -293,7 +293,7 @@ pub use ledger_entry_codec::{
     encode_constructor_ledger_entry, encode_fee_settings_entry, encode_ledger_hashes_entry,
     encode_negative_unl_entry, make_constructor_fee_settings_entry,
 };
-pub use ledger_entry_formats::{LedgerFormatMetadata, LedgerFormats};
+pub use ledger_entry_formats::{DeletionBlocker, LedgerFormatMetadata, LedgerFormats};
 pub use ledger_formats::*;
 pub use ledger_header::{
     LEDGER_HEADER_WIRE_SIZE, LEDGER_HEADER_WITH_HASH_WIRE_SIZE, LedgerHeader,
@@ -341,7 +341,7 @@ pub use protocol::{
     MAX_CREDENTIAL_URI_LENGTH, MAX_CREDENTIALS_ARRAY_SIZE, MAX_DATA_PAYLOAD_LENGTH,
     MAX_DELETABLE_AMM_TRUST_LINES, MAX_DELETABLE_DIR_ENTRIES, MAX_DELETABLE_TOKEN_OFFER_ENTRIES,
     MAX_DID_DATA_LENGTH, MAX_DID_DOCUMENT_LENGTH, MAX_DID_URI_LENGTH, MAX_DOMAIN_LENGTH,
-    MAX_LAST_UPDATE_TIME_DELTA, MAX_MP_TOKEN_AMOUNT as PROTOCOL_MAX_MP_TOKEN_AMOUNT,
+    MAX_LAST_UPDATE_TIME_DELTA, MAX_PERSISTENT_DELETES, MAX_MP_TOKEN_AMOUNT as PROTOCOL_MAX_MP_TOKEN_AMOUNT,
     MAX_MP_TOKEN_METADATA_LENGTH, MAX_ORACLE_DATA_SERIES, MAX_ORACLE_PROVIDER,
     MAX_ORACLE_SYMBOL_CLASS, MAX_ORACLE_URI, MAX_PERMISSIONED_DOMAIN_CREDENTIALS_ARRAY_SIZE,
     MAX_PRICE_SCALE, MAX_TOKEN_OFFER_CANCEL_COUNT, MAX_TOKEN_URI_LENGTH, MAX_TRANSFER_FEE,

@@ -437,6 +437,8 @@ fn preclaim_account_delete<V: ReadView>(view: &V, tx: &STTx) -> Result<Ter, Ter>
             if directory_keys.is_empty() {
                 return Ok(Ter::TES_SUCCESS);
             }
+            let fix_cleanup_3_6_0 = view.rules().enabled(&protocol::fix_cleanup_3_6_0());
+            let formats = protocol::LedgerFormats::get_instance();
             let mut entries = Vec::new();
             for key in directory_keys {
                 let disposition = match view
@@ -444,23 +446,18 @@ fn preclaim_account_delete<V: ReadView>(view: &V, tx: &STTx) -> Result<Ter, Ter>
                     .map_err(|_| view_error())?
                 {
                     None => AccountDeleteDirectoryEntryDisposition::MissingObject,
-                    Some(sle)
-                        if matches!(
-                            sle.get_type(),
-                            protocol::LedgerEntryType::Offer
-                                | protocol::LedgerEntryType::SignerList
-                                | protocol::LedgerEntryType::Ticket
-                                | protocol::LedgerEntryType::DepositPreauth
-                                | protocol::LedgerEntryType::NFTokenOffer
-                                | protocol::LedgerEntryType::DID
-                                | protocol::LedgerEntryType::Oracle
-                                | protocol::LedgerEntryType::Credential
-                                | protocol::LedgerEntryType::Delegate
-                        ) =>
-                    {
-                        AccountDeleteDirectoryEntryDisposition::Deletable
-                    }
-                    Some(_) => AccountDeleteDirectoryEntryDisposition::Undeletable,
+                    // rippled #8869: the deletion blocker of each type comes
+                    // from ledger_entries.macro. `No` entries are the ones
+                    // AccountDelete removes (nonObligationDeleter).
+                    Some(sle) => match formats.deletion_blocker(sle.get_type()) {
+                        Some(protocol::DeletionBlocker::No) => {
+                            AccountDeleteDirectoryEntryDisposition::Deletable
+                        }
+                        Some(protocol::DeletionBlocker::Unowned) if fix_cleanup_3_6_0 => {
+                            AccountDeleteDirectoryEntryDisposition::UnownedObject
+                        }
+                        _ => AccountDeleteDirectoryEntryDisposition::Undeletable,
+                    },
                 };
                 entries.push(disposition);
             }
@@ -1437,6 +1434,75 @@ mod tests {
         root.set_field_u32(sf("sfFlags"), flags);
         root.set_field_u32(sf("sfSequence"), 1);
         (keylet.key, Arc::new(root))
+    }
+
+    /// rippled 925013d952 (#8869): the directory scan takes each entry's
+    /// `DeletionBlocker` from ledger_entries.macro. An unowned entry (here a
+    /// FeeSettings) in an owner directory is tecINTERNAL under
+    /// fixCleanup3_6_0 and tecHAS_OBLIGATIONS before it.
+    #[test]
+    fn account_delete_unowned_directory_entry_is_internal_with_fix_cleanup_3_6_0() {
+        let source = account(0x31);
+        let destination = account(0x32);
+        let child = Uint256::from_array([0xC1; 32]);
+        for (child_type, fix, expected) in [
+            (
+                protocol::LedgerEntryType::FeeSettings,
+                true,
+                Ter::TEC_INTERNAL,
+            ),
+            (
+                protocol::LedgerEntryType::FeeSettings,
+                false,
+                Ter::TEC_HAS_OBLIGATIONS,
+            ),
+            (
+                protocol::LedgerEntryType::Check,
+                true,
+                Ter::TEC_HAS_OBLIGATIONS,
+            ),
+            (protocol::LedgerEntryType::Ticket, true, Ter::TES_SUCCESS),
+        ] {
+            let mut view = MockView {
+                header: LedgerHeader {
+                    seq: 1_000,
+                    ..LedgerHeader::default()
+                },
+                rules: if fix {
+                    Rules::new([protocol::fix_cleanup_3_6_0()])
+                } else {
+                    Rules::default()
+                },
+                ..MockView::default()
+            };
+            for who in [source, destination] {
+                let (key, root) = account_root(who, 0);
+                view.entries.insert(key, root);
+            }
+            let dir =
+                protocol::owner_dir_keylet(basics::base_uint::Uint160::from_void(source.data()));
+            let mut page = STLedgerEntry::new(dir);
+            page.set_field_v256(
+                sf("sfIndexes"),
+                protocol::STVector256::from_values(sf("sfIndexes"), vec![child]),
+            );
+            view.entries.insert(dir.key, Arc::new(page));
+            view.entries.insert(
+                child,
+                Arc::new(STLedgerEntry::from_type_and_key(child_type, child)),
+            );
+
+            assert_eq!(
+                run_read_view_preclaim(
+                    &view,
+                    &account_delete(source, destination),
+                    TxType::ACCOUNT_DELETE,
+                    ApplyFlags::NONE,
+                ),
+                Some(expected),
+                "{child_type:?} fixCleanup3_6_0={fix}"
+            );
+        }
     }
 
     #[test]

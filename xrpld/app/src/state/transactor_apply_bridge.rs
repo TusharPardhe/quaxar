@@ -1141,6 +1141,8 @@ pub(crate) fn delete_empty_amm_owner_entries<V: ApplyView>(
                 if res != Ter::TES_SUCCESS {
                     return res;
                 }
+                // rippled #8739 deleteAMMTrustLines: a persistent delete.
+                view.mark_persistent(key);
             }
             _ => return Ter::TEC_INTERNAL,
         }
