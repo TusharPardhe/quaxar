@@ -176,6 +176,10 @@ impl<'a> SleView<'a> {
             let b2 = data[pos + 1] as usize;
             let b3 = data[pos + 2] as usize;
             let len = 12481 + ((b1 - 241) * 65536) + (b2 * 256) + b3;
+            // rippled 3.5.0 e20f448a71: a length the encoder cannot write.
+            if len > 918_744 {
+                return None;
+            }
             Some(3 + len)
         } else {
             None
@@ -208,5 +212,21 @@ impl<'a> SleView<'a> {
             pos += Self::field_data_length(data, pos, type_id)?;
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SleView;
+
+    // rippled 3.5.0 e20f448a71: a 3-byte length past 918,744 is refused.
+    #[test]
+    fn decode_vl_length_refuses_lengths_the_encoder_cannot_write() {
+        assert_eq!(
+            SleView::decode_vl_length(&[254, 212, 23], 0),
+            Some(3 + 918_744)
+        );
+        assert_eq!(SleView::decode_vl_length(&[254, 212, 24], 0), None);
+        assert_eq!(SleView::decode_vl_length(&[254, 255, 255], 0), None);
     }
 }

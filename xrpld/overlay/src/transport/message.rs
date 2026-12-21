@@ -1328,6 +1328,167 @@ mod tests {
         assert_eq!(handler.messages, 1);
     }
 
+    // rippled b407668ebc: a message that carries unknown fields, at the top
+    // level and in each nested message, parses to one with the known fields
+    // intact and the unknown ones gone, over both the plain and the
+    // compressed path.
+    fn unknown_field_junk() -> Vec<u8> {
+        use prost::encoding::{WireType, encode_key, encode_varint};
+        let mut junk = Vec::new();
+        encode_key(2047, WireType::Varint, &mut junk);
+        encode_varint(0xBAD_C0DE, &mut junk);
+        encode_key(2048, WireType::LengthDelimited, &mut junk);
+        encode_varint(1000, &mut junk);
+        junk.extend(std::iter::repeat_n(b'x', 1000));
+        junk
+    }
+
+    /// `parent` without its children, then each child under `field` with junk
+    /// appended, then junk for the parent itself.
+    fn with_junk<P: prost::Message, C: prost::Message>(
+        parent: &P,
+        field: u32,
+        children: &[C],
+    ) -> Vec<u8> {
+        use prost::encoding::{WireType, encode_key, encode_varint};
+        let mut bytes = parent.encode_to_vec();
+        for child in children {
+            let mut child_bytes = child.encode_to_vec();
+            child_bytes.extend(unknown_field_junk());
+            encode_key(field, WireType::LengthDelimited, &mut bytes);
+            encode_varint(child_bytes.len() as u64, &mut bytes);
+            bytes.extend(child_bytes);
+        }
+        bytes.extend(unknown_field_junk());
+        bytes
+    }
+
+    fn decode_with_junk(
+        message_type: ProtocolMessageType,
+        payload: &[u8],
+        compressed: bool,
+    ) -> ProtocolPayload {
+        let frame = if compressed {
+            let packed = lz4_flex::block::compress(payload);
+            assert!(packed.len() < payload.len());
+            let mut frame = compressed_header(
+                packed.len() as u32,
+                message_type as u16,
+                payload.len() as u32,
+            );
+            frame.extend(packed);
+            frame
+        } else {
+            let mut frame = plain_header(payload.len() as u32, message_type as u16);
+            frame.extend(payload);
+            frame
+        };
+        let decoded = decode_protocol_message(&frame, compressed).expect("decodes");
+        assert_eq!(decoded.rejection, None);
+        decoded.message.expect("a message").payload
+    }
+
+    #[test]
+    fn unknown_fields_are_trimmed_and_known_fields_kept() {
+        use prost::Message as _;
+
+        let get_ledger = super::TmGetLedger {
+            itype: 2,
+            ltype: Some(1),
+            ledger_hash: Some(vec![0xAB; 32]),
+            ledger_seq: Some(77),
+            node_i_ds: vec![vec![0; 33], vec![1; 33]],
+            request_cookie: Some(9),
+            query_type: None,
+            query_depth: Some(2),
+        };
+        let payload = with_junk::<_, wire::TmLedgerNode>(&get_ledger, 0, &[]);
+        assert!(payload.len() > get_ledger.encoded_len() + 1000);
+        let ProtocolPayload::GetLedger(parsed) =
+            decode_with_junk(ProtocolMessageType::MtGetLedger, &payload, false)
+        else {
+            panic!("not a TMGetLedger");
+        };
+        assert_eq!(parsed.encode_to_vec(), get_ledger.encode_to_vec());
+
+        let endpoints = super::TmEndpoints {
+            version: 2,
+            endpoints_v2: (0..10)
+                .map(|i| wire::tm_endpoints::TmEndpointv2 {
+                    endpoint: format!("10.0.0.{i}:51235"),
+                    hops: i,
+                })
+                .collect(),
+        };
+        let bare = super::TmEndpoints {
+            endpoints_v2: Vec::new(),
+            ..endpoints.clone()
+        };
+        let payload = with_junk(&bare, 3, &endpoints.endpoints_v2);
+        assert!(payload.len() > endpoints.encoded_len() + 1000 * 11);
+        let ProtocolPayload::Endpoints(parsed) =
+            decode_with_junk(ProtocolMessageType::MtEndpoints, &payload, false)
+        else {
+            panic!("not a TMEndpoints");
+        };
+        assert_eq!(parsed.encode_to_vec(), endpoints.encode_to_vec());
+
+        let get_objects = super::TmGetObjectByHash {
+            r#type: 4,
+            query: true,
+            ledger_hash: Some(vec![0xCD; 32]),
+            fat: None,
+            objects: (0..20u8)
+                .map(|i| wire::TmIndexedObject {
+                    hash: Some(vec![i; 32]),
+                    node_id: None,
+                    index: None,
+                    data: None,
+                    ledger_seq: Some(u32::from(i)),
+                })
+                .collect(),
+        };
+        let bare = super::TmGetObjectByHash {
+            objects: Vec::new(),
+            ..get_objects.clone()
+        };
+        let payload = with_junk(&bare, 6, &get_objects.objects);
+        let ProtocolPayload::GetObjects(parsed) =
+            decode_with_junk(ProtocolMessageType::MtGetObjects, &payload, false)
+        else {
+            panic!("not a TMGetObjectByHash");
+        };
+        assert_eq!(parsed.encode_to_vec(), get_objects.encode_to_vec());
+
+        // A large, repetitive TMLedgerData compresses, so it takes the
+        // decompression path.
+        let ledger_data = super::TmLedgerData {
+            ledger_hash: vec![0xEF; 32],
+            ledger_seq: 5,
+            r#type: 2,
+            nodes: (0..500u32)
+                .map(|i| wire::TmLedgerNode {
+                    nodedata: vec![(i % 251) as u8; 100],
+                    nodeid: Some(vec![(i % 7) as u8; 33]),
+                    reference: None,
+                })
+                .collect(),
+            request_cookie: Some(3),
+            error: None,
+        };
+        let bare = super::TmLedgerData {
+            nodes: Vec::new(),
+            ..ledger_data.clone()
+        };
+        let payload = with_junk(&bare, 4, &ledger_data.nodes);
+        let ProtocolPayload::LedgerData(parsed) =
+            decode_with_junk(ProtocolMessageType::MtLedgerData, &payload, true)
+        else {
+            panic!("not a TMLedgerData");
+        };
+        assert_eq!(parsed.encode_to_vec(), ledger_data.encode_to_vec());
+    }
+
     #[test]
     fn a_compressed_frame_is_scanned_after_it_is_inflated() {
         // 17 unknown fields compress well; the scan sees the inflated bytes.

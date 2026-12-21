@@ -245,3 +245,32 @@ fn protocol_validation_unique_id_hashes_after_the_validation_prefix() {
         protocol::sha512_half(&serialized)
     );
 }
+
+// rippled 3.5.0 e20f448a71, covered by ed272d32d3: is_valid re-serializes the
+// signed fields, which fails on a field too long to encode. It reports the
+// validation invalid instead of panicking, and does not remember that, so the
+// same object verifies once it can be serialized again.
+#[test]
+fn protocol_stvalidation_is_valid_absorbs_a_serialization_failure_without_remembering_it() {
+    let serialized = signed_for_order_tests().get_serialized();
+    let mut iter = protocol::SerialIter::new(&serialized);
+    let mut validation =
+        STValidation::from_serial_iter(&mut iter, calc_node_id, false).expect("round trip");
+
+    let entries = protocol::Serializer::MAX_VALUE_OF_LENGTH_FOR_3_BYTE_HEADER / 32 + 1;
+    let amendments = get_field_by_symbol("sfAmendments");
+    validation.set_field_v256(
+        amendments,
+        protocol::STVector256::from_values(amendments, vec![hash(1); entries]),
+    );
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || validation.get_signing_hash()
+        ))
+        .is_err()
+    );
+
+    assert!(!validation.is_valid());
+    validation.make_field_absent(amendments);
+    assert!(validation.is_valid());
+}

@@ -215,3 +215,72 @@ fn serializer_sha512_half_and_chop_match_cpp_behavior() {
     assert_eq!(serializer, b"ab".to_vec());
     assert!(!serializer.chop(3));
 }
+
+// rippled 3.5.0 e20f448a71, covered by ed272d32d3: a 3-byte header can state
+// up to 929,984 bytes, but the encoder writes at most 918,744. Every decoder
+// refuses the rest, so every accepted length can be written back.
+const DECODE_3_BYTE_TOO_LARGE: &str = "decodeVLLength 3 byte: length is too large to re-encode";
+
+#[test]
+fn serializer_decode_vl_length_refuses_lengths_the_encoder_cannot_write() {
+    for (b1, b2, b3) in [(254, 212, 24), (254, 255, 255)] {
+        let refused = catch_unwind(AssertUnwindSafe(|| {
+            Serializer::decode_vl_length_3(b1, b2, b3)
+        }))
+        .expect_err("a length past 918,744 is refused");
+        assert_eq!(panic_message(refused), DECODE_3_BYTE_TOO_LARGE);
+    }
+
+    let last_good = [254u8, 212, 23];
+    assert_eq!(SerialIter::new(&last_good).get_vl_data_length(), 918_744);
+    let first_bad = [254u8, 212, 24];
+    let refused = catch_unwind(AssertUnwindSafe(|| {
+        SerialIter::new(&first_bad).get_vl_data_length()
+    }))
+    .expect_err("get_vl_data_length refuses it");
+    assert_eq!(panic_message(refused), DECODE_3_BYTE_TOO_LARGE);
+
+    // A field decode reaches the same check.
+    let refused = catch_unwind(AssertUnwindSafe(|| {
+        protocol::STVector256::from_serial_iter(
+            &mut SerialIter::new(&first_bad),
+            protocol::get_field_by_symbol("sfAmendments"),
+        )
+    }))
+    .expect_err("an STVector256 with that length is refused");
+    assert_eq!(panic_message(refused), DECODE_3_BYTE_TOO_LARGE);
+
+    // Each first byte above the 1-byte range is not a length by itself.
+    for b1 in [193, 240, 241, 254, 255] {
+        let refused = catch_unwind(AssertUnwindSafe(|| Serializer::decode_vl_length_1(b1)))
+            .expect_err("not a 1-byte length");
+        assert_eq!(
+            panic_message(refused),
+            "decodeVLLength 1 byte: first byte is not a length"
+        );
+    }
+}
+
+#[test]
+fn serializer_add_vl_round_trips_at_each_header_boundary() {
+    let cases: [(usize, &[u8]); 8] = [
+        (0, &[0]),
+        (1, &[1]),
+        (192, &[192]),
+        (193, &[193, 0]),
+        (12_480, &[240, 255]),
+        (12_481, &[241, 0, 0]),
+        (20_000, &[241, 29, 95]),
+        (918_744, &[254, 212, 23]),
+    ];
+    for (length, header) in cases {
+        let payload: Vec<u8> = (0..length).map(|i| i as u8).collect();
+        let mut serializer = Serializer::default();
+        serializer.add_vl(&payload);
+        assert_eq!(serializer.size(), header.len() + length, "{length}");
+        assert_eq!(&serializer.data()[..header.len()], header, "{length}");
+        let mut iter = SerialIter::new(serializer.data());
+        assert_eq!(iter.get_vl(), payload, "{length}");
+        assert!(iter.empty(), "{length}");
+    }
+}

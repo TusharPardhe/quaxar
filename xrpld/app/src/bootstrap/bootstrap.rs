@@ -4112,8 +4112,12 @@ where
             break;
         }
         let mut data = Vec::new();
+        // The reply has room for this many more nodes, so the map stops
+        // collecting there (rippled 53010d7515). The soft cap check above
+        // keeps the difference positive.
+        let max_nodes = HARD_MAX_REPLY_NODES - nodes.len();
         if map
-            .get_node_fat(*node_id, &mut data, fat_leaves, depth, fetch)
+            .get_node_fat_capped(*node_id, &mut data, fat_leaves, depth, max_nodes, fetch)
             .is_ok()
         {
             for (nid, ndata) in data {

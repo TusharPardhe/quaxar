@@ -2255,6 +2255,31 @@ impl SyncTree {
         )
     }
 
+    /// [`Self::get_node_fat`] with rippled's `maxNodes` cap (53010d7515).
+    pub fn get_node_fat_capped<F>(
+        &self,
+        wanted: SHAMapNodeId,
+        data: &mut Vec<(SHAMapNodeId, Blob)>,
+        fat_leaves: bool,
+        depth: u32,
+        max_nodes: usize,
+        fetch: &mut F,
+    ) -> Result<bool, TraversalError>
+    where
+        F: FnMut(SHAMapHash) -> Option<SharedIntrusive<SHAMapTreeNode>>,
+    {
+        get_node_fat_capped(
+            &self.root,
+            wanted,
+            data,
+            fat_leaves,
+            depth,
+            max_nodes,
+            self.backed,
+            fetch,
+        )
+    }
+
     pub fn get_node_fat_with_family<CLOCK, S, C, F, MR, NS>(
         &self,
         wanted: SHAMapNodeId,
@@ -2276,6 +2301,36 @@ impl SyncTree {
             data,
             fat_leaves,
             depth,
+            self.backed,
+            family,
+        )
+    }
+
+    /// [`Self::get_node_fat_with_family`] with rippled's `maxNodes` cap
+    /// (53010d7515).
+    pub fn get_node_fat_with_family_capped<CLOCK, S, C, F, MR, NS>(
+        &self,
+        wanted: SHAMapNodeId,
+        data: &mut Vec<(SHAMapNodeId, Blob)>,
+        fat_leaves: bool,
+        depth: u32,
+        max_nodes: usize,
+        family: &SHAMapFamily<CLOCK, S, C, F, MR, NS>,
+    ) -> Result<bool, TraversalError>
+    where
+        CLOCK: CacheClock,
+        S: BuildHasher + Clone,
+        C: FullBelowCache,
+        F: SHAMapNodeFetcher,
+        MR: MissingNodeReporter,
+    {
+        get_node_fat_with_family_capped(
+            &self.root,
+            wanted,
+            data,
+            fat_leaves,
+            depth,
+            max_nodes,
             self.backed,
             family,
         )
@@ -4471,6 +4526,37 @@ pub fn get_node_fat<F>(
 where
     F: FnMut(SHAMapHash) -> Option<SharedIntrusive<SHAMapTreeNode>>,
 {
+    get_node_fat_capped(
+        root,
+        wanted,
+        data,
+        fat_leaves,
+        depth,
+        usize::MAX,
+        backed,
+        fetch,
+    )
+}
+
+/// `SHAMap::getNodeFat` with its `maxNodes` cap (rippled 53010d7515): the
+/// walk appends to `data` until it holds `max_nodes` nodes, counting the
+/// ones it held at the call, so a reply stays bounded however the tree
+/// below `wanted` fans out. Returns `true` when `wanted` exists even if
+/// `data` had no room for a node.
+#[allow(clippy::too_many_arguments)]
+pub fn get_node_fat_capped<F>(
+    root: &SharedIntrusive<SHAMapTreeNode>,
+    wanted: SHAMapNodeId,
+    data: &mut Vec<(SHAMapNodeId, Blob)>,
+    fat_leaves: bool,
+    depth: u32,
+    max_nodes: usize,
+    backed: bool,
+    fetch: &mut F,
+) -> Result<bool, TraversalError>
+where
+    F: FnMut(SHAMapHash) -> Option<SharedIntrusive<SHAMapTreeNode>>,
+{
     let mut node = root.clone();
     let mut node_id = SHAMapNodeId::default();
 
@@ -4496,7 +4582,11 @@ where
     }
 
     let mut stack = vec![(node, node_id, depth)];
-    while let Some((node, node_id, depth)) = stack.pop() {
+    // The reply stops growing at max_nodes, counting what `data` already holds.
+    while data.len() < max_nodes {
+        let Some((node, node_id, depth)) = stack.pop() else {
+            break;
+        };
         data.push((
             node_id,
             node.serialize_for_wire()
@@ -4513,6 +4603,9 @@ where
         }
 
         for branch in 0..BRANCH_FACTOR {
+            if data.len() >= max_nodes {
+                break;
+            }
             if node.is_empty_branch(branch) {
                 continue;
             }
@@ -4554,6 +4647,35 @@ where
     S: BuildHasher + Clone,
     F: SHAMapNodeFetcher,
 {
+    get_node_fat_with_family_capped(
+        root,
+        wanted,
+        data,
+        fat_leaves,
+        depth,
+        usize::MAX,
+        backed,
+        family,
+    )
+}
+
+/// [`get_node_fat_capped`] reading through a [`SHAMapFamily`].
+#[allow(clippy::too_many_arguments)]
+pub fn get_node_fat_with_family_capped<CLOCK, S, C, F, MR, NS>(
+    root: &SharedIntrusive<SHAMapTreeNode>,
+    wanted: SHAMapNodeId,
+    data: &mut Vec<(SHAMapNodeId, Blob)>,
+    fat_leaves: bool,
+    depth: u32,
+    max_nodes: usize,
+    backed: bool,
+    family: &SHAMapFamily<CLOCK, S, C, F, MR, NS>,
+) -> Result<bool, TraversalError>
+where
+    CLOCK: CacheClock,
+    S: BuildHasher + Clone,
+    F: SHAMapNodeFetcher,
+{
     let mut node = root.clone();
     let mut node_id = SHAMapNodeId::default();
 
@@ -4585,7 +4707,11 @@ where
     }
 
     let mut stack = vec![(node, node_id, depth)];
-    while let Some((node, node_id, depth)) = stack.pop() {
+    // The reply stops growing at max_nodes, counting what `data` already holds.
+    while data.len() < max_nodes {
+        let Some((node, node_id, depth)) = stack.pop() else {
+            break;
+        };
         data.push((
             node_id,
             node.serialize_for_wire()
@@ -4602,6 +4728,9 @@ where
         }
 
         for branch in 0..BRANCH_FACTOR {
+            if data.len() >= max_nodes {
+                break;
+            }
             if node.is_empty_branch(branch) {
                 continue;
             }
@@ -4866,8 +4995,8 @@ mod tests {
     use super::{
         DeferredMissingNodeScan, DeferredSyncRead, MissingNodeRef, SHAMapAddNode,
         SHAMapMissingNode, SHAMapSyncFilter, SHAMapType, SyncState, SyncTree,
-        enqueue_deferred_resumes, get_missing_nodes, get_node_fat, process_deferred_sync_reads,
-        walk_map, walk_map_parallel,
+        enqueue_deferred_resumes, get_missing_nodes, get_node_fat, get_node_fat_capped,
+        process_deferred_sync_reads, walk_map, walk_map_parallel,
     };
     use crate::family::{
         FullBelowCache, MissingNodeReporter, NullFullBelowCache, NullMissingNodeReporter,
@@ -6631,6 +6760,86 @@ mod tests {
                 .get_child_node_id(4)
                 .expect("child id should exist")
         );
+    }
+
+    /// A root with 16 inner children of 2 leaves each: an uncapped depth-2
+    /// walk returns 1 + 16 + 32 = 49 nodes.
+    fn wide_fat_tree() -> basics::intrusive_pointer::SharedIntrusive<SHAMapTreeNode> {
+        let root = SHAMapTreeNode::new_inner(1);
+        for branch in 0..16usize {
+            let inner = SHAMapTreeNode::new_inner(1);
+            for (slot, leaf_branch) in [3usize, 9].into_iter().enumerate() {
+                let key = sample_uint256_with_prefix(
+                    ((branch as u8) << 4) | leaf_branch as u8,
+                    slot as u8,
+                );
+                let leaf = SHAMapTreeNode::new_leaf(
+                    SHAMapNodeType::AccountState,
+                    SHAMapItem::new(key, vec![branch as u8; 12]),
+                    0,
+                );
+                inner.set_child_hash(leaf_branch, leaf.get_hash());
+                inner.share_child(leaf_branch, &leaf);
+            }
+            inner.update_hash_deep();
+            root.set_child_hash(branch, inner.get_hash());
+            root.share_child(branch, &inner);
+        }
+        root.update_hash_deep();
+        root
+    }
+
+    // rippled 53010d7515: a reply holds at most max_nodes nodes however the
+    // tree fans out, the nodes held at the call count toward that, and the
+    // cut is a prefix of the uncapped reply.
+    #[test]
+    fn get_node_fat_capped_does_not_grow_past_max_nodes() {
+        const CAP: usize = 5;
+        let root = wide_fat_tree();
+        let mut whole = Vec::new();
+        assert!(
+            get_node_fat(
+                &root,
+                SHAMapNodeId::default(),
+                &mut whole,
+                true,
+                2,
+                false,
+                &mut |_| { None }
+            )
+            .expect("uncapped walk")
+        );
+        assert_eq!(whole.len(), 49);
+
+        for (held, max_nodes, expected) in
+            [(0, CAP, CAP), (2, CAP, CAP), (CAP, CAP, CAP), (0, 0, 0)]
+        {
+            let held_nodes: Vec<_> = (0..held)
+                .map(|i| (SHAMapNodeId::default(), vec![i as u8]))
+                .collect();
+            let mut data = held_nodes.clone();
+            let found = get_node_fat_capped(
+                &root,
+                SHAMapNodeId::default(),
+                &mut data,
+                true,
+                2,
+                max_nodes,
+                false,
+                &mut |_| None,
+            )
+            .expect("capped walk");
+            assert!(found, "held {held} cap {max_nodes}");
+            assert_eq!(data.len(), expected, "held {held} cap {max_nodes}");
+            assert_eq!(
+                &data[..held.min(expected)],
+                &held_nodes[..held.min(expected)]
+            );
+            assert_eq!(
+                &data[held.min(expected)..],
+                &whole[..expected - held.min(expected)]
+            );
+        }
     }
 
     #[test]
