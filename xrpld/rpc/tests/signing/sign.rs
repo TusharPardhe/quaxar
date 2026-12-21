@@ -19,10 +19,13 @@ const GENESIS: &str = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
 const DESTINATION: &str = "rPMh7Pi9ct699iZUTWaytJUoHcJ7cgyziK";
 
 fn standalone_app() -> ApplicationRoot {
-    let options = ApplicationRootOptions {
+    standalone_app_with(ApplicationRootOptions {
         standalone: true,
         ..ApplicationRootOptions::default()
-    };
+    })
+}
+
+fn standalone_app_with(options: ApplicationRootOptions) -> ApplicationRoot {
     let app = ApplicationRoot::with_options(options).expect("app");
     // Mainnet fees: base 10 drops.
     let config = LedgerConfig {
@@ -136,6 +139,42 @@ fn fee_is_the_current_network_fee() {
     let tx = tx_json(&result);
     assert_eq!(tx.get("Fee"), Some(&json!(expected.to_string())));
     assert_eq!(tx.get("Sequence"), Some(&json!(1u64)));
+}
+
+/// rippled #8725 (JSONRPC_test): when autofill cannot calculate a fee for
+/// the transaction, the fallback and the `fee_mult_max` / `fee_div_max`
+/// limit use the open ledger's base fee, not the configured reference fee.
+#[test]
+fn fee_fallback_is_the_ledger_base_fee_not_the_reference_fee() {
+    let options = ApplicationRootOptions {
+        standalone: true,
+        fee_setup: app::FeeSetup {
+            reference_fee: protocol::XRPAmount::from_drops(1_000),
+            ..app::FeeSetup::default()
+        },
+        ..ApplicationRootOptions::default()
+    };
+    let app = standalone_app_with(options);
+    assert_eq!(app.reference_fee_drops(), 1_000);
+
+    // An unknown field makes the transaction unparseable, so no base fee can
+    // be calculated for it.
+    let unparseable = || payment(&[("NotAField", json!("1"))]);
+    let error = sign(
+        &app,
+        &request(
+            unparseable(),
+            &[("fee_mult_max", json!(1u64)), ("fee_div_max", json!(2u64))],
+        ),
+    )
+    .unwrap_err();
+    assert_eq!(
+        error,
+        RpcStatus::with_message(
+            RpcErrorCode::HighFee,
+            "Fee of 10 exceeds the requested tx limit of 5"
+        )
+    );
 }
 
 #[test]
