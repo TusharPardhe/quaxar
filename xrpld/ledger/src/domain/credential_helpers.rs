@@ -392,7 +392,13 @@ pub fn verify_valid_domain(
             && check_expired(&sle_cred, close_time)
         {
             found_expired = true;
+            let key = *sle_cred.key();
             let result = delete_sle(view, sle_cred)?;
+            // rippled #8739 removeExpired: delete expired credentials even if
+            // the transaction fails (a persistent delete).
+            if protocol::is_tes_success(result) {
+                view.mark_persistent(key);
+            }
             // Before fixCleanup3_1_3, removeExpired reported the expired
             // credential even when deletion failed. Preserve that replay
             // behavior; the amendment makes the deletion failure observable.
@@ -441,7 +447,12 @@ pub fn cleanup_expired_credentials(tx: &STTx, view: &mut dyn ApplyView) -> Resul
                 && check_expired(&sle_cred, close_time)
             {
                 found_expired = true;
+                let key = *sle_cred.key();
                 let result = delete_sle(view, sle_cred)?;
+                // rippled #8739 removeExpired: a persistent delete.
+                if protocol::is_tes_success(result) {
+                    view.mark_persistent(key);
+                }
                 // See verify_valid_domain: deletion errors were ignored until
                 // fixCleanup3_1_3, even though the credential was expired.
                 if view.rules().enabled(&protocol::fix_cleanup_3_1_3())

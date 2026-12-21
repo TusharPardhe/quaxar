@@ -4635,3 +4635,52 @@ fn invariant_amm_bid_lp_token_floor_is_gated_on_fix_cleanup_3_5_0() {
         }
     }
 }
+
+/// rippled #8953 (bb69e2d6d0): a paired COA/OutstandingAmount increase
+/// satisfies the conservation identity, so only the fixCleanup3_6_0
+/// no-increase check catches it.
+#[test]
+fn invariant_rejects_outstanding_increase_when_coa_changes_under_cleanup_3_6_0() {
+    for tx_type in [
+        TxType::CONFIDENTIAL_MPT_CONVERT,
+        TxType::CONFIDENTIAL_MPT_CLAWBACK,
+    ] {
+        for fix in [false, true] {
+            let mut features = vec![
+                feature_id("fixCleanup3_2_0"),
+                protocol::fix_cleanup_3_5_0(),
+                feature_id("MPTokensV2"),
+            ];
+            if fix {
+                features.push(protocol::fix_cleanup_3_6_0());
+            }
+            let mut ledger = test_ledger();
+            ledger.set_rules(Rules::new(features));
+            let base = Arc::new(ledger);
+            let mut parent = Sandbox::new(base, ApplyFlags::default());
+            let issuer = acct(0x61);
+            let mut issuance =
+                mpt_issuance_entry(issuer, 1, 100, protocol::lsfMPTCanHoldConfidentialBalance);
+            issuance.set_field_u64(sf("sfConfidentialOutstandingAmount"), 50);
+            parent
+                .insert(Arc::new(issuance.clone()))
+                .expect("insert issuance");
+
+            let mut flow = FlowSandbox::new(&mut parent);
+            issuance.set_field_u64(sf("sfConfidentialOutstandingAmount"), 60);
+            issuance.set_field_u64(sf("sfOutstandingAmount"), 110);
+            flow.update(Arc::new(issuance)).expect("update issuance");
+
+            let expected = if fix {
+                Ter::TEC_INVARIANT_FAILED
+            } else {
+                Ter::TES_SUCCESS
+            };
+            assert_eq!(
+                check_invariants(&flow, tx_type, Ter::TES_SUCCESS, XRPAmount::from_drops(0)),
+                expected,
+                "tx={tx_type:?} fixCleanup3_6_0={fix}"
+            );
+        }
+    }
+}

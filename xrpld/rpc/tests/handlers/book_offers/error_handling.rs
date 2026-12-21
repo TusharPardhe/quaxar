@@ -10,7 +10,37 @@ fn book_offers_rejects_busy_missing_invalid_and_malformed() {
     };
     let runtime = FakeRuntime::default();
 
-    let busy = run(JsonValue::Object(Default::default()), &source, &runtime);
+    // rippled #8626: invalid parameters are reported before tooBusy.
+    let busy_invalid = result_object(run(
+        JsonValue::Object(Default::default()),
+        &source,
+        &runtime,
+    ));
+    assert_eq!(
+        busy_invalid.get("error_message"),
+        Some(&JsonValue::String("Missing field 'taker_pays'.".to_owned()))
+    );
+
+    let busy = run(
+        object([
+            (
+                "taker_pays",
+                object([("currency", JsonValue::String("XRP".to_owned()))]),
+            ),
+            (
+                "taker_gets",
+                object([
+                    ("currency", JsonValue::String("USD".to_owned())),
+                    (
+                        "issuer",
+                        JsonValue::String("rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh".to_owned()),
+                    ),
+                ]),
+            ),
+        ]),
+        &source,
+        &runtime,
+    );
     let busy = result_object(busy);
     assert_eq!(
         busy.get("error"),

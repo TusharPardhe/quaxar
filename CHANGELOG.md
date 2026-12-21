@@ -7,6 +7,37 @@ and this project adheres to [Conventional Commits](https://www.conventionalcommi
 
 ## [Unreleased]
 
+### rippled develop sync, December 2026 part 2
+
+- rippled develop sync `7057cff334..02092423c4` (Dec 1-21; 91 commits, 44
+  code or test). See docs/incidents/2026-12-21-rippled-dec-2026-sync-2.md.
+- **Consensus, under `fixCleanup3_6_0`:** confidential-MPT outstanding check
+  (#8953), no IOU issuance to unauthorized holders (#8650), explicit
+  persistent deletes across tec resets and no self-crossed offer removal on
+  failure (#8739, #8772), AccountDelete on unowned entries (#8869).
+- **Serialization:** 3-byte VL lengths above 918,744 bytes are refused, as in
+  rippled 3.5.0; `STValidation::is_valid` no longer panics on a
+  re-serialization failure.
+- **Peers:** `get_node_fat` stops at the reply's node limit (#8656).
+- **RPC:** `book_offers` and `get_aggregate_price` error order and ledger
+  fields (#8626); `account_objects` deletion blockers (#8869); fee autofill
+  falls back to the ledger base fee (#8725).
+
+### Fixed
+
+- **Consensus:** a Payment on the path branch (SendMax, Paths or an IOU
+  amount) creates a missing destination account before RippleCalc, as rippled
+  `Payment::doApply` does. Before, a cross-currency payment that funded a new
+  account failed with tecPATH_DRY (mainnet fork at 109090059). See
+  docs/incidents/2026-12-19-mainnet-fork-captures-review.md.
+
+### Added
+
+- `scripts/repair_sparse_capture.py` adds the read-only entries a fork capture
+  misses (Tickets, Delegates, domain Credentials, book directory pages).
+- `QUAXAR_REPLAY_TRACE` prints per-transaction results from the sparse replay
+  harness, including each inner Batch transaction.
+
 ### rippled 3.5.0 sync
 
 - All 114 rippled 3.5.0 commits that never reached `develop` are now

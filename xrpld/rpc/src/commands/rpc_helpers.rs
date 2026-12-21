@@ -227,10 +227,11 @@ fn check_tx_json_fields<Runtime: RpcRuntime, Source>(
 }
 
 /// rippled `getTxFee`: the base fee of the transaction as written, parsed
-/// with placeholder Fee, Sequence and signature fields; the reference fee
-/// when it does not parse or fails the local checks.
+/// with placeholder Fee, Sequence and signature fields; the open ledger's
+/// base fee when it does not parse or fails the local checks (rippled #8725;
+/// it used to be the configured reference fee).
 fn tx_fee_default(app: &app::ApplicationRoot, tx_json: &BTreeMap<String, JsonValue>) -> u64 {
-    let reference = app.reference_fee_drops();
+    let reference = app.open_ledger().current().base_fee_drops;
     let mut tx = tx_json.clone();
     for (field, placeholder) in [
         (jss::Fee, "0"),

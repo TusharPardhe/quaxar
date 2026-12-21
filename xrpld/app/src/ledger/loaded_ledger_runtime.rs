@@ -560,11 +560,15 @@ impl AppLoadedLedgerRuntime {
             };
 
             let mut data = Vec::new();
-            if !map.get_node_fat_with_family(
+            // The reply has room for this many more nodes, so the map stops
+            // collecting there (rippled 53010d7515). The soft cap check above
+            // keeps the difference positive.
+            if !map.get_node_fat_with_family_capped(
                 node_id,
                 &mut data,
                 true,
                 query_depth,
+                HARD_MAX_REPLY_NODES - reply_nodes.len(),
                 self.family.as_ref(),
             )? {
                 continue;

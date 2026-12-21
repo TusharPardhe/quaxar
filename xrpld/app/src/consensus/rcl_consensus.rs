@@ -2208,6 +2208,58 @@ mod tests {
         );
     }
 
+    /// rippled ConsensusTest.median_close_offset (rippled a81e5578a2): with
+    /// an honest majority a minority of extreme close times cannot move the
+    /// median outside the honest bins; at exactly half, or without a
+    /// majority, the lower-median tie-break lets a low outlier win.
+    #[test]
+    fn median_close_offset_matches_rippled_honest_majority_vectors() {
+        const BASE: i64 = 815_000_000;
+        const HOUR: i64 = 3_600;
+        let at = |delta: i64| NetClockTimePoint::new(u32::try_from(BASE + delta).expect("u32"));
+        let offset = |self_delta: i64, peer_votes: &[(i64, i32)]| {
+            let mut times = ConsensusCloseTimes {
+                self_: at(self_delta),
+                ..ConsensusCloseTimes::default()
+            };
+            for (delta, votes) in peer_votes {
+                *times.peers.entry(at(*delta)).or_insert(0) += *votes;
+            }
+            median_close_offset_seconds(&times)
+        };
+
+        let cases: &[(i64, &[(i64, i32)], i64)] = &[
+            (0, &[], 0),
+            (HOUR, &[(0, 5)], -HOUR),
+            (0, &[(HOUR, 1)], 0),
+            (0, &[(-HOUR, 1)], -HOUR),
+            (0, &[(-1, 1), (0, 2), (1, 1)], 0),
+            (0, &[(-1, 1), (0, 1), (1, 1), (HOUR, 1)], 0),
+            (0, &[(-1, 1), (0, 1), (HOUR, 2)], 0),
+            (0, &[(0, 1), (HOUR, 3)], HOUR),
+            (0, &[(-HOUR, 3), (0, 1)], -HOUR),
+            (0, &[(-1, 5), (0, 20), (1, 8), (2, 2)], 0),
+            (0, &[(-1, 4), (0, 13), (1, 1), (HOUR, 17)], 0),
+            (0, &[(-HOUR, 17), (-1, 4), (0, 13), (1, 1)], -1),
+            (0, &[(-1, 3), (0, 13), (1, 1), (HOUR, 18)], 1),
+            (0, &[(-HOUR, 18), (-1, 3), (0, 13), (1, 1)], -HOUR),
+            (0, &[(-1, 3), (0, 12), (1, 1), (HOUR, 19)], HOUR),
+            (0, &[(-HOUR, 19), (-1, 3), (0, 12), (1, 1)], -HOUR),
+            (0, &[(-1, 15), (0, 60), (1, 20), (2, 4)], 0),
+            (0, &[(-1, 5), (0, 44), (1, 1), (HOUR, 49)], 0),
+            (0, &[(-1, 5), (0, 43), (1, 1), (HOUR, 50)], 1),
+            (0, &[(-HOUR, 50), (-1, 5), (0, 43), (1, 1)], -HOUR),
+            (0, &[(-1, 5), (0, 42), (1, 1), (HOUR, 51)], HOUR),
+        ];
+        for (self_delta, peers, expected) in cases {
+            assert_eq!(
+                offset(*self_delta, peers),
+                *expected,
+                "self {self_delta:+}s, peers {peers:?}"
+            );
+        }
+    }
+
     fn failed_candidate_test_runner(root: &mut ApplicationRoot) -> AppConsensus {
         let ledger_master_runtime = root.attach_default_ledger_master_runtime();
         let relay = AppRclConsensusRelay::from_application_root(

@@ -554,3 +554,81 @@ fn account_objects_charges_medium_burden_on_success() {
     let (_, load_type) = charge(sample_account(0x22));
     assert_eq!(load_type, rpc::RpcLoadType::Reference);
 }
+
+/// rippled 925013d952 (#8869) AccountObjects_test: `deletion_blockers_only`
+/// now lists every `DeletionBlocker::Yes` type from ledger_entries.macro,
+/// which adds amm, loan_broker and loan. A Ticket (removed by AccountDelete)
+/// stays omitted.
+#[test]
+fn account_objects_deletion_blockers_include_amm_loan_and_loan_broker() {
+    let account = sample_account(0x2A);
+    let keys = [
+        (sample_hash(0x61), LedgerEntryType::AMM, "AMM"),
+        (sample_hash(0x62), LedgerEntryType::LoanBroker, "LoanBroker"),
+        (sample_hash(0x63), LedgerEntryType::Loan, "Loan"),
+        (sample_hash(0x64), LedgerEntryType::Ticket, "Ticket"),
+        (sample_hash(0x65), LedgerEntryType::Check, "Check"),
+    ];
+
+    let mut source = FakeSource {
+        ledger: Some(closed_ledger()),
+        ..Default::default()
+    };
+    source
+        .entries
+        .insert(account_root_key(account), make_account_root(account));
+    let dir_keys: Vec<_> = keys.iter().map(|(key, _, _)| *key).collect();
+    source.entries.insert(
+        owner_root_key(account),
+        make_owner_dir_page(account, &dir_keys, None),
+    );
+    for (key, entry_type, _) in keys {
+        source.entries.insert(
+            child_keylet(key),
+            STLedgerEntry::from_type_and_key(entry_type, key),
+        );
+    }
+
+    let types = |selected: Option<&str>| -> Vec<String> {
+        let mut params = vec![
+            ("account", JsonValue::String(to_base58(account))),
+            ("deletion_blockers_only", JsonValue::Bool(true)),
+        ];
+        if let Some(selected) = selected {
+            params.push(("type", JsonValue::String(selected.to_owned())));
+        }
+        let response = do_account_objects(
+            &AccountObjectsRequest {
+                params: &object(params),
+                api_version: 1,
+                role: Role::Admin,
+            },
+            &source,
+        );
+        let JsonValue::Object(response) = response else {
+            panic!("account_objects response must be an object");
+        };
+        let JsonValue::Array(items) = response.get("account_objects").expect("account_objects")
+        else {
+            panic!("account_objects must be an array");
+        };
+        let mut types: Vec<String> = items
+            .iter()
+            .map(|item| match item {
+                JsonValue::Object(item) => match item.get("LedgerEntryType") {
+                    Some(JsonValue::String(ty)) => ty.clone(),
+                    other => panic!("LedgerEntryType missing: {other:?}"),
+                },
+                other => panic!("object expected: {other:?}"),
+            })
+            .collect();
+        types.sort();
+        types
+    };
+
+    assert_eq!(types(None), ["AMM", "Check", "Loan", "LoanBroker"]);
+    assert_eq!(types(Some("amm")), ["AMM"]);
+    assert_eq!(types(Some("loan")), ["Loan"]);
+    assert_eq!(types(Some("loan_broker")), ["LoanBroker"]);
+    assert!(types(Some("ticket")).is_empty());
+}

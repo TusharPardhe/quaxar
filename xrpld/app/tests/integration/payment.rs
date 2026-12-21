@@ -252,6 +252,88 @@ fn payment_xrp_creates_account() {
     assert_eq!(get_balance(&view, bob), 500_000_000);
 }
 
+/// Mainnet fork at 109090059 (2026-12-19): an IOU SendMax payment that
+/// delivers XRP through an order book to an account that does not exist yet.
+/// rippled `Payment::doApply` creates the destination before RippleCalc, so
+/// the strand reaches an existing account and the payment funds it. quaxar
+/// created the account only on the direct XRP branch; the strand builder saw
+/// no destination (terNO_ACCOUNT) and the payment failed as tecPATH_DRY.
+#[test]
+fn payment_iou_sendmax_through_book_creates_destination_account() {
+    let sender = acct(0x11);
+    let maker = acct(0x22);
+    let issuer = acct(0x33);
+    let fresh = acct(0x44); // not in ledger
+    let usd = usd_currency();
+    let ledger = build_ledger(vec![
+        account_root(sender, 10_000_000_000, 1, 0),
+        account_root(maker, 10_000_000_000, 1, 0),
+        account_root(issuer, 10_000_000_000, 0, 0),
+        trust_line(sender, issuer, usd, 100, 10_000, 0),
+        trust_line(maker, issuer, usd, 0, 10_000, 0),
+    ]);
+    let mut view = new_view(ledger);
+
+    // The maker sells 1,000 XRP for 100 USD.
+    let offer = STTx::new(TxType::OFFER_CREATE, |tx| {
+        tx.set_account_id(sf("sfAccount"), maker);
+        tx.set_field_amount(sf("sfTakerPays"), iou(issuer, usd, 100));
+        tx.set_field_amount(sf("sfTakerGets"), xrp(1_000_000_000));
+        tx.set_field_amount(sf("sfFee"), xrp(10));
+        tx.set_field_u32(sf("sfSequence"), 1);
+    });
+    assert_eq!(
+        handle_real_dispatch(&mut view, &offer, TxType::OFFER_CREATE, None),
+        Ter::TES_SUCCESS
+    );
+
+    // Deliver 14 XRP to the new account, paying at most 2 USD.
+    let payment = payment_tx_with_sendmax(sender, fresh, xrp(14_000_000), iou(issuer, usd, 2), 1);
+    assert_eq!(
+        full_apply(&mut view, &payment, TxType::PAYMENT),
+        Ter::TES_SUCCESS
+    );
+
+    let created = view
+        .read(account_keylet(acct_id(fresh)))
+        .expect("account read")
+        .expect("destination account created");
+    assert_eq!(created.get_field_amount(sf("sfBalance")), xrp(14_000_000));
+    assert_eq!(created.get_field_u32(sf("sfSequence")), view.seq());
+    let offer = view
+        .read(protocol::offer_keylet(acct_id(maker), 1))
+        .expect("offer read")
+        .expect("partially consumed offer");
+    assert_eq!(offer.get_field_amount(sf("sfTakerGets")), xrp(986_000_000));
+}
+
+/// The same payment with too little XRP for the reserve still fails before
+/// any account is created.
+#[test]
+fn payment_iou_sendmax_through_book_below_reserve_does_not_create_account() {
+    let sender = acct(0x11);
+    let maker = acct(0x22);
+    let issuer = acct(0x33);
+    let fresh = acct(0x44);
+    let usd = usd_currency();
+    let ledger = build_ledger(vec![
+        account_root(sender, 10_000_000_000, 1, 0),
+        account_root(maker, 10_000_000_000, 1, 0),
+        account_root(issuer, 10_000_000_000, 0, 0),
+        trust_line(sender, issuer, usd, 100, 10_000, 0),
+        trust_line(maker, issuer, usd, 0, 10_000, 0),
+    ]);
+    let mut view = new_view(ledger);
+    let reserve = view.fees().reserve as i64;
+
+    let payment = payment_tx_with_sendmax(sender, fresh, xrp(reserve - 1), iou(issuer, usd, 2), 1);
+    assert_eq!(
+        full_apply(&mut view, &payment, TxType::PAYMENT),
+        Ter::TEC_NO_DST_INSUF_XRP
+    );
+    assert!(!view.exists(account_keylet(acct_id(fresh))).unwrap_or(true));
+}
+
 /// C++ Payment — XRP payment below reserve to nonexistent fails.
 #[test]
 fn payment_xrp_below_reserve_no_create() {

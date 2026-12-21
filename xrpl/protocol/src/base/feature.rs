@@ -108,7 +108,8 @@ pub const REGISTERED_FEATURES: &[RegisteredFeature] = &[
         RegisteredFeatureVote::DefaultNo,
     ),
     // Newer amendments are listed first, as in rippled's features.macro.
-    // rippled #8681: placeholder, supported, nothing gated on it yet.
+    // rippled #8681: introduced as a placeholder; gates rippled #8650,
+    // #8739, #8772, #8869 and #8953.
     RegisteredFeature::new(
         FIX_CLEANUP_3_6_0_NAME,
         true,
@@ -523,6 +524,10 @@ pub fn fix_cleanup_3_4_0() -> Uint256 {
 
 pub fn fix_cleanup_3_5_0() -> Uint256 {
     feature_id(FIX_CLEANUP_3_5_0_NAME)
+}
+
+pub fn fix_cleanup_3_6_0() -> Uint256 {
+    feature_id(FIX_CLEANUP_3_6_0_NAME)
 }
 
 pub fn fix_token_escrow_v1() -> Uint256 {

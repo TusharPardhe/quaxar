@@ -243,15 +243,33 @@ impl STValidation {
         self.node_id = node_id;
     }
 
+    /// Whether this validation carries a good signature.
+    ///
+    /// rippled 3.5.0 e20f448a71: the signing hash re-serializes the fields,
+    /// which panics on a field too long to encode. That reports `false`
+    /// instead, and is not remembered, so a later call checks again; only a
+    /// computed answer is cached.
     pub fn is_valid(&self) -> bool {
-        *self.valid.get_or_init(|| {
-            verify_digest(
-                &self.signing_pub_key,
-                self.get_signing_hash(),
-                &self.get_signature(),
-                (self.get_flags() & VF_FULLY_CANONICAL_SIG) != 0,
-            )
-        })
+        if let Some(valid) = self.valid.get() {
+            return *valid;
+        }
+        let signing_hash = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.get_signing_hash()
+        })) {
+            Ok(hash) => hash,
+            Err(_) => {
+                tracing::error!(target: "protocol", ledger_hash = %self.get_ledger_hash(),
+                    "Cannot check the signature of the validation");
+                return false;
+            }
+        };
+        let valid = verify_digest(
+            &self.signing_pub_key,
+            signing_hash,
+            &self.get_signature(),
+            (self.get_flags() & VF_FULLY_CANONICAL_SIG) != 0,
+        );
+        *self.valid.get_or_init(|| valid)
     }
 
     pub fn is_full(&self) -> bool {

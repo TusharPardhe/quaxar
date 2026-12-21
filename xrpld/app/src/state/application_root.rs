@@ -4377,6 +4377,13 @@ fn apply_submit_transactor_shell_impl<V: ledger::ApplyView + ?Sized>(
         let do_lines_or_mpts = !fail_hard_tec && result == Ter::TEC_INCOMPLETE;
         let do_nf_token_offers = !fail_hard_tec && result == Ter::TEC_EXPIRED;
         let do_credentials = !fail_hard_tec && result == Ter::TEC_EXPIRED;
+        // rippled #8772: with fixCleanup3_6_0 every tec that reaches
+        // processPersistentChanges (the four codes above, or any tec when
+        // retries are not allowed) replays the recorded persistent deletes.
+        let replay_any_tec = !fail_hard_tec
+            && is_tec_claim(result)
+            && !protocol::any_apply_flags(flags & ApplyFlags::RETRY)
+            && inner.rules().enabled(&protocol::fix_cleanup_3_6_0());
 
         if let Some(claim) = forced_fee_claim.filter(|_| !is_tec_claim(fee_payment_result)) {
             // rippled dd67307e55 resetToFeeClaim: a plain reset (no
@@ -4410,7 +4417,12 @@ fn apply_submit_transactor_shell_impl<V: ledger::ApplyView + ?Sized>(
                 fee_amt,
                 Some(-fee_amt.drops()),
             );
-        } else if !do_offers && !do_lines_or_mpts && !do_nf_token_offers && !do_credentials {
+        } else if !do_offers
+            && !do_lines_or_mpts
+            && !do_nf_token_offers
+            && !do_credentials
+            && !replay_any_tec
+        {
             if is_tes_success(result) {
                 // Only a successful doApply commits its handler sandbox.
                 // rippled resets every ordinary tec result to fee/sequence
@@ -4459,17 +4471,30 @@ fn apply_submit_transactor_shell_impl<V: ledger::ApplyView + ?Sized>(
                 .key
             });
 
+            // rippled #8739: with fixCleanup3_6_0 the reset erases again
+            // exactly the entries the transaction recorded as persistent
+            // deletes, instead of scanning every erased entry of the type.
+            let replay_persistent = inner.rules().enabled(&protocol::fix_cleanup_3_6_0());
+            let persistent_keys = ledger::ApplyView::persistent_keys(&inner);
             let erased_entries: Vec<(basics::base_uint::Uint256, Arc<protocol::STLedgerEntry>)> =
-                inner
-                    .items()
-                    .iter()
-                    .filter(|(_, entry)| entry.action == ledger::flow_sandbox::Action::Erase)
-                    .map(|(k, entry)| (*k, entry.sle.clone()))
-                    .collect();
+                if replay_persistent {
+                    Vec::new()
+                } else {
+                    inner
+                        .items()
+                        .iter()
+                        .filter(|(_, entry)| entry.action == ledger::flow_sandbox::Action::Erase)
+                        .map(|(k, entry)| (*k, entry.sle.clone()))
+                        .collect()
+                };
 
             drop(inner); // discard transactor state changes
             let mut cleanup = ledger::FlowSandbox::new(view);
             let mut cleanup_read_failed = false;
+            if replay_persistent {
+                cleanup_read_failed =
+                    !replay_persistent_deletes(&mut cleanup, &persistent_keys, result);
+            }
 
             for (index, after) in erased_entries {
                 match cleanup.peek(protocol::Keylet::new(after.get_type(), index)) {
@@ -4674,6 +4699,82 @@ fn apply_submit_transactor_shell_impl<V: ledger::ApplyView + ?Sized>(
     }
 }
 
+/// rippled #8739 `Transactor::replayPersistentDeletes` (fixCleanup3_6_0):
+/// after the reset, erase again the recorded persistent deletes, in key
+/// order, at most `MAX_PERSISTENT_DELETES` of them over all types. A key
+/// missing from the reset view (the transaction created and then erased the
+/// entry) is skipped. rippled #8772: every recorded type is replayed after
+/// any tec, except AMM trust lines: AMMWithdraw and AMMClawback also delete
+/// them, but only AMMDelete returns a tec (tecINCOMPLETE) after it deletes
+/// them, and other tec results can follow a balance change. Returns false on
+/// a storage failure, which discards the whole cleanup like the legacy path.
+fn replay_persistent_deletes<V: ledger::ApplyView + ?Sized>(
+    cleanup: &mut ledger::FlowSandbox<'_, V>,
+    keys: &BTreeSet<basics::base_uint::Uint256>,
+    result: Ter,
+) -> bool {
+    use protocol::LedgerEntryType as T;
+    let mut erased = 0usize;
+    for key in keys.iter().copied() {
+        // One limit covers all entry types.
+        if erased == protocol::MAX_PERSISTENT_DELETES {
+            break;
+        }
+        let sle = match cleanup.peek(protocol::child_keylet(key)) {
+            Ok(Some(sle)) => sle,
+            Ok(None) => continue,
+            Err(_) => return false,
+        };
+        if sle.get_type() == T::RippleState && result != Ter::TEC_INCOMPLETE {
+            continue;
+        }
+        erased += 1;
+        match sle.get_type() {
+            T::Offer => {
+                let account = sle.get_account_id(get_field_by_symbol("sfAccount"));
+                let ter = crate::state::offer_create::offer_delete_pub(cleanup, &account, sle);
+                if is_tef_failure(ter) || ter == Ter::TEC_INTERNAL {
+                    return false;
+                }
+            }
+            T::NFTokenOffer => {
+                if ledger::nftoken_helpers::delete_token_offer(cleanup, sle).is_err() {
+                    return false;
+                }
+            }
+            T::Credential => match ledger::credential_helpers::delete_sle(cleanup, sle) {
+                Ok(ter) if protocol::is_tes_success(ter) => {}
+                Ok(ter) => {
+                    tracing::error!(
+                        target: "tx",
+                        ?ter,
+                        credential = %key,
+                        "replayPersistentDeletes: failed to delete expired credential"
+                    );
+                }
+                Err(_) => return false,
+            },
+            T::RippleState => {
+                let low = sle
+                    .get_field_amount(get_field_by_symbol("sfLowLimit"))
+                    .issue()
+                    .account;
+                let high = sle
+                    .get_field_amount(get_field_by_symbol("sfHighLimit"))
+                    .issue()
+                    .account;
+                let ter = crate::state::trust_set::trust_delete(cleanup, &sle, &low, &high);
+                if is_tef_failure(ter) || ter == Ter::TEC_INTERNAL {
+                    return false;
+                }
+            }
+            // Only the four types above are ever recorded.
+            _ => return false,
+        }
+    }
+    true
+}
+
 #[inline]
 fn tentative_invariant_check_applies(result: Ter) -> bool {
     protocol::is_tes_success(result)
@@ -4783,6 +4884,15 @@ fn apply_submit_batch_followup<V: ledger::ApplyView + ?Sized>(
         };
         let (mut result, delivered_amount) = result;
         let inner_applied = is_tes_success(result) || is_tec_claim(result);
+        tracing::debug!(
+            target: "lcl_audit",
+            parent_batch_id = %parent_batch_id,
+            inner_tx_id = %inner_tx.get_transaction_id(),
+            ?preflight,
+            ?preclaim,
+            ?result,
+            "LCL_AUDIT batch inner transaction result"
+        );
 
         if inner_applied && destination == BatchApplyDestination::Closed {
             let inner_tx_id = inner_tx.get_transaction_id();

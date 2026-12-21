@@ -524,7 +524,20 @@ fn sparse_testnet_21661304_amm_withdraw_frac_precision_matches_network_metadata(
     );
 }
 
+/// With `QUAXAR_REPLAY_TRACE` set (an env-filter directive such as
+/// `lcl_audit=debug,ledger=warn`), print the close loop's per-transaction
+/// results to stderr, to see why a transaction was retried or rejected.
+fn init_replay_trace() {
+    if let Ok(filter) = std::env::var("QUAXAR_REPLAY_TRACE") {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
+            .with_writer(std::io::stderr)
+            .try_init();
+    }
+}
+
 fn run_sparse_replay(path: PathBuf) {
+    init_replay_trace();
     let rendered = path.to_string_lossy();
     assert!(
         !rendered.contains(LIVE_NODE_STATE_COMPONENT),

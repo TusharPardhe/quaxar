@@ -372,7 +372,15 @@ impl Serializer {
         if b1 > 254 {
             panic!("b1>254");
         }
-        12481 + ((b1 - 241) * 65536) + (b2 * 256) + b3
+        let length = 12481 + ((b1 - 241) * 65536) + (b2 * 256) + b3;
+        // rippled 3.5.0 e20f448a71: a 3-byte header reaches past
+        // MAX_VALUE_OF_LENGTH_FOR_3_BYTE_HEADER, which is as far as the
+        // encoder goes. Refuse the rest, so every length accepted here can be
+        // written back.
+        if length > Self::MAX_VALUE_OF_LENGTH_FOR_3_BYTE_HEADER as i32 {
+            panic!("decodeVLLength 3 byte: length is too large to re-encode");
+        }
+        length
     }
 
     fn encode_length_length(length: usize) -> usize {

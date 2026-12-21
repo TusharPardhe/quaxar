@@ -1328,6 +1328,22 @@ mod tests {
     use crate::{AccountID, MPTAmount, MPTIssue, STArray, STObject, get_field_by_symbol};
     use basics::base_uint::Uint192;
 
+    // rippled f56b3e2cea: STAmount::set(int64) negated i64::MIN, which is
+    // undefined in C++. unsigned_abs gives the right magnitude here.
+    #[test]
+    fn negative_integer_keeps_its_magnitude() {
+        for (value, magnitude) in [
+            (-1i64, 1u64),
+            (-1_234_567_890_123, 1_234_567_890_123),
+            (i64::MIN + 1, (1u64 << 63) - 1),
+            (i64::MIN, 1u64 << 63),
+        ] {
+            let amount = STAmount::from_native_i64_unchecked(sf_generic(), value);
+            assert!(amount.negative(), "{value}");
+            assert_eq!(amount.mantissa(), magnitude, "{value}");
+        }
+    }
+
     #[test]
     fn iou_wraps_mantissa_through_int64_like_rippled() {
         // rippled STAmount::iou(): static_cast<int64_t>(value_), then negate.

@@ -121,9 +121,27 @@ pub struct SelfCrossCancellation {
     /// Whether the strand being executed marked any offer for removal
     /// (rippled: its `StrandResult::ofrsToRm` is not empty).
     strand_recorded: Rc<std::cell::Cell<bool>>,
+    /// rippled #8772 `FlowOfferStream::selfCrossed_`: offers removed because
+    /// the taker crossed its own offer, over all strands and runs. Their
+    /// removal is caused by the transaction, so with fixCleanup3_6_0 it is
+    /// not persistent.
+    self_crossed_keys: Rc<RefCell<BTreeSet<Uint256>>>,
 }
 
 impl SelfCrossCancellation {
+    /// rippled #8772 `FlowOfferStream::rmSelfCrossedOffer`: mark an offer the
+    /// taker crossed with its own new offer for removal.
+    pub fn record_self_crossed(&self, offer_key: Uint256) {
+        self.record(offer_key);
+        self.self_crossed_keys.borrow_mut().insert(offer_key);
+    }
+
+    /// Whether `offer_key` was removed because the taker crossed its own
+    /// offer (rippled `selfCrossedOffers`).
+    pub fn is_self_crossed(&self, offer_key: &Uint256) -> bool {
+        self.self_crossed_keys.borrow().contains(offer_key)
+    }
+
     pub fn record(&self, offer_key: Uint256) {
         self.strand_recorded.set(true);
         if self.offer_keys.borrow_mut().insert(offer_key) {
@@ -221,6 +239,7 @@ impl SelfCrossCancellation {
     /// offers are already gone through ordinary flow processing and therefore
     /// require no further action.
     pub fn apply_to<V: crate::ApplyView>(&self, view: &mut V) -> Ter {
+        let fix_cleanup_3_6_0 = view.rules().enabled(&protocol::fix_cleanup_3_6_0());
         let permanent = self.offer_keys.borrow().clone();
         let mut offer_keys = permanent.clone();
         offer_keys.extend(self.funding_sensitive_offer_keys.borrow().keys().copied());
@@ -258,7 +277,15 @@ impl SelfCrossCancellation {
                     }
                 }
                 match crate::offer_helpers::offer_delete(view, offer) {
-                    Ok(Ter::TES_SUCCESS) => {}
+                    // rippled #8739/#8772 OfferCreate::flowCross: a stale
+                    // offer removal is a persistent delete. With
+                    // fixCleanup3_6_0 a self-crossed offer is removed only
+                    // because of this transaction, so its removal is not.
+                    Ok(Ter::TES_SUCCESS) => {
+                        if !(fix_cleanup_3_6_0 && self.is_self_crossed(&offer_key)) {
+                            view.mark_persistent(offer_key);
+                        }
+                    }
                     Ok(ter) => return ter,
                     Err(_) => return Ter::TEF_BAD_LEDGER,
                 }

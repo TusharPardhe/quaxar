@@ -923,7 +923,14 @@ where
                 )),
                 "blacklist" => RpcReply::result(rpc::do_black_list(&params, &self.source)),
                 "get_aggregate_price" => RpcReply::result(
-                    rpc::handlers::get_aggregate_price::do_get_aggregate_price(&params, &self.source),
+                    rpc::handlers::get_aggregate_price::do_get_aggregate_price(
+                        &rpc::handlers::get_aggregate_price::GetAggregatePriceRequest {
+                            params: &params,
+                            api_version: request.metadata.api_version,
+                            role: request.metadata.role,
+                        },
+                        &self.source,
+                    ),
                 ),
                 "stop" => {
                     let context = rpc::RpcRequestContext {

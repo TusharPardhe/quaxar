@@ -588,6 +588,15 @@ pub fn execute_book_step_with_options<V: ApplyView>(
             }
         }};
     }
+    // rippled #8772 `offers.rmSelfCrossedOffer(key)`.
+    macro_rules! record_self_crossed {
+        ($offer_sle:expr) => {{
+            perm_removed = true;
+            if let Some(removable) = &self_cross_cancellation {
+                removable.record_self_crossed(*$offer_sle.key());
+            }
+        }};
+    }
     // OfferStream removes an unfunded or tiny reduced offer permanently only
     // when the owner's funds equal those in the strand's base view
     // (`ownerFundsUnchanged`). The permanent set itself is resolved when the
@@ -1403,7 +1412,7 @@ pub fn execute_book_step_with_options<V: ApplyView>(
                 // next tip, and a later self offer that rippled never reaches
                 // gets removed (testnet fork 21351203). `apply_to` skips keys
                 // already erased by the applied flow.
-                record_perm!(offer_sle);
+                record_self_crossed!(offer_sle);
                 if !offer_attempted {
                     first_quality = None;
                 }

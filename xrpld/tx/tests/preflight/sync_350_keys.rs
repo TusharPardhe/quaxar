@@ -374,10 +374,9 @@ impl BatchSignerEntry for Signer {
 }
 
 /// rippled ae2c8c62c4 / c2b95e777c: each BatchSigner's keys are checked as an
-/// inner signature object, after the ordering checks and before the
-/// required-signer match.
+/// inner signature object, before the required-signer match.
 #[test]
-fn batch_signer_keys_are_checked_after_ordering() {
+fn batch_signer_keys_are_checked_before_membership() {
     let mut weak = STObject::new(sf("sfBatchSigner"));
     weak.set_field_vl(sf("sfSigningPubKey"), &weak_ed25519());
     let mut good = STObject::new(sf("sfBatchSigner"));
@@ -403,9 +402,15 @@ fn batch_signer_keys_are_checked_after_ordering() {
         run(vec![Signer("bob", good.clone())], &cleanup()),
         Ter::TES_SUCCESS
     );
-    // An ordering failure is reported before the key check.
+    // rippled #8743 (d91e7475bc) removed the separate ordering checks; on
+    // develop the key check now runs before the membership check rejects the
+    // outer account.
     assert_eq!(
         run(vec![Signer("outer", weak.clone())], &cleanup()),
+        Ter::TEM_BAD_SIGNATURE
+    );
+    assert_eq!(
+        run(vec![Signer("outer", good.clone())], &cleanup()),
         Ter::TEM_BAD_SIGNER
     );
     // The key check is reported before the required-signer match.
