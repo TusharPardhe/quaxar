@@ -313,11 +313,13 @@ fn persistent_delete_limit_with_fix_cleanup_3_6_0() {
     }
 }
 
-/// rippled e07602f0a4 Offer_test "Persistent delete: insufficient reserve":
-/// a tecINSUF_RESERVE_OFFER result keeps no deletions: not the
-/// OfferSequence cancel, and not the unfunded offers flow removed.
+/// rippled e07602f0a4 / 34ff15a759 Offer_test "Persistent delete:
+/// insufficient reserve": an OfferSequence cancel is never kept. Before
+/// fixCleanup3_6_0 a tecINSUF_RESERVE_OFFER keeps no deletions; with it,
+/// every tec reset keeps the recorded unfunded offer removals, and only
+/// those.
 #[test]
-fn insufficient_reserve_offer_keeps_no_deletions() {
+fn insufficient_reserve_offer_keeps_only_recorded_unfunded_removals() {
     for fix in [false, true] {
         let (gw, alice, bob) = (account(0x87), account(0x88), account(0x89));
         let mut env = Env::new(&features_with(fix));
@@ -350,6 +352,218 @@ fn insufficient_reserve_offer_keeps_no_deletions() {
             Ter::TEC_INSUF_RESERVE_OFFER
         );
         assert!(env.offer_exists(alice, alice_offer));
-        assert!(env.offer_exists(bob, bob_offer), "fixCleanup3_6_0={fix}");
+        assert_eq!(
+            env.offer_exists(bob, bob_offer),
+            !fix,
+            "fixCleanup3_6_0={fix}"
+        );
+    }
+}
+
+/// rippled 34ff15a759 Offer_test "Persistent delete: fill or kill with
+/// OfferSequence": a killed offer that cancels one of its own offers keeps
+/// the removal of the unfunded offers that flow found, but not the explicit
+/// cancel.
+#[test]
+fn killed_offer_keeps_unfunded_removal_but_not_offer_sequence_cancel() {
+    for fix in [false, true] {
+        let (gw, alice, bob) = (account(0x8A), account(0x8B), account(0x8C));
+        let mut env = Env::new(&features_with(fix));
+        for who in [gw, alice, bob] {
+            fund(&mut env, who);
+        }
+        env.trust(alice, usd(gw, 100));
+        env.pay(gw, alice, usd(gw, 100));
+        env.offer(alice, xrp(1_000_000), usd(gw, 1));
+        let alice_offer = env.last_sequence(alice);
+        let bob_offer = create_unfunded_offer(&mut env, gw, bob);
+
+        assert_eq!(
+            offer_ter(
+                &mut env,
+                alice,
+                eur(gw, 10),
+                usd(gw, 10),
+                TF_FILL_OR_KILL,
+                Some(alice_offer)
+            ),
+            Ter::TEC_KILLED
+        );
+        assert!(!env.offer_exists(bob, bob_offer), "fixCleanup3_6_0={fix}");
+        assert!(
+            env.offer_exists(alice, alice_offer),
+            "fixCleanup3_6_0={fix}"
+        );
+    }
+}
+
+/// `alice` holds USD and EUR and has an offer selling EUR for USD.
+fn self_cross_fixture(fix: bool, gw: AccountID, alice: AccountID) -> (Env, u32) {
+    let mut env = Env::new(&features_with(fix));
+    for who in [gw, alice] {
+        fund(&mut env, who);
+    }
+    env.trust(alice, usd(gw, 100));
+    env.trust(alice, eur(gw, 100));
+    env.pay(gw, alice, usd(gw, 100));
+    env.pay(gw, alice, eur(gw, 100));
+    env.offer(alice, usd(gw, 10), eur(gw, 10));
+    let alice_offer = env.last_sequence(alice);
+    (env, alice_offer)
+}
+
+/// rippled 34ff15a759 Offer_test "Persistent delete: self cross": offer
+/// crossing removes the taker's own crossed offer only because of this
+/// transaction. If the new offer then has no reserve to rest on the book,
+/// the old offer stays.
+#[test]
+fn self_crossed_offer_survives_insufficient_reserve() {
+    for fix in [false, true] {
+        let (gw, alice) = (account(0x8D), account(0x8E));
+        let (mut env, alice_offer) = self_cross_fixture(fix, gw, alice);
+        assert_eq!(owner_count(&env, alice), 3);
+        // Leave alice 1 drop below the reserve for her 3 objects.
+        let fee = 200_000;
+        let reserve_3 = 1_000_000 + 3 * 200_000;
+        let pay = balance_drops(&env, alice) - fee - (reserve_3 - 1);
+        env.pay(alice, gw, xrp(pay));
+        assert_eq!(balance_drops(&env, alice), reserve_3 - 1);
+
+        assert_eq!(
+            offer_ter(&mut env, alice, eur(gw, 10), usd(gw, 10), 0, None),
+            Ter::TEC_INSUF_RESERVE_OFFER
+        );
+        assert!(
+            env.offer_exists(alice, alice_offer),
+            "fixCleanup3_6_0={fix}"
+        );
+    }
+}
+
+/// rippled 34ff15a759: a fill-or-kill offer that only crosses its owner's
+/// own offer is killed. Before fixCleanup3_6_0 the tecKILLED cleanup keeps
+/// every offer removal whose TakerPays is unchanged, including the
+/// self-crossed one; with it, a self-crossed removal is not persistent and
+/// the old offer stays.
+#[test]
+fn self_crossed_offer_survives_killed_offer_with_fix_cleanup_3_6_0() {
+    for fix in [false, true] {
+        let (gw, alice) = (account(0x8F), account(0x90));
+        let (mut env, alice_offer) = self_cross_fixture(fix, gw, alice);
+        assert_eq!(
+            offer_ter(
+                &mut env,
+                alice,
+                eur(gw, 10),
+                usd(gw, 10),
+                TF_FILL_OR_KILL,
+                None
+            ),
+            Ter::TEC_KILLED
+        );
+        assert_eq!(
+            env.offer_exists(alice, alice_offer),
+            fix,
+            "fixCleanup3_6_0={fix}"
+        );
+    }
+}
+
+fn credential_key(subject: AccountID, issuer: AccountID, cred_type: &[u8]) -> protocol::Keylet {
+    protocol::credential_keylet(
+        basics::base_uint::Uint160::from_void(subject.data()),
+        basics::base_uint::Uint160::from_void(issuer.data()),
+        cred_type,
+    )
+}
+
+fn create_and_accept_credential(
+    env: &mut Env,
+    issuer: AccountID,
+    subject: AccountID,
+    cred_type: &[u8],
+) {
+    env.ok(TxType::CREDENTIAL_CREATE, issuer, |tx| {
+        tx.set_account_id(sf("sfSubject"), subject);
+        tx.set_field_vl(sf("sfCredentialType"), cred_type);
+    });
+    env.ok(TxType::CREDENTIAL_ACCEPT, subject, |tx| {
+        tx.set_account_id(sf("sfIssuer"), issuer);
+        tx.set_field_vl(sf("sfCredentialType"), cred_type);
+    });
+}
+
+/// rippled e07602f0a4 / 34ff15a759 PermissionedDEX_test "Expired credential
+/// after a path failure": a domain payment passes the domain check with one
+/// credential while a second one has expired (and is deleted), then fails
+/// on the path. With fixCleanup3_6_0 the expired credential deletion is
+/// kept; before it, only tecEXPIRED keeps credential deletions.
+#[test]
+fn expired_credential_deletion_is_kept_after_path_failure_with_fix_cleanup_3_6_0() {
+    use protocol::{STArray, STObject as Obj, STPath, STPathElement, STPathSet};
+    for fix in [false, true] {
+        let (gw, alice, issuer, devin) =
+            (account(0x91), account(0x92), account(0x93), account(0x94));
+        let mut features = features_with(fix);
+        features.extend(["Credentials", "PermissionedDomains", "PermissionedDEX"]);
+        let mut env = Env::new(&features);
+        for who in [gw, alice, issuer, devin] {
+            fund(&mut env, who);
+        }
+        env.trust(alice, usd(gw, 1_000));
+
+        let (valid, expiring) = (b"valid".as_slice(), b"expiring".as_slice());
+        let domain_sequence = env.root(issuer).get_field_u32(sf("sfSequence"));
+        env.ok(TxType::PERMISSIONED_DOMAIN_SET, issuer, |tx| {
+            let mut accepted = STArray::new(sf("sfAcceptedCredentials"));
+            for cred_type in [valid, expiring] {
+                let mut credential = Obj::make_inner_object(sf("sfCredential"));
+                credential.set_account_id(sf("sfIssuer"), issuer);
+                credential.set_field_vl(sf("sfCredentialType"), cred_type);
+                accepted.push_back(credential);
+            }
+            tx.set_field_array(sf("sfAcceptedCredentials"), accepted);
+        });
+        let domain = protocol::permissioned_domain_keylet(
+            basics::base_uint::Uint160::from_void(issuer.data()),
+            domain_sequence,
+        )
+        .key;
+
+        for who in [alice, devin] {
+            create_and_accept_credential(&mut env, issuer, who, valid);
+        }
+        create_and_accept_credential(&mut env, issuer, devin, expiring);
+        // Fixture state: the credential expired before the ledger the payment
+        // applies to.
+        let expired_key = credential_key(devin, issuer, expiring);
+        let sle = ledger::ApplyView::peek(&mut env.view, expired_key)
+            .expect("read")
+            .expect("credential");
+        let mut expired = protocol::STLedgerEntry::from_stobject(sle.clone_as_object(), *sle.key());
+        expired.set_field_u32(sf("sfExpiration"), 1);
+        ledger::ApplyView::update(&mut env.view, std::sync::Arc::new(expired)).expect("update");
+
+        // The domain has no offers, so the payment fails on the path.
+        let ter = env.submit_committed(TxType::PAYMENT, devin, |tx| {
+            tx.set_account_id(sf("sfDestination"), alice);
+            tx.set_field_amount(sf("sfAmount"), usd(gw, 10));
+            tx.set_field_amount(sf("sfSendMax"), xrp(10_000_000));
+            tx.set_field_h256(sf("sfDomainID"), domain);
+            let mut path = STPath::new();
+            path.push_back(STPathElement::from_optionals(
+                None,
+                Some(protocol::currency_from_string("USD").into()),
+                Some(gw),
+            ));
+            let mut paths = STPathSet::new(sf("sfPaths"));
+            paths.push_back(path);
+            tx.set_field_path_set(sf("sfPaths"), paths);
+        });
+        assert_eq!(ter, Ter::TEC_PATH_PARTIAL, "fixCleanup3_6_0={fix}");
+        let exists = ledger::ReadView::read(&env.view, expired_key)
+            .expect("read")
+            .is_some();
+        assert_eq!(exists, !fix, "fixCleanup3_6_0={fix}");
     }
 }

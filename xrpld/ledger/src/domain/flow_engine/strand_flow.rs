@@ -340,10 +340,20 @@ pub fn execute_strands<V: ApplyView>(
         // removal may be caused by those passes is removed only on success.
         if let Some(cancellation) = self_cross_cancellation.as_ref() {
             let check_funds = had_prior_pass && fix_cleanup_3_5_0;
+            // rippled #8772: with fixCleanup3_6_0 the transactor erases the
+            // persistent entries again after a tec reset, so only a removal
+            // that does not depend on this transaction is persistent: not a
+            // self-crossed offer, and not one whose removal may be caused by
+            // the prior passes.
+            let fix_cleanup_3_6_0 = aggregate.rules().enabled(&protocol::fix_cleanup_3_6_0());
             for offer_key in cancellation.take_iteration_keys() {
+                let mut keep_on_fail = true;
                 if check_funds {
                     match removal_caused_by_prior_passes(&mut aggregate, offer_key) {
-                        Ok(true) => cancellation.keep_only_on_success(offer_key),
+                        Ok(true) => {
+                            keep_on_fail = false;
+                            cancellation.keep_only_on_success(offer_key);
+                        }
                         Ok(false) => {}
                         Err(_) => {
                             return FlowResult {
@@ -354,7 +364,9 @@ pub fn execute_strands<V: ApplyView>(
                         }
                     }
                 }
-                let ter = delete_offer_if_present(&mut aggregate, offer_key);
+                let persistent = !fix_cleanup_3_6_0
+                    || (keep_on_fail && !cancellation.is_self_crossed(&offer_key));
+                let ter = delete_offer_if_present(&mut aggregate, offer_key, persistent);
                 if ter != Ter::TES_SUCCESS {
                     return FlowResult {
                         ter,
@@ -440,12 +452,13 @@ fn finish_flow_assets(
 
 /// `offerDelete(sb, ...)` for an offer still in the flow sandbox.
 ///
-/// rippled #8739: the removal is recorded as a persistent delete. When an
-/// applied strand sandbox already erased the offer, only its key is
+/// rippled #8739: a `persistent` removal is recorded as a persistent delete.
+/// When an applied strand sandbox already erased the offer, only its key is
 /// recorded (`sb.markPersistent(o)`).
 fn delete_offer_if_present<V: ApplyView>(
     view: &mut V,
     offer_key: basics::base_uint::Uint256,
+    persistent: bool,
 ) -> Ter {
     let ter = match view.peek(protocol::offer_keylet_from_key(offer_key)) {
         Ok(Some(offer)) => match crate::offer_helpers::offer_delete(view, offer) {
@@ -455,7 +468,7 @@ fn delete_offer_if_present<V: ApplyView>(
         Ok(None) => Ter::TES_SUCCESS,
         Err(_) => Ter::TEF_BAD_LEDGER,
     };
-    if ter == Ter::TES_SUCCESS {
+    if ter == Ter::TES_SUCCESS && persistent {
         view.mark_persistent(offer_key);
     }
     ter

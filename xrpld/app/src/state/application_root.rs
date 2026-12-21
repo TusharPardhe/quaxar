@@ -4377,6 +4377,13 @@ fn apply_submit_transactor_shell_impl<V: ledger::ApplyView + ?Sized>(
         let do_lines_or_mpts = !fail_hard_tec && result == Ter::TEC_INCOMPLETE;
         let do_nf_token_offers = !fail_hard_tec && result == Ter::TEC_EXPIRED;
         let do_credentials = !fail_hard_tec && result == Ter::TEC_EXPIRED;
+        // rippled #8772: with fixCleanup3_6_0 every tec that reaches
+        // processPersistentChanges (the four codes above, or any tec when
+        // retries are not allowed) replays the recorded persistent deletes.
+        let replay_any_tec = !fail_hard_tec
+            && is_tec_claim(result)
+            && !protocol::any_apply_flags(flags & ApplyFlags::RETRY)
+            && inner.rules().enabled(&protocol::fix_cleanup_3_6_0());
 
         if let Some(claim) = forced_fee_claim.filter(|_| !is_tec_claim(fee_payment_result)) {
             // rippled dd67307e55 resetToFeeClaim: a plain reset (no
@@ -4410,7 +4417,12 @@ fn apply_submit_transactor_shell_impl<V: ledger::ApplyView + ?Sized>(
                 fee_amt,
                 Some(-fee_amt.drops()),
             );
-        } else if !do_offers && !do_lines_or_mpts && !do_nf_token_offers && !do_credentials {
+        } else if !do_offers
+            && !do_lines_or_mpts
+            && !do_nf_token_offers
+            && !do_credentials
+            && !replay_any_tec
+        {
             if is_tes_success(result) {
                 // Only a successful doApply commits its handler sandbox.
                 // rippled resets every ordinary tec result to fee/sequence
@@ -4687,34 +4699,21 @@ fn apply_submit_transactor_shell_impl<V: ledger::ApplyView + ?Sized>(
     }
 }
 
-/// rippled #8739 `typesForResult`: the entry types whose deletions a `tec`
-/// result keeps.
-fn persistent_delete_types_for_result(result: Ter) -> &'static [protocol::LedgerEntryType] {
-    use protocol::LedgerEntryType as T;
-    match result {
-        Ter::TEC_OVERSIZE | Ter::TEC_KILLED => &[T::Offer],
-        Ter::TEC_INCOMPLETE => &[T::RippleState],
-        Ter::TEC_EXPIRED => &[T::NFTokenOffer, T::Credential],
-        _ => &[],
-    }
-}
-
 /// rippled #8739 `Transactor::replayPersistentDeletes` (fixCleanup3_6_0):
 /// after the reset, erase again the recorded persistent deletes, in key
 /// order, at most `MAX_PERSISTENT_DELETES` of them over all types. A key
 /// missing from the reset view (the transaction created and then erased the
-/// entry) is skipped. Returns false on a storage failure, which discards the
-/// whole cleanup like the legacy path.
+/// entry) is skipped. rippled #8772: every recorded type is replayed after
+/// any tec, except AMM trust lines: AMMWithdraw and AMMClawback also delete
+/// them, but only AMMDelete returns a tec (tecINCOMPLETE) after it deletes
+/// them, and other tec results can follow a balance change. Returns false on
+/// a storage failure, which discards the whole cleanup like the legacy path.
 fn replay_persistent_deletes<V: ledger::ApplyView + ?Sized>(
     cleanup: &mut ledger::FlowSandbox<'_, V>,
     keys: &BTreeSet<basics::base_uint::Uint256>,
     result: Ter,
 ) -> bool {
     use protocol::LedgerEntryType as T;
-    let types = persistent_delete_types_for_result(result);
-    if types.is_empty() {
-        return true;
-    }
     let mut erased = 0usize;
     for key in keys.iter().copied() {
         // One limit covers all entry types.
@@ -4726,7 +4725,7 @@ fn replay_persistent_deletes<V: ledger::ApplyView + ?Sized>(
             Ok(None) => continue,
             Err(_) => return false,
         };
-        if !types.contains(&sle.get_type()) {
+        if sle.get_type() == T::RippleState && result != Ter::TEC_INCOMPLETE {
             continue;
         }
         erased += 1;
