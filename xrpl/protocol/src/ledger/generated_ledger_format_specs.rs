@@ -24,6 +24,7 @@ pub(crate) const LEDGER_FORMAT_SPECS: &[LedgerFormatSpecInit] = &[
         value: 0x0037,
         name: "NFTokenOffer",
         rpc_name: "nft_offer",
+        deletion_blocker: DeletionBlocker::No,
         field_specs: &[
             LedgerFormatFieldSpec {
                 field_symbol: "sfOwner",
@@ -68,6 +69,7 @@ pub(crate) const LEDGER_FORMAT_SPECS: &[LedgerFormatSpecInit] = &[
         value: 0x0043,
         name: "Check",
         rpc_name: "check",
+        deletion_blocker: DeletionBlocker::Yes,
         field_specs: &[
             LedgerFormatFieldSpec {
                 field_symbol: "sfAccount",
@@ -124,6 +126,7 @@ pub(crate) const LEDGER_FORMAT_SPECS: &[LedgerFormatSpecInit] = &[
         value: 0x0049,
         name: "DID",
         rpc_name: "did",
+        deletion_blocker: DeletionBlocker::No,
         field_specs: &[
             LedgerFormatFieldSpec {
                 field_symbol: "sfAccount",
@@ -160,6 +163,7 @@ pub(crate) const LEDGER_FORMAT_SPECS: &[LedgerFormatSpecInit] = &[
         value: 0x004e,
         name: "NegativeUNL",
         rpc_name: "nunl",
+        deletion_blocker: DeletionBlocker::Unowned,
         field_specs: &[
             LedgerFormatFieldSpec {
                 field_symbol: "sfDisabledValidators",
@@ -188,6 +192,7 @@ pub(crate) const LEDGER_FORMAT_SPECS: &[LedgerFormatSpecInit] = &[
         value: 0x0050,
         name: "NFTokenPage",
         rpc_name: "nft_page",
+        deletion_blocker: DeletionBlocker::Yes,
         field_specs: &[
             LedgerFormatFieldSpec {
                 field_symbol: "sfPreviousPageMin",
@@ -216,6 +221,7 @@ pub(crate) const LEDGER_FORMAT_SPECS: &[LedgerFormatSpecInit] = &[
         value: 0x0053,
         name: "SignerList",
         rpc_name: "signer_list",
+        deletion_blocker: DeletionBlocker::No,
         field_specs: &[
             LedgerFormatFieldSpec {
                 field_symbol: "sfOwner",
@@ -252,6 +258,7 @@ pub(crate) const LEDGER_FORMAT_SPECS: &[LedgerFormatSpecInit] = &[
         value: 0x0054,
         name: "Ticket",
         rpc_name: "ticket",
+        deletion_blocker: DeletionBlocker::No,
         field_specs: &[
             LedgerFormatFieldSpec {
                 field_symbol: "sfAccount",
@@ -280,6 +287,7 @@ pub(crate) const LEDGER_FORMAT_SPECS: &[LedgerFormatSpecInit] = &[
         value: 0x0061,
         name: "AccountRoot",
         rpc_name: "account",
+        deletion_blocker: DeletionBlocker::Unowned,
         field_specs: &[
             LedgerFormatFieldSpec {
                 field_symbol: "sfAccount",
@@ -392,6 +400,7 @@ pub(crate) const LEDGER_FORMAT_SPECS: &[LedgerFormatSpecInit] = &[
         value: 0x0064,
         name: "DirectoryNode",
         rpc_name: "directory",
+        deletion_blocker: DeletionBlocker::Unowned,
         field_specs: &[
             LedgerFormatFieldSpec {
                 field_symbol: "sfOwner",
@@ -464,6 +473,7 @@ pub(crate) const LEDGER_FORMAT_SPECS: &[LedgerFormatSpecInit] = &[
         value: 0x0066,
         name: "Amendments",
         rpc_name: "amendments",
+        deletion_blocker: DeletionBlocker::Unowned,
         field_specs: &[
             LedgerFormatFieldSpec {
                 field_symbol: "sfAmendments",
@@ -488,6 +498,7 @@ pub(crate) const LEDGER_FORMAT_SPECS: &[LedgerFormatSpecInit] = &[
         value: 0x0068,
         name: "LedgerHashes",
         rpc_name: "hashes",
+        deletion_blocker: DeletionBlocker::Unowned,
         field_specs: &[
             LedgerFormatFieldSpec {
                 field_symbol: "sfFirstLedgerSequence",
@@ -508,6 +519,7 @@ pub(crate) const LEDGER_FORMAT_SPECS: &[LedgerFormatSpecInit] = &[
         value: 0x006f,
         name: "Offer",
         rpc_name: "offer",
+        deletion_blocker: DeletionBlocker::No,
         field_specs: &[
             LedgerFormatFieldSpec {
                 field_symbol: "sfAccount",
@@ -564,6 +576,7 @@ pub(crate) const LEDGER_FORMAT_SPECS: &[LedgerFormatSpecInit] = &[
         value: 0x0070,
         name: "DepositPreauth",
         rpc_name: "deposit_preauth",
+        deletion_blocker: DeletionBlocker::No,
         field_specs: &[
             LedgerFormatFieldSpec {
                 field_symbol: "sfAccount",
@@ -596,6 +609,7 @@ pub(crate) const LEDGER_FORMAT_SPECS: &[LedgerFormatSpecInit] = &[
         value: 0x0072,
         name: "RippleState",
         rpc_name: "state",
+        deletion_blocker: DeletionBlocker::Yes,
         field_specs: &[
             LedgerFormatFieldSpec {
                 field_symbol: "sfBalance",
@@ -656,6 +670,7 @@ pub(crate) const LEDGER_FORMAT_SPECS: &[LedgerFormatSpecInit] = &[
         value: 0x0073,
         name: "FeeSettings",
         rpc_name: "fee",
+        deletion_blocker: DeletionBlocker::Unowned,
         field_specs: &[
             LedgerFormatFieldSpec {
                 field_symbol: "sfBaseFee",
@@ -712,6 +727,7 @@ pub(crate) const LEDGER_FORMAT_SPECS: &[LedgerFormatSpecInit] = &[
         value: 0x0075,
         name: "Escrow",
         rpc_name: "escrow",
+        deletion_blocker: DeletionBlocker::Yes,
         field_specs: &[
             LedgerFormatFieldSpec {
                 field_symbol: "sfAccount",
@@ -788,6 +804,7 @@ pub(crate) const LEDGER_FORMAT_SPECS: &[LedgerFormatSpecInit] = &[
         value: 0x0078,
         name: "PayChannel",
         rpc_name: "payment_channel",
+        deletion_blocker: DeletionBlocker::Yes,
         field_specs: &[
             LedgerFormatFieldSpec {
                 field_symbol: "sfAccount",
@@ -856,6 +873,7 @@ pub(crate) const LEDGER_FORMAT_SPECS: &[LedgerFormatSpecInit] = &[
         value: 0x0079,
         name: "AMM",
         rpc_name: "amm",
+        deletion_blocker: DeletionBlocker::Yes,
         field_specs: &[
             LedgerFormatFieldSpec {
                 field_symbol: "sfAccount",
@@ -904,6 +922,7 @@ pub(crate) const LEDGER_FORMAT_SPECS: &[LedgerFormatSpecInit] = &[
         value: 0x007e,
         name: "MPTokenIssuance",
         rpc_name: "mpt_issuance",
+        deletion_blocker: DeletionBlocker::Yes,
         field_specs: &[
             LedgerFormatFieldSpec {
                 field_symbol: "sfIssuer",
@@ -988,6 +1007,7 @@ pub(crate) const LEDGER_FORMAT_SPECS: &[LedgerFormatSpecInit] = &[
         value: 0x007f,
         name: "MPToken",
         rpc_name: "mptoken",
+        deletion_blocker: DeletionBlocker::Yes,
         field_specs: &[
             LedgerFormatFieldSpec {
                 field_symbol: "sfAccount",
@@ -1060,6 +1080,7 @@ pub(crate) const LEDGER_FORMAT_SPECS: &[LedgerFormatSpecInit] = &[
         value: 0x0080,
         name: "Oracle",
         rpc_name: "oracle",
+        deletion_blocker: DeletionBlocker::No,
         field_specs: &[
             LedgerFormatFieldSpec {
                 field_symbol: "sfOwner",
@@ -1108,6 +1129,7 @@ pub(crate) const LEDGER_FORMAT_SPECS: &[LedgerFormatSpecInit] = &[
         value: 0x0081,
         name: "Credential",
         rpc_name: "credential",
+        deletion_blocker: DeletionBlocker::No,
         field_specs: &[
             LedgerFormatFieldSpec {
                 field_symbol: "sfSubject",
@@ -1152,6 +1174,7 @@ pub(crate) const LEDGER_FORMAT_SPECS: &[LedgerFormatSpecInit] = &[
         value: 0x0082,
         name: "PermissionedDomain",
         rpc_name: "permissioned_domain",
+        deletion_blocker: DeletionBlocker::Yes,
         field_specs: &[
             LedgerFormatFieldSpec {
                 field_symbol: "sfOwner",
@@ -1184,6 +1207,7 @@ pub(crate) const LEDGER_FORMAT_SPECS: &[LedgerFormatSpecInit] = &[
         value: 0x0083,
         name: "Delegate",
         rpc_name: "delegate",
+        deletion_blocker: DeletionBlocker::No,
         field_specs: &[
             LedgerFormatFieldSpec {
                 field_symbol: "sfAccount",
@@ -1220,6 +1244,7 @@ pub(crate) const LEDGER_FORMAT_SPECS: &[LedgerFormatSpecInit] = &[
         value: 0x0084,
         name: "Vault",
         rpc_name: "vault",
+        deletion_blocker: DeletionBlocker::Yes,
         field_specs: &[
             LedgerFormatFieldSpec {
                 field_symbol: "sfPreviousTxnID",
@@ -1304,6 +1329,7 @@ pub(crate) const LEDGER_FORMAT_SPECS: &[LedgerFormatSpecInit] = &[
         value: 0x0088,
         name: "LoanBroker",
         rpc_name: "loan_broker",
+        deletion_blocker: DeletionBlocker::Yes,
         field_specs: &[
             LedgerFormatFieldSpec {
                 field_symbol: "sfPreviousTxnID",
@@ -1384,6 +1410,7 @@ pub(crate) const LEDGER_FORMAT_SPECS: &[LedgerFormatSpecInit] = &[
         value: 0x0089,
         name: "Loan",
         rpc_name: "loan",
+        deletion_blocker: DeletionBlocker::Yes,
         field_specs: &[
             LedgerFormatFieldSpec {
                 field_symbol: "sfPreviousTxnID",
@@ -1500,6 +1527,7 @@ pub(crate) const LEDGER_FORMAT_SPECS: &[LedgerFormatSpecInit] = &[
         value: 0x0090,
         name: "Sponsorship",
         rpc_name: "sponsorship",
+        deletion_blocker: DeletionBlocker::Yes,
         field_specs: &[
             LedgerFormatFieldSpec {
                 field_symbol: "sfPreviousTxnID",

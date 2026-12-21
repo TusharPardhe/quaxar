@@ -115,27 +115,21 @@ fn deletion_blocker_filter(params: &JsonValue) -> Option<Vec<LedgerEntryType>> {
         return None;
     }
 
-    const BLOCKERS: &[(&str, LedgerEntryType)] = &[
-        ("check", LedgerEntryType::Check),
-        ("escrow", LedgerEntryType::Escrow),
-        ("nft_page", LedgerEntryType::NFTokenPage),
-        ("payment_channel", LedgerEntryType::PayChannel),
-        ("state", LedgerEntryType::RippleState),
-        ("mpt_issuance", LedgerEntryType::MPTokenIssuance),
-        ("mptoken", LedgerEntryType::MPToken),
-        ("permissioned_domain", LedgerEntryType::PermissionedDomain),
-        ("vault", LedgerEntryType::Vault),
-    ];
-
+    // rippled #8869: every ledger entry type marked `DeletionBlocker::Yes` in
+    // ledger_entries.macro, in macro order. This adds amm, loan_broker, loan
+    // and sponsorship to the former hand-written list.
     let selected = object.get("type");
     let mut filter = Vec::new();
-    for (name, entry_type) in BLOCKERS {
+    for item in protocol::LedgerFormats::get_instance().iter() {
+        if item.metadata().deletion_blocker != protocol::DeletionBlocker::Yes {
+            continue;
+        }
         if let Some(JsonValue::String(ty)) = selected
-            && ty != name
+            && ty != item.metadata().rpc_name
         {
             continue;
         }
-        filter.push(*entry_type);
+        filter.push(item.format_type());
     }
 
     Some(filter)

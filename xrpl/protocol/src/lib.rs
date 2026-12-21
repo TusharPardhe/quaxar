@@ -293,7 +293,7 @@ pub use ledger_entry_codec::{
     encode_constructor_ledger_entry, encode_fee_settings_entry, encode_ledger_hashes_entry,
     encode_negative_unl_entry, make_constructor_fee_settings_entry,
 };
-pub use ledger_entry_formats::{LedgerFormatMetadata, LedgerFormats};
+pub use ledger_entry_formats::{DeletionBlocker, LedgerFormatMetadata, LedgerFormats};
 pub use ledger_formats::*;
 pub use ledger_header::{
     LEDGER_HEADER_WIRE_SIZE, LEDGER_HEADER_WITH_HASH_WIRE_SIZE, LedgerHeader,
