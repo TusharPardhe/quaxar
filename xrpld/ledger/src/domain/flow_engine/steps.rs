@@ -948,6 +948,47 @@ fn direct_qualities<V: ApplyView>(
     Ok((src_quality_out, dst_quality_in))
 }
 
+/// rippled #8650 (`DirectIPaymentStep::maxFlow`, fixCleanup3_6_0): the strand
+/// builder's `check()` only refuses an unauthorized line that is empty. A line
+/// where `src` holds `dst`'s IOU passes it because redeeming needs no
+/// authorization, but once that balance runs out the step would start issuing
+/// `src`'s own IOU to `dst`, and a line where `dst` already holds `src`'s IOU
+/// would keep growing. When the step issues and `dst` is not authorized to hold
+/// `src`'s IOU, the step goes dry. Pseudo-accounts (e.g. an AMM account) are
+/// treated as authorized, as in `requireAuth`. Offer-crossing direct steps are
+/// not affected.
+fn direct_payment_issue_unauthorized<V: ApplyView>(
+    view: &V,
+    src: &AccountID,
+    dst: &AccountID,
+    currency: protocol::Currency,
+    debt_dir: crate::domain::ripple_calc::direct_step::DebtDirection,
+) -> Result<bool, ViewError> {
+    if debt_dir != crate::domain::ripple_calc::direct_step::DebtDirection::Issues
+        || !view.rules().enabled(&protocol::fix_cleanup_3_6_0())
+    {
+        return Ok(false);
+    }
+    let auth = crate::domain::mptoken_helpers::require_auth_iou(
+        view,
+        Issue {
+            currency,
+            account: *src,
+        },
+        dst,
+        crate::domain::mptoken_helpers::MPTAuthType::Strong,
+    )?;
+    if auth == Ter::TES_SUCCESS {
+        return Ok(false);
+    }
+    let dst_is_pseudo = view
+        .read(protocol::account_keylet(
+            basics::base_uint::Uint160::from_void(dst.data()),
+        ))?
+        .is_some_and(|root| crate::is_pseudo_account(&root));
+    Ok(!dst_is_pseudo)
+}
+
 /// Executes the arithmetic and no-fee ledger mutation of rippled's
 /// `DirectStepI::{revImp,fwdImp}`.
 fn execute_direct_step<V: ApplyView>(
@@ -989,8 +1030,17 @@ fn execute_direct_step<V: ApplyView>(
             cached_src_to_dst.unwrap_or_else(|| input.iou()),
         )
     } else {
-        crate::domain::ripple_calc::direct_step::max_payment_flow(view, src, dst, currency)
-            .map_err(|_| Ter::TEF_BAD_LEDGER)?
+        let flow =
+            crate::domain::ripple_calc::direct_step::max_payment_flow(view, src, dst, currency)
+                .map_err(|_| Ter::TEF_BAD_LEDGER)?;
+        if !offer_crossing
+            && direct_payment_issue_unauthorized(view, src, dst, currency, flow.1)
+                .map_err(|_| Ter::TEF_BAD_LEDGER)?
+        {
+            (protocol::IOUAmount::new(), flow.1)
+        } else {
+            flow
+        }
     };
     if max_flow.is_zero() || max_flow.signum() <= 0 {
         return Ok((input.zeroed(), input.zeroed(), input.zeroed()));
