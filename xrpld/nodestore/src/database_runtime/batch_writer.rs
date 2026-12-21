@@ -234,6 +234,39 @@ mod tests {
         writer.wait_for_writing();
     }
 
+    // rippled eea1de234e: store() blocks only once the queued batch reaches
+    // batch_write_limit_size, not the 256-object preallocation size.
+    #[test]
+    fn batch_writer_store_queues_past_the_preallocation_size() {
+        let scheduler = Arc::new(CountingScheduler::default());
+        let writer = BatchWriter::new(|_batch| {}, Arc::clone(&scheduler) as Arc<dyn Scheduler>);
+        let count = crate::batch_write_preallocation_size + 1;
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let storer = Arc::clone(&writer);
+        let handle = std::thread::spawn(move || {
+            for i in 0..count {
+                storer.store(sample_object(i as u8));
+            }
+            done_tx.send(()).expect("done channel");
+        });
+        let finished = done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .is_ok();
+        // Unblock a stuck storer before failing so the test does not hang.
+        let task = scheduler.task.lock().expect("task mutex").take();
+        if let Some(task) = task {
+            task.perform_scheduled_task();
+        }
+        handle.join().expect("storer thread");
+        let task = scheduler.task.lock().expect("task mutex").take();
+        if let Some(task) = task {
+            task.perform_scheduled_task();
+        }
+        writer.wait_for_writing();
+        assert!(finished, "store() blocked below batch_write_limit_size");
+    }
+
     #[test]
     fn batch_writer_clears_pending_state_after_callback_panics() {
         let scheduler = Arc::new(CountingScheduler::default());
